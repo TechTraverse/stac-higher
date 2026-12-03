@@ -1,11 +1,80 @@
+import { $builtInCatalog } from "@/stores/catalogStore";
 import { stacFetch } from "./client";
 import type {
   StacCollection,
   StacCollectionsResponse,
+  StacLink,
 } from "./types";
 
-export function getCollections(endpointUrl?: string) {
-  return stacFetch<StacCollectionsResponse>("/collections", { endpointUrl });
+/** Per-page size requested; servers may honour less (the built-in default is 10). */
+export const COLLECTIONS_PAGE_LIMIT = 100;
+/** Hard cap on pages followed, so a misbehaving server cannot loop forever. */
+export const MAX_COLLECTION_PAGES = 20;
+
+/**
+ * Turn a `next` link into a path for `stacFetch`, or null when it must not be
+ * followed: not a GET link, not under the catalog's own base URL, or not a
+ * collections listing. Going back through `stacFetch` (with the path relative
+ * to the base) keeps proxy routing and the endpoint rules intact.
+ */
+function nextPath(link: StacLink, baseUrl: string): string | null {
+  const method = (link as { method?: string }).method;
+  if (method && method.toUpperCase() !== "GET") return null;
+  if ((link as { body?: unknown }).body !== undefined) return null;
+  try {
+    const base = new URL(baseUrl.replace(/\/+$/, "") + "/");
+    const next = new URL(link.href);
+    if (next.origin !== base.origin) return null;
+    if (!next.pathname.startsWith(base.pathname)) return null;
+    const path = `/${next.pathname.slice(base.pathname.length)}${next.search}`;
+    return path.startsWith("/collections") ? path : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * All collections, following `rel: "next"` links (STAC API servers page this
+ * response). The result is the first page's envelope with every page's
+ * collections merged in; `truncated` is set when a next link existed but was
+ * not followed (page cap, repeated link, off-catalog or non-GET link).
+ */
+export async function getCollections(
+  endpointUrl?: string,
+): Promise<StacCollectionsResponse> {
+  const baseUrl = endpointUrl ?? $builtInCatalog.get()?.url ?? "";
+  const firstPath = `/collections?limit=${COLLECTIONS_PAGE_LIMIT}`;
+  const first = await stacFetch<StacCollectionsResponse>(firstPath, {
+    endpointUrl,
+  });
+
+  const collections = [...first.collections];
+  const seen = new Set([firstPath]);
+  let page = first;
+  let pages = 1;
+  let truncated = false;
+  for (;;) {
+    const link = page.links?.find((l) => l.rel === "next");
+    if (!link) break;
+    const path = nextPath(link, baseUrl);
+    if (!path || seen.has(path) || pages >= MAX_COLLECTION_PAGES) {
+      truncated = true;
+      break;
+    }
+    seen.add(path);
+    page = await stacFetch<StacCollectionsResponse>(path, { endpointUrl });
+    pages++;
+    collections.push(...page.collections);
+  }
+
+  if (pages === 1 && !truncated) return first;
+  return {
+    ...first,
+    collections,
+    links: (first.links ?? []).filter((l) => l.rel !== "next"),
+    numberReturned: collections.length,
+    ...(truncated ? { truncated: true } : {}),
+  };
 }
 
 export function getCollection(collectionId: string, endpointUrl?: string) {

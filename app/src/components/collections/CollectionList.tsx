@@ -51,6 +51,7 @@ function CollectionListInner() {
             <p className="mt-1 text-sm text-muted-foreground">
               {collections.length} product{collections.length !== 1 ? "s" : ""} on
               this platform
+              {data?.truncated && " (list may be incomplete: paging stopped early)"}
             </p>
           </div>
           <a href="/collections/new">
