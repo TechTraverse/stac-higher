@@ -62,7 +62,7 @@ function mergeExtent(
   return out;
 }
 
-function mergeAssets(
+export function mergeAssets(
   loaded: Record<string, StacAsset> | undefined,
   edited: Record<string, StacAsset> | undefined,
   latest: Record<string, StacAsset> | undefined,

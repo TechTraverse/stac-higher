@@ -6,6 +6,14 @@ import { useCreateItem, useUpdateItem } from "@/lib/query/items";
 import { itemFormSchema, type ItemFormData } from "@/lib/stac-api/schemas";
 import type { StacItem } from "@/lib/stac-api/types";
 import { geometryToBbox } from "@/lib/map/bbox";
+import { getItem } from "@/lib/stac-api/items";
+import {
+  extensionOwnedProperties,
+  isExtensionProperty,
+  localInputToUtc,
+  mergeItemEdit,
+  utcToLocalInput,
+} from "@/lib/stac-api/itemEdit";
 import { AppShell } from "@/components/layout/AppShell";
 import { ItemGeometryEditor } from "./ItemGeometryEditor";
 import { AssetUpload } from "./AssetUpload";
@@ -32,7 +40,12 @@ export function formToStacItem(
 ): StacItem {
   const assets: Record<string, { href: string; type?: string; title?: string; description?: string; roles?: string[] }> = {};
   data.assets?.forEach(({ key, asset }) => {
-    assets[key] = asset;
+    // An empty optional input means "not set", not an empty string.
+    const clean = { ...asset };
+    for (const field of ["type", "title", "description"] as const) {
+      if (clean[field] === "") delete clean[field];
+    }
+    assets[key] = clean;
   });
 
   const additionalProps: Record<string, unknown> = {};
@@ -48,7 +61,9 @@ export function formToStacItem(
 
   // Merge extension_properties (keyed by schema URL) into item properties
   const extProps: Record<string, unknown> = {};
-  Object.values(data.extension_properties ?? {}).forEach((props) => {
+  // Only extensions still on the item: removing one drops its panel's values.
+  (data.stac_extensions ?? []).forEach((url) => {
+    const props = data.extension_properties?.[url];
     if (props && typeof props === "object") {
       Object.assign(extProps, props);
     }
@@ -63,7 +78,7 @@ export function formToStacItem(
     geometry: data.geometry,
     bbox: bbox ?? undefined,
     properties: {
-      datetime: data.datetime ? new Date(data.datetime).toISOString() : null,
+      datetime: data.datetime ? localInputToUtc(data.datetime) : null,
       ...additionalProps,
       ...extProps,
     },
@@ -74,17 +89,35 @@ export function formToStacItem(
   };
 }
 
+/**
+ * The item as the form sees it on open: the baseline of `mergeItemEdit`. Goes
+ * through the same schema parse and conversion as a submit.
+ */
+export function loadedAsForm(item: StacItem, collectionId: string): StacItem {
+  const form = stacItemToForm(item);
+  const parsed = itemFormSchema.safeParse(form);
+  return formToStacItem(
+    parsed.success ? (parsed.data as ItemFormData) : form,
+    collectionId,
+    item.stac_version,
+  );
+}
+
 export function stacItemToForm(item: StacItem): ItemFormData {
-  const { datetime, start_datetime, end_datetime, ...rest } = item.properties;
+  const { datetime, start_datetime, end_datetime: _end, ...rest } = item.properties;
 
-  const dtValue = datetime
-    ? datetime.slice(0, 16)
-    : start_datetime
-      ? String(start_datetime).slice(0, 16)
-      : "";
+  // Stored UTC -> the input's local wall-clock value. The form has no inputs
+  // for start/end_datetime: they are not listed below and the edit merge keeps
+  // them as stored. An item with no `datetime` shows its start so the required
+  // field is filled; saving without touching it keeps `datetime` null.
+  const stored = datetime ?? start_datetime;
+  const dtValue = stored ? utcToLocalInput(String(stored)) : "";
 
+  const extensions = item.stac_extensions ?? [];
+  // Properties an extension claims live in its panel, not the generic list, so
+  // each value has exactly one editor and the user's edit is the one saved.
   const properties = Object.entries(rest)
-    .filter(([key]) => !key.startsWith("_"))
+    .filter(([key]) => !key.startsWith("_") && !isExtensionProperty(extensions, key))
     .map(([key, value]) => ({
       key,
       value: typeof value === "string" ? value : JSON.stringify(value),
@@ -100,10 +133,10 @@ export function stacItemToForm(item: StacItem): ItemFormData {
       asset,
     })),
     stac_extensions: item.stac_extensions ?? [],
-    // Seed each extension schema URL with the full item.properties so RJSF
-    // can display the correct values (it renders only keys defined in the schema)
+    // Seed each extension panel with only that extension's own properties
+    // (RJSF renders the keys its schema defines and passes the rest through).
     extension_properties: Object.fromEntries(
-      (item.stac_extensions ?? []).map((url) => [url, item.properties]),
+      extensions.map((url) => [url, extensionOwnedProperties(url, item.properties)]),
     ),
   };
 }
@@ -127,7 +160,7 @@ function ItemFormInner({ collectionId, existingItem }: ItemFormInnerProps) {
       ? stacItemToForm(existingItem)
       : {
           id: "",
-          datetime: new Date().toISOString().slice(0, 16),
+          datetime: utcToLocalInput(new Date().toISOString()).slice(0, 16),
           geometry: null,
           properties: [],
           assets: [],
@@ -153,12 +186,26 @@ function ItemFormInner({ collectionId, existingItem }: ItemFormInnerProps) {
     existingItem?.stac_version,
   );
 
-  const onSubmit = (data: ItemFormData) => {
+  const onSubmit = async (data: ItemFormData) => {
     const item = formToStacItem(data, collectionId, existingItem?.stac_version);
 
-    if (isEdit) {
+    if (existingItem) {
+      // A full-document PUT: re-read the stored item and merge, so links, a
+      // time range and properties the form never showed survive (#229).
+      let latest: StacItem;
+      try {
+        latest = await getItem(collectionId, data.id, endpointUrl);
+      } catch (err) {
+        toast.error(`Update failed: could not re-read the item: ${(err as Error).message}`);
+        return;
+      }
+      const merged = mergeItemEdit({
+        loaded: loadedAsForm(existingItem, collectionId),
+        edited: item,
+        latest,
+      });
       updateMutation.mutate(
-        { itemId: data.id, data: item },
+        { itemId: data.id, data: merged },
         {
           onSuccess: () => {
             toast.success("Item updated");
