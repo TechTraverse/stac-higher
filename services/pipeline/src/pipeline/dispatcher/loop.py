@@ -43,8 +43,8 @@ from typing import Any
 from pipeline.cubes.repo import REASON_NO_DATETIME, CubeRepo, CubeSinkRef, LedgerEntry
 from pipeline.delivery.matcher import DeliverAssociation, Match, match_item
 from pipeline.dispatcher.repo import DispatchRepo
-from pipeline.process.matcher import ProcessSource, match_process_sources
-from pipeline.storage.keys import is_staged_href, parse_staged_href
+from pipeline.process.matcher import ProcessMatch, ProcessSource, match_process_sources
+from pipeline.storage.keys import InvalidKeySegment, is_staged_href, parse_staged_href
 
 logger = logging.getLogger(__name__)
 
@@ -78,6 +78,12 @@ MAX_VISIBILITY_ATTEMPTS = 5
 #: cool-off keeping a released event out of the claim window, so the listener's
 #: drain-until-empty loop cannot burn the whole budget in one wake.
 VISIBILITY_RETRY_SECONDS = 15
+#: Errors that mean the event's OWN data is bad, so a retry cannot succeed and
+#: the event drains at once (logged at error level). Currently: a staged href
+#: a mint could never have produced. Anything else is presumed temporary
+#: (pool timeout, failover) and defers under the MAX_VISIBILITY_ATTEMPTS cap
+#: (#220).
+BAD_DATA_ERRORS: tuple[type[Exception], ...] = (InvalidKeySegment,)
 
 
 @dataclass
@@ -178,11 +184,14 @@ async def dispatch_once(
     cubes = cube_repo if enqueue_cube_appends is not None else None
 
     for event in events:
-        # Per-event isolation (ISSUES I-39): one poison event must never abort
+        # Per-event isolation (ISSUES I-39): one failing event must never abort
         # the batch — an uncaught raise here would leave the whole claim
-        # unprocessed and busy-loop on the offending row every tick. The
-        # poison event is logged loudly and drained with the batch (its
-        # delivery is skipped — dead-lettered by drain).
+        # unprocessed and busy-loop on the offending row every tick. Bad data
+        # (BAD_DATA_ERRORS) is logged at error level and drained; any other
+        # error is presumed temporary and the event is deferred for retry
+        # (#220), up to the attempt cap. The event's contributions to the
+        # batch structures are staged in locals and merged only once nothing
+        # below can raise, so a deferred event leaves no partial work behind.
         try:
             # Deletions never propagate to destinations (ROADMAP §6.4), but
             # they DO mark asset_gc first (spec §7.3): an external proxy
@@ -292,6 +301,7 @@ async def dispatch_once(
                     },
                 )
                 continue
+            staged_process: list[ProcessMatch] = []
             # Phase 9 §6: the same landing item may also trigger processes.
             # This runs BEFORE delivery matching and independently of it — a
             # collection can have process sources and no delivery
@@ -301,24 +311,9 @@ async def dispatch_once(
                     source_cache[event.collection_id] = (
                         await repo.list_process_sources(event.collection_id)
                     )
-                for pm in match_process_sources(item, source_cache[event.collection_id]):
-                    batch = process_batches.setdefault(
-                        pm.source_id,
-                        {
-                            "source_id": pm.source_id,
-                            "process_id": pm.process_id,
-                            "items": [],
-                        },
-                    )
-                    # GOES spec §3: the run needs the collection (to look the
-                    # document up) and the op (surfaced in the manifest).
-                    batch["items"].append(
-                        {
-                            "item_id": pm.item_id,
-                            "collection_id": event.collection_id,
-                            "op": event.op,
-                        }
-                    )
+                staged_process = match_process_sources(
+                    item, source_cache[event.collection_id]
+                )
 
             if event.collection_id not in assoc_cache:
                 assoc_cache[event.collection_id] = await repo.list_deliver_associations(
@@ -326,24 +321,12 @@ async def dispatch_once(
                 )
             occurred = event.occurred_at.isoformat() if event.occurred_at else None
             item_matches = match_item(item, assoc_cache[event.collection_id])
-            for m in item_matches:
-                batch = batches.setdefault(
-                    m.association_id,
-                    {"association_id": m.association_id, "items": []},
-                )
-                batch["items"].append(
-                    {
-                        "item_id": m.item_id,
-                        "asset_keys": list(m.asset_keys),
-                        "item_created_at": occurred,
-                    }
-                )
-            matches.extend(item_matches)
             # Z-3 (spec §5.2): only an INSERT feeds a cube; update and delete
             # never do (ADR 0022). Its own try: a lookup failure must not
             # mislabel the event as dead-lettered when its deliveries and
             # process runs are already batched. The event still drains and
             # this step is missing from the cube (decision 7 in the plan).
+            staged_cube: dict[tuple[str, str], LedgerEntry] = {}
             if cubes is not None and event.op == "insert":
                 if event.collection_id not in sink_cache:
                     try:
@@ -368,7 +351,7 @@ async def dispatch_once(
                 if sinks:
                     when = _cube_item_datetime(item)
                     for sink in sinks:
-                        cube_entries.setdefault(
+                        staged_cube.setdefault(
                             (sink.id, event.item_id),
                             LedgerEntry(
                                 cube_sink_id=sink.id,
@@ -380,15 +363,82 @@ async def dispatch_once(
                                 reason=None if when is not None else REASON_NO_DATETIME,
                             ),
                         )
-        except Exception:
+            # Commit point: everything above that can raise has run. Merge
+            # this event's staged work into the claim's batches.
+            for pm in staged_process:
+                batch = process_batches.setdefault(
+                    pm.source_id,
+                    {
+                        "source_id": pm.source_id,
+                        "process_id": pm.process_id,
+                        "items": [],
+                    },
+                )
+                # GOES spec §3: the run needs the collection (to look the
+                # document up) and the op (surfaced in the manifest).
+                batch["items"].append(
+                    {
+                        "item_id": pm.item_id,
+                        "collection_id": event.collection_id,
+                        "op": event.op,
+                    }
+                )
+            for m in item_matches:
+                batch = batches.setdefault(
+                    m.association_id,
+                    {"association_id": m.association_id, "items": []},
+                )
+                batch["items"].append(
+                    {
+                        "item_id": m.item_id,
+                        "asset_keys": list(m.asset_keys),
+                        "item_created_at": occurred,
+                    }
+                )
+            matches.extend(item_matches)
+            for key, entry in staged_cube.items():
+                cube_entries.setdefault(key, entry)
+        except BAD_DATA_ERRORS:
+            # Retrying cannot fix the event's own data: drain it (nothing was
+            # merged into the batches) and say so loudly.
             logger.exception(
-                "dispatch: event dead-lettered (drained without dispatching)",
+                "dispatch: event has unusable data, draining without dispatching",
                 extra={
                     "event_id": event.id,
                     "collection_id": event.collection_id,
                     "item_id": event.item_id,
+                    "event_op": event.op,
+                    "dispatch_attempts": event.dispatch_attempts,
                 },
             )
+        except Exception:
+            # Presumed temporary (pool timeout, failover): defer for retry
+            # under the same bounded budget as the I-38 / delete paths.
+            if event.dispatch_attempts < MAX_VISIBILITY_ATTEMPTS:
+                deferred.add(event.id)
+                logger.warning(
+                    "dispatch: unexpected error handling event, deferring for retry",
+                    exc_info=True,
+                    extra={
+                        "event_id": event.id,
+                        "collection_id": event.collection_id,
+                        "item_id": event.item_id,
+                        "event_op": event.op,
+                        "dispatch_attempts": event.dispatch_attempts,
+                    },
+                )
+            else:
+                logger.exception(
+                    "dispatch: unexpected error at attempt cap, draining event"
+                    " — its deliveries, process runs and cube appends are lost",
+                    extra={
+                        "event_id": event.id,
+                        "collection_id": event.collection_id,
+                        "item_id": event.item_id,
+                        "event_op": event.op,
+                        "dispatch_attempts": event.dispatch_attempts,
+                    },
+                )
 
     # Enqueue-before-drain (both queues): a raise here leaves the whole claim
     # unprocessed for a redrive — at-least-once, with finalize's ledger claim
