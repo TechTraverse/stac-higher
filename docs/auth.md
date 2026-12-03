@@ -175,8 +175,17 @@ the write, so both postures share one code path. These routes are gated
 (operator+) and audited like every other mutation. `stacFetch` routes
 built-in-catalog writes here unconditionally; reads and external catalogs are
 untouched. Since Phase 7 the route also brokers **bearer-caller** writes
-(forwarding the caller's own token — the push path, `push-ingest.md`); the
-ADR 0008 session behavior above is unchanged.
+(forwarding the caller's own token — the push path, `push-ingest.md`).
+
+**Group ownership applies to session callers too** (issue #213). For every
+write that targets an existing collection (collection update/delete, item
+create/update/delete) the route applies the Settings route's rule
+(`canManageCollection`, ADR 0003): unowned collections (no settings row /
+`group_id` NULL) are writable by any operator; owned ones only by a member of
+the owning group or an admin. Others get `403`, nothing is forwarded and no GC
+mark is written. This is checked **fail closed**: unreadable settings give
+`503`. The `externally_writable` precondition and the no-collection-create rule
+remain bearer-only; the archived item-write check stays best-effort.
 
 **Enforced-stack operator step (Phase 7, ADR 0015):** the auth-enforced
 overlay's proxy write policy exempts app-mediated writes via the

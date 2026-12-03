@@ -18,10 +18,13 @@
  *   0003/M2-E group rule, and not `archived` for item writes. Without this
  *   the enforced-mode `X-BFF-Auth` exemption (§5.2/ADR 0015) would let any
  *   bearer operator write into ANY collection through the brokered route
- *   (review residual R1). Session-cookie callers are untouched — the browser
- *   UI keeps writing to every collection it manages (ADR 0008's obligation);
- *   the split is on HOW the identity arrived (`locals.bearerToken` is set
- *   only for bearer-derived identities), not on who it is.
+ *   (review residual R1). Session-cookie callers share only the GROUP rule
+ *   (issue #213: the role check proves "operator", not membership of the
+ *   owning group) for writes to an existing collection; `externally_writable`
+ *   and the no-create rule stay bearer-only (the browser UI keeps writing to
+ *   every collection its groups manage — ADR 0008's obligation). The split
+ *   is on HOW the identity arrived (`locals.bearerToken` is set only for
+ *   bearer-derived identities).
  * - Bodies containing `staging://` hrefs are pre-validated synchronously
  *   (grammar, §4.2 session rules, `collection` field, light shape — Tier 0
  *   of §6.3) and, on a PUT to an existing item, the current stored document
@@ -45,6 +48,7 @@ import type { APIRoute } from "astro";
 import { getAuthConfig } from "@/lib/auth/config";
 import { readSession } from "@/lib/auth/session";
 import { authzError } from "@/lib/authz/guard";
+import { canManageCollection } from "@/lib/associations/access";
 import { isAdmin } from "@/lib/authz/permissions";
 import {
   builtinCatalogUrl,
@@ -143,21 +147,49 @@ const handler: APIRoute = async ({ params, request, cookies, locals }) => {
         code: "collection_archived",
       });
     }
-  } else if (isItemWrite && ids) {
+  } else if (ids) {
+    // Session/bypass callers writing to an EXISTING collection (update,
+    // delete, item create/update/delete) are held to the same group rule as
+    // the bearer branch and the Settings route (`canManageCollection`, ADR
+    // 0003: unowned = any operator; owned = its group or an admin). The role
+    // check upstream proves "operator", not "in the owning group". Fail
+    // CLOSED on an unreadable settings row. Only the group rule is shared
+    // with bearer callers — `externally_writable` and the no-create rule
+    // stay token-only (ADR 0015: the browser UI manages every collection it
+    // owns). POST /collections has no `ids` and is not evaluated here.
+    const auth = locals.auth;
+    if (!auth?.authenticated) {
+      return authzError(401, "unauthenticated", "Authentication required for catalog writes");
+    }
+    try {
+      if (!(await canManageCollection(auth.identity, ids.collection))) {
+        return authzError(
+          403,
+          "forbidden",
+          "This collection is owned by a group you are not a member of",
+        );
+      }
+    } catch {
+      return jsonResponse(503, {
+        error:
+          "Collection settings are unavailable — catalog writes are refused until ownership can be checked",
+      });
+    }
     // Archived = "delete the data, keep the record" (ADR 0009/0011): the
     // data plane of an archived collection is read-only — item writes are
     // refused while collection-metadata edits and deletes stay allowed.
-    // Session-caller posture is unchanged: best-effort on a settings error.
-    try {
-      const settings = await getCollectionSettings(ids.collection);
-      if (settings.archived) {
-        return jsonResponse(409, {
-          error: `Collection '${ids.collection}' is archived and no longer accepts item writes`,
-        });
+    // Posture unchanged: best-effort if this second read fails.
+    if (isItemWrite) {
+      try {
+        const settings = await getCollectionSettings(ids.collection);
+        if (settings.archived) {
+          return jsonResponse(409, {
+            error: `Collection '${ids.collection}' is archived and no longer accepts item writes`,
+          });
+        }
+      } catch {
+        // best-effort
       }
-    } catch {
-      // Settings unreadable (dev DB down) — don't block the write path the
-      // proxy will authorize anyway; archived enforcement is best-effort.
     }
   }
 

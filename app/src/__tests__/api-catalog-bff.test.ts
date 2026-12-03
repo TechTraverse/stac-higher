@@ -26,6 +26,7 @@ vi.mock("@/lib/cubes/storage", () => ({
   cubeSinksOnCollectionDeleteTolerant: vi.fn(async () => {}),
 }));
 
+import type { CanonicalRole } from "@/lib/auth/types";
 import { safeFetch } from "@/lib/http/safe-fetch";
 import { getAuthConfig } from "@/lib/auth/config";
 import { readSession } from "@/lib/auth/session";
@@ -54,12 +55,28 @@ function authCfg(mode: "bypass" | "oidc") {
   };
 }
 
+function sessionAs(roles: CanonicalRole[], groups: string[]) {
+  return {
+    auth: {
+      authenticated: true,
+      mode: "oidc",
+      identity: { sub: "u1", email: null, name: null, groups, roles },
+    },
+  } as Record<string, unknown>;
+}
+// Default session caller: an admin, so the older tests stay ownership-neutral.
+const ADMIN_LOCALS = sessionAs(["admin"], []);
+
 type RouteHandler = (ctx: never) => Promise<Response> | Response;
 
 function call(
   handler: RouteHandler,
   path: string,
-  { method = "POST", body }: { method?: string; body?: unknown } = {},
+  {
+    method = "POST",
+    body,
+    locals = ADMIN_LOCALS,
+  }: { method?: string; body?: unknown; locals?: Record<string, unknown> } = {},
 ) {
   const url = new URL(`http://localhost:4321/api/catalog/${path}`);
   const request = new Request(url, {
@@ -72,7 +89,7 @@ function call(
     request,
     params: { path },
     cookies: { get: () => undefined, set: () => {}, delete: () => {} },
-    locals: {},
+    locals,
   } as never);
 }
 
@@ -307,5 +324,111 @@ describe("collection delete and cube sinks (Z-2)", () => {
     vi.mocked(safeFetch).mockResolvedValue(upstream(200) as never);
     await call(deleteRoute, "collections/goes19-cmipc/items/i1", { method: "DELETE" });
     expect(cubeSinksOnCollectionDeleteTolerant).not.toHaveBeenCalled();
+  });
+});
+
+describe("session ownership rule (#213)", () => {
+  const owned = () =>
+    makeCollectionSettings({ collectionId: "c1", groupId: "group-b" });
+  const outsider = () => sessionAs(["operator"], ["group-a"]);
+  const writes = [
+    ["collection update", putRoute, "collections/c1", "PUT"],
+    ["collection delete", deleteRoute, "collections/c1", "DELETE"],
+    ["item create", postRoute, "collections/c1/items", "POST"],
+    ["item update", putRoute, "collections/c1/items/i1", "PUT"],
+    ["item delete", deleteRoute, "collections/c1/items/i1", "DELETE"],
+  ] as const;
+  const opts = (method: string, locals: Record<string, unknown>) => ({
+    method,
+    body: method === "DELETE" ? undefined : { id: "x" },
+    locals,
+  });
+
+  it.each(writes)(
+    "refuses an operator outside the owning group: %s (403, nothing forwarded, no GC mark)",
+    async (_n, handler, path, method) => {
+      vi.mocked(getCollectionSettings).mockResolvedValue(owned());
+      const res = await call(handler, path, opts(method, outsider()));
+      expect(res.status).toBe(403);
+      expect(safeFetch).not.toHaveBeenCalled();
+      expect(markAssetGcTolerant).not.toHaveBeenCalled();
+      expect(cubeSinksOnCollectionDeleteTolerant).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(writes)(
+    "allows an owning-group operator: %s",
+    async (_n, handler, path, method) => {
+      vi.mocked(getCollectionSettings).mockResolvedValue(owned());
+      const res = await call(
+        handler,
+        path,
+        opts(method, sessionAs(["operator"], ["group-b"])),
+      );
+      expect(res.status).toBe(201);
+    },
+  );
+
+  it.each(writes)("allows an admin: %s", async (_n, handler, path, method) => {
+    vi.mocked(getCollectionSettings).mockResolvedValue(owned());
+    const res = await call(
+      handler,
+      path,
+      opts(method, sessionAs(["admin"], [])),
+    );
+    expect(res.status).toBe(201);
+  });
+
+  it.each(writes)(
+    "allows any operator on an unowned collection (ADR 0003): %s",
+    async (_n, handler, path, method) => {
+      // default beforeEach settings: groupId null
+      const res = await call(handler, path, opts(method, outsider()));
+      expect(res.status).toBe(201);
+    },
+  );
+
+  it("creating a collection is not an ownership question (no settings read)", async () => {
+    const res = await call(postRoute, "collections", {
+      body: { id: "new" },
+      locals: outsider(),
+    });
+    expect(res.status).toBe(201);
+    expect(getCollectionSettings).not.toHaveBeenCalled();
+  });
+
+  it("does not apply the bearer-only rules to sessions (externally_writable stays false)", async () => {
+    vi.mocked(getCollectionSettings).mockResolvedValue(
+      makeCollectionSettings({
+        collectionId: "c1",
+        groupId: "group-b",
+        externallyWritable: false,
+      }),
+    );
+    const res = await call(
+      postRoute,
+      "collections/c1/items",
+      opts("POST", sessionAs(["operator"], ["group-b"])),
+    );
+    expect(res.status).toBe(201);
+  });
+
+  it("fails closed when settings are unreadable (503, nothing forwarded)", async () => {
+    vi.mocked(getCollectionSettings).mockRejectedValue(new Error("db down"));
+    const res = await call(deleteRoute, "collections/c1", {
+      method: "DELETE",
+      locals: outsider(),
+    });
+    expect(res.status).toBe(503);
+    expect(safeFetch).not.toHaveBeenCalled();
+  });
+
+  it("refuses an unauthenticated session caller (defense in depth)", async () => {
+    const res = await call(deleteRoute, "collections/c1", {
+      method: "DELETE",
+      locals: {},
+    });
+    expect(res.status).toBe(401);
+    expect(safeFetch).not.toHaveBeenCalled();
   });
 });
