@@ -66,6 +66,13 @@ import {
   PROCESS_RUN_CANCEL_CHANNEL,
   type ProcessRunStatus,
 } from "@/lib/processes/storage";
+import { migrationEntry } from "./helpers/migration-source";
+import {
+  PROCESS_CHECK_STATUSES,
+  TERMINAL_CHECK_STATUSES,
+  type ProcessCheckResult,
+  type ProcessCheckStatus,
+} from "@/lib/processes/check-status";
 import {
   DEPLOY_IMAGE_STATUSES,
   IMAGE_GATE_REASONS,
@@ -752,6 +759,47 @@ describe("process run status contract", () => {
   });
   it("terminal and cancellable are subsets of statuses", () => {
     for (const s of [...fx.terminal, ...fx.cancellable]) expect(fx.statuses).toContain(s);
+  });
+});
+
+// #55: the process_checks vocabulary (the "Run once" bridge) is shared with
+// the pipeline's process/checks.py drain.
+describe("process check contract", () => {
+  const fx = JSON.parse(
+    readFileSync(
+      fileURLToPath(
+        new URL("../../../tests/contract-fixtures/process-check.json", import.meta.url),
+      ),
+      "utf8",
+    ),
+  ) as { statuses: string[]; terminal: string[]; result_keys: string[] };
+
+  it("the app's statuses match, in fixture order", () => {
+    const every: Record<ProcessCheckStatus, true> = {
+      pending: true,
+      running: true,
+      done: true,
+      failed: true,
+    };
+    expect(Object.keys(every).sort()).toEqual([...fx.statuses].sort());
+    expect([...PROCESS_CHECK_STATUSES]).toEqual(fx.statuses);
+  });
+  it("the card's terminal statuses match", () => {
+    expect([...TERMINAL_CHECK_STATUSES]).toEqual(fx.terminal);
+    for (const s of fx.terminal) expect(fx.statuses).toContain(s);
+  });
+  it("migration 022's CHECK admits exactly the fixture's statuses", () => {
+    const list = fx.statuses.map((s) => `'${s}'`).join(",");
+    expect(migrationEntry("022_processes")).toContain(`CHECK (status IN (${list}))`);
+  });
+  it("ProcessCheckResult has exactly the fixture's result keys", () => {
+    const every: Record<keyof ProcessCheckResult, true> = {
+      run_id: true,
+      run_status: true,
+      output_items: true,
+      error: true,
+    };
+    expect(Object.keys(every)).toEqual(fx.result_keys);
   });
 });
 

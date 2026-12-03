@@ -125,7 +125,8 @@ The expire leg uses `process_checks_pending_idx`. The finish and lost legs filte
 
 **Files:** `tests/contract-fixtures/process-check.json` (new), `tests/contract-fixtures/README.md`, `app/src/__tests__/contract-fixtures.test.ts`, `services/pipeline/tests/test_contract_fixtures.py`, `services/pipeline/src/pipeline/process/` (constants)
 
-- [ ] `pinned-enum` style: `statuses`, `terminal: ["done","failed"]`, `result_keys`. The app side asserts against the `CHECK` in `migrate.ts` and `TERMINAL_CHECK` in `ProcessDetailPage.tsx` (export it if needed); the pipeline side asserts against new constants `CHECK_STATUSES` / `CHECK_TERMINAL` the drain uses.
+- [x] `pinned-enum` style: `statuses`, `terminal: ["done","failed"]`, `result_keys`. The app side asserts against the `CHECK` in `migrate.ts` and `TERMINAL_CHECK` in `ProcessDetailPage.tsx` (export it if needed); the pipeline side asserts against new constants `CHECK_STATUSES` / `CHECK_TERMINAL` the drain uses.
+- [x] As built: the app constants live in a new client-safe `app/src/lib/processes/check-status.ts` (the `run-status.ts` pattern) rather than an export from `ProcessDetailPage.tsx`; `storage.ts` and the card use it. The app test also pins `ProcessCheckResult`'s keys and checks migration 022's CHECK against the fixture. Mutation-checked: adding a status to the fixture fails both suites.
 
 ### Task 6 · Retention
 

@@ -961,13 +961,17 @@ export async function rerunRun(
 // process_checks — the app half of the ADR 0004 bridge (UI test runs)
 // ---------------------------------------------------------------------------
 
+// #55: the check vocabulary lives in a client-safe module (the test-run card
+// imports it), pinned by tests/contract-fixtures/process-check.json.
+import type { ProcessCheckStatus } from "./check-status";
+
 interface CheckRow {
   id: string;
   process_id: string;
   revision_id: string;
   requested_by: string;
   requested_at: Date | string;
-  status: "pending" | "running" | "done" | "failed";
+  status: ProcessCheckStatus;
   run_id: string | null;
   result: Json | null;
   finished_at: Date | string | null;
@@ -979,7 +983,7 @@ export interface ApiProcessCheck {
   revision_id: string;
   requested_by: string;
   requested_at: string;
-  status: "pending" | "running" | "done" | "failed";
+  status: ProcessCheckStatus;
   /** The run the pipeline turned this request into, once it claims it. */
   run_id: string | null;
   result: Json | null;

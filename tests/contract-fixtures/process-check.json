@@ -1,0 +1,7 @@
+{
+  "style": "pinned-enum",
+  "$comment": "#55 (ADR 0004 test-run bridge): the process_checks vocabulary. statuses is migration 022's CHECK in canonical order; terminal is where the app's test-run card stops polling and the pipeline never rewrites a verdict; result_keys are the keys of a finished check's result, in order (a check that never got a run carries error alone, plus run_id when known). Read by app/src/lib/processes/check-status.ts (contract-fixtures.test.ts) and pipeline/process/checks.py (test_contract_fixtures.py).",
+  "statuses": ["pending", "running", "done", "failed"],
+  "terminal": ["done", "failed"],
+  "result_keys": ["run_id", "run_status", "output_items", "error"]
+}
