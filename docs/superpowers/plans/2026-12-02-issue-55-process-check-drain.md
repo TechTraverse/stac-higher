@@ -75,15 +75,16 @@ The expire leg uses `process_checks_pending_idx`. The finish and lost legs filte
 
 ### Task 1 · Repo seam
 
-**Files:** `services/pipeline/src/pipeline/process/repo.py`, `services/pipeline/tests/_process_fake.py`
+**Files:** `services/pipeline/src/pipeline/process/repo.py`, `services/pipeline/tests/_process_fake.py`, `services/pipeline/tests/test_integration_process_checks.py` (new)
 
-- [ ] `ProcessCheckRequest` gains `deleted: bool = False`; `claim_process_checks` SQL joins `stac_higher.processes` and returns it (claim still `ORDER BY requested_at … FOR UPDATE SKIP LOCKED`, and now also `AND requested_at >= now() - max_age`, passed in).
-- [ ] New abstract + Pg methods:
+- [x] `ProcessCheckRequest` gains `deleted: bool = False`; `claim_process_checks` SQL joins `stac_higher.processes` and returns it (claim still `ORDER BY requested_at … FOR UPDATE SKIP LOCKED`, and now also `AND requested_at >= now() - max_age`, passed in).
+- [x] New abstract + Pg methods:
   - `expire_process_checks(older_than: dt.datetime) -> int`: `pending` → `failed` + expiry result, `finished_at = now()`.
   - `list_finishable_checks(limit: int) -> list[FinishableCheck]`: `running` checks joined to `process_runs` with `r.status = ANY(TERMINAL_STATUSES)`; returns `check_id, run_id, run_status, error, output_count` (`jsonb_array_length(coalesce(output_items,'[]'))`).
   - `fail_lost_checks(older_than: dt.datetime) -> int`: per D6.
-- [ ] `finish_check` / `attach_check_run` unchanged. Guard `finish_check` with `AND status <> 'done' AND status <> 'failed'` so a late writer can't overwrite a final verdict.
-- [ ] Fake: keep checks in a dict with status/run_id/requested_at/result, so tests assert transitions; `attach_check_run` and `finish_check` record instead of returning `None`.
+- [x] `finish_check` / `attach_check_run` unchanged. Guard `finish_check` with `AND status <> 'done' AND status <> 'failed'` so a late writer can't overwrite a final verdict.
+- [x] Fake: keep checks in a dict with status/run_id/requested_at/result, so tests assert transitions; `attach_check_run` and `finish_check` record instead of returning `None`.
+- [x] Added beyond the plan: a DB-gated integration test (`test_integration_process_checks.py`, skips without `DATABASE_URL`) that runs every new statement against Postgres, because the Pg methods are `# pragma: no cover`. The expire and lost sweeps take a `result` argument, so the error wording lives in the drain job.
 
 ### Task 2 · Test runs don't publish (D1)
 
