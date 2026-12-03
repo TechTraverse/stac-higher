@@ -218,6 +218,13 @@ The permission guard (`src/lib/authz/guard.ts`, called from
   only within their own groups) needs the row, so it is enforced inside the
   routes, not the guard. Deliberately ungated: `POST /api/alerts/read`
   (personal read-watermark, member+).
+- **Login-only utilities**: `POST /api/extensions/preview` and
+  `/api/extensions/resolve-schema` fetch a caller-supplied URL server-side, so
+  they answer `401` to anonymous callers (any authenticated role is enough; the
+  guard does not gate them, the routes check `locals.auth`). `/api/proxy` stays
+  open for anonymous external-catalog browsing (see `docs/ISSUES.md`, I-159 and
+  the proxy entry). All three go through `safeFetch`, which refuses private,
+  loopback and reserved addresses and re-checks every redirect hop.
 - **Every gated mutation lands one `stac_higher.audit_log` row** (allowed or
   denied), as do OIDC login/logout. The table is append-only (DB triggers
   reject UPDATE/DELETE/TRUNCATE) and monthly-partitioned since migration 018

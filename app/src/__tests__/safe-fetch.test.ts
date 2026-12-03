@@ -191,3 +191,158 @@ describe("safeFetch — observability", () => {
     infoSpy.mockRestore();
   });
 });
+
+describe("isPrivateAddress — alternate forms and reserved ranges", () => {
+  it.each([
+    // IPv4-mapped in the hex form Node normalises to
+    "::ffff:7f00:1",
+    "::ffff:a9fe:a9fe",
+    "::ffff:0a00:0001",
+    "0:0:0:0:0:ffff:7f00:1",
+    // newly blocked ranges
+    "100.64.0.1",
+    "100.127.255.255",
+    "198.18.0.1",
+    "198.19.255.255",
+    "64:ff9b::1",
+    "64:ff9b::7f00:1",
+    "::7f00:1",
+    "::127.0.0.1",
+    "fec0::1",
+    "feb0::1",
+    "240.0.0.1",
+    "255.255.255.255",
+  ])("blocks %s", (addr) => {
+    expect(isPrivateAddress(addr)).toBe(true);
+  });
+
+  it.each([
+    "100.63.255.255",
+    "100.128.0.1",
+    "198.17.255.255",
+    "198.20.0.1",
+    "::ffff:808:808",
+    "2606:4700:4700::1111",
+    "2001:4860:4860::8888",
+  ])("allows %s", (addr) => {
+    expect(isPrivateAddress(addr)).toBe(false);
+  });
+
+  it.each([
+    "http://[::ffff:127.0.0.1]/",
+    "http://[::ffff:169.254.169.254]/latest/meta-data/",
+    "http://[::127.0.0.1]/",
+    "http://100.64.0.1/",
+    "http://[64:ff9b::a00:1]/",
+  ])("safeFetch refuses %s without connecting", async (url) => {
+    await expect(safeFetch(url)).rejects.toMatchObject({
+      code: "blocked_host",
+      status: 403,
+    });
+    expect(mockFetch).not.toHaveBeenCalled();
+  });
+});
+
+describe("safeFetch — redirects", () => {
+  const redirect = (status: number, location: string) =>
+    new Response(null, { status, headers: { location } });
+
+  it("sends redirect: manual", async () => {
+    mockFetch.mockResolvedValue(new Response("ok", { status: 200 }));
+    await safeFetch("http://8.8.8.8/");
+    expect(mockFetch.mock.calls[0][1]).toMatchObject({ redirect: "manual" });
+  });
+
+  it("refuses a redirect to loopback", async () => {
+    mockFetch.mockResolvedValueOnce(redirect(302, "http://127.0.0.1:8082/admin"));
+    await expect(safeFetch("http://8.8.8.8/")).rejects.toMatchObject({
+      code: "blocked_host",
+      status: 403,
+    });
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("refuses a redirect to a hex-form mapped metadata address", async () => {
+    mockFetch.mockResolvedValueOnce(redirect(301, "http://[::ffff:a9fe:a9fe]/"));
+    await expect(safeFetch("http://8.8.8.8/")).rejects.toMatchObject({
+      code: "blocked_host",
+    });
+  });
+
+  it("follows a redirect to an allowed public host", async () => {
+    mockFetch
+      .mockResolvedValueOnce(redirect(302, "http://1.1.1.1/next"))
+      .mockResolvedValueOnce(new Response("landed", { status: 200 }));
+    const result = await safeFetch("http://8.8.8.8/start");
+    expect(new TextDecoder().decode(result.body)).toBe("landed");
+    expect(mockFetch.mock.calls[1][0]).toBe("http://1.1.1.1/next");
+  });
+
+  it("resolves relative Location against the current URL", async () => {
+    mockFetch
+      .mockResolvedValueOnce(redirect(302, "/other"))
+      .mockResolvedValueOnce(new Response("ok", { status: 200 }));
+    await safeFetch("http://8.8.8.8/a/b");
+    expect(mockFetch.mock.calls[1][0]).toBe("http://8.8.8.8/other");
+  });
+
+  it("follows a redirect to an allow-listed host", async () => {
+    vi.stubEnv("SAFE_FETCH_ALLOW_HOSTS", "localhost");
+    mockFetch
+      .mockResolvedValueOnce(redirect(302, "http://localhost:8082/x"))
+      .mockResolvedValueOnce(new Response("ok", { status: 200 }));
+    const result = await safeFetch("http://8.8.8.8/");
+    expect(result.status).toBe(200);
+  });
+
+  it("does not replay a 307 DELETE to a blocked host", async () => {
+    mockFetch.mockResolvedValueOnce(redirect(307, "http://127.0.0.1/items/1"));
+    await expect(
+      safeFetch("http://8.8.8.8/items/1", { method: "DELETE" }),
+    ).rejects.toMatchObject({ code: "blocked_host" });
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("replays method and body on 307 to an allowed host", async () => {
+    mockFetch
+      .mockResolvedValueOnce(redirect(307, "http://1.1.1.1/y"))
+      .mockResolvedValueOnce(new Response("ok", { status: 200 }));
+    await safeFetch("http://8.8.8.8/x", { method: "POST", body: "payload" });
+    expect(mockFetch.mock.calls[1][1]).toMatchObject({
+      method: "POST",
+      body: "payload",
+    });
+  });
+
+  it("turns a 303 into a body-less GET", async () => {
+    mockFetch
+      .mockResolvedValueOnce(redirect(303, "http://1.1.1.1/y"))
+      .mockResolvedValueOnce(new Response("ok", { status: 200 }));
+    await safeFetch("http://8.8.8.8/x", { method: "POST", body: "payload" });
+    expect(mockFetch.mock.calls[1][1]).toMatchObject({
+      method: "GET",
+      body: undefined,
+    });
+  });
+
+  it("drops Authorization when the redirect changes origin", async () => {
+    mockFetch
+      .mockResolvedValueOnce(redirect(302, "http://1.1.1.1/y"))
+      .mockResolvedValueOnce(new Response("ok", { status: 200 }));
+    await safeFetch("http://8.8.8.8/x", {
+      headers: { authorization: "Bearer t", accept: "application/json" },
+    });
+    const sent = new Headers(mockFetch.mock.calls[1][1].headers);
+    expect(sent.has("authorization")).toBe(false);
+    expect(sent.get("accept")).toBe("application/json");
+  });
+
+  it("stops after too many redirects", async () => {
+    mockFetch.mockImplementation(async () => redirect(302, "http://8.8.4.4/loop"));
+    await expect(safeFetch("http://8.8.8.8/")).rejects.toMatchObject({
+      code: "upstream",
+      status: 502,
+    });
+    expect(mockFetch.mock.calls.length).toBeLessThanOrEqual(7);
+  });
+});
