@@ -33,7 +33,7 @@ The issue says "a leg on the run tick". `process_run_tick` claims and submits ev
 
 Claim-time refusals (check → `failed`, no run created):
 - process soft-deleted → `{"error": "process was deleted"}`.
-- A **disabled** process is still tested: testing before enabling is the main use. `process_trigger` doesn't check `enabled` either.
+- A **disabled** process is still tested: testing before enabling is the main use. `process_trigger` doesn't check `enabled` either. **Ruled 2026-12-03: disabled processes are not refused** (this departs from the pre-plan risk review's guard #8, which suggested refusing both disabled and deleted; only deleted is refused). Pinned by `test_a_disabled_process_is_still_tested`.
 
 `claim_process_checks` gains a join to `processes` to return `deleted` (`deleted_at IS NOT NULL`). The revision can't be gone (`ON DELETE RESTRICT`).
 
