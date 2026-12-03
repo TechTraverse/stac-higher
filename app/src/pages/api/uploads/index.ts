@@ -6,7 +6,10 @@
  * - CANONICAL (body has `item`; ROADMAP Phase 3 / ADR 0005, unchanged): the
  *   trusted UI path. The item form calls this before submit; bytes go
  *   straight to canonical storage (`assets/{collection}/{item}/{filename}`)
- *   and the returned `/api/assets/...` href resolves immediately.
+ *   and the returned `/api/assets/...` href resolves immediately. Browser
+ *   sessions only (bearer callers get 403 `canonical_uploads_session_only`);
+ *   same owning-group + not-archived preconditions as staged mode (#214), but
+ *   not `externally_writable`.
  *
  * - STAGED (body WITHOUT `item`; Phase 7 push ingest): untrusted external
  *   bytes. Mints presigned PUTs into `staging/{upload_id}/{filename}`,
@@ -29,7 +32,7 @@
 import type { APIRoute } from "astro";
 import { z } from "zod";
 import { authzError } from "@/lib/authz/guard";
-import { canMutate, isAdmin } from "@/lib/authz/permissions";
+import { canMutate } from "@/lib/authz/permissions";
 import { getCollectionSettings } from "@/lib/collections/settings";
 import { jsonResponse } from "@/lib/http/response";
 import {
@@ -42,6 +45,7 @@ import {
   StorageKeyError,
 } from "@/lib/storage/keys";
 import { presignPutUrl } from "@/lib/storage/presign";
+import { checkUploadPreconditions } from "@/lib/uploads/access";
 import { createStagedUpload } from "@/lib/uploads/storage";
 
 const fileSchema = z.object({
@@ -76,6 +80,9 @@ export const POST: APIRoute = async ({ request, locals }) => {
 
   const { collection, item, files } = parsed.data;
 
+  // The audit row identifies the target (#214); merged by the guard.
+  locals.auditDetail = { collection, ...(item !== undefined ? { item } : {}) };
+
   // ------------------------------------------------------------------ staged
   if (item === undefined) {
     let filenames: string[];
@@ -99,29 +106,10 @@ export const POST: APIRoute = async ({ request, locals }) => {
       // settings read serves all three; an unknown collection has no row and
       // therefore refuses push (externally_writable defaults false).
       const settings = await getCollectionSettings(collection);
-      if (
-        settings.groupId !== null &&
-        !isAdmin(auth.identity) &&
-        !auth.identity.groups.includes(settings.groupId)
-      ) {
-        return authzError(
-          403,
-          "forbidden",
-          "This collection is owned by a group you are not a member of",
-        );
-      }
-      if (!settings.externallyWritable) {
-        return jsonResponse(403, {
-          error: `Collection "${collection}" does not accept external pushes (enable externally_writable in its Settings tab first)`,
-          code: "not_externally_writable",
-        });
-      }
-      if (settings.archived) {
-        return jsonResponse(409, {
-          error: `Collection "${collection}" is archived and takes no item writes`,
-          code: "collection_archived",
-        });
-      }
+      const refusal = checkUploadPreconditions(auth.identity, settings, collection, {
+        requireExternallyWritable: true,
+      });
+      if (refusal) return refusal;
 
       const session = await createStagedUpload({
         collectionId: collection,
@@ -160,7 +148,26 @@ export const POST: APIRoute = async ({ request, locals }) => {
   }
 
   // --------------------------------------------------------------- canonical
+  // Browser-session only: ADR 0005's canonical mode is the trusted UI path;
+  // bearer-token (machine) clients use staged mode, which is quarantined and
+  // validated before anything reaches canonical storage.
+  if (typeof locals.bearerToken === "string") {
+    return jsonResponse(403, {
+      error:
+        "Direct-to-canonical uploads are for browser sessions; token clients must use staged mode (omit `item`)",
+      code: "canonical_uploads_session_only",
+    });
+  }
+
   try {
+    // Same group/archived preconditions as staged mode, before any URL is
+    // minted. Not `externally_writable`: that gates untrusted external push.
+    const settings = await getCollectionSettings(collection);
+    const refusal = checkUploadPreconditions(auth.identity, settings, collection, {
+      requireExternallyWritable: false,
+    });
+    if (refusal) return refusal;
+
     const uploads = await Promise.all(
       files.map(async ({ filename, contentType }) => {
         const key = canonicalAssetKey(collection, item, filename);

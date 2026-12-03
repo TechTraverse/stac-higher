@@ -201,13 +201,13 @@ describe("POST /api/uploads (staged mode — body without `item`)", () => {
     });
   });
 
-  it("leaves canonical mode (body with `item`) DB-free", async () => {
+  it("canonical mode (body with `item`) checks settings but writes no ledger row", async () => {
     const res = await mint(authed(["operator"]), {
       ...stagedBody,
       item: "S2A_001",
     });
     expect(res.status).toBe(200);
-    expect(mockSettings).not.toHaveBeenCalled();
+    expect(mockSettings).toHaveBeenCalledWith("sentinel-pushed");
     expect(mockCreate).not.toHaveBeenCalled();
     const body = (await res.json()) as { uploads: { key: string }[] };
     expect(body.uploads[0].key).toBe("assets/sentinel-pushed/S2A_001/B04.tif");
