@@ -12,6 +12,7 @@ import {
   type CollectionFormData,
 } from "@/lib/stac-api/schemas";
 import type { StacCollection } from "@/lib/stac-api/types";
+import { datetimeLocalToRfc3339, rfc3339ToDatetimeLocal } from "@/lib/datetime-local";
 import { getCollection } from "@/lib/stac-api/collections";
 import { mergeCollectionEdit } from "@/lib/stac-api/collectionEdit";
 import { AppShell } from "@/components/layout/AppShell";
@@ -86,8 +87,8 @@ export function formToStacCollection(
       temporal: {
         interval: [
           [
-            data.temporal_start || null,
-            data.temporal_end || null,
+            datetimeLocalToRfc3339(data.temporal_start),
+            datetimeLocalToRfc3339(data.temporal_end),
           ],
         ],
       },
@@ -125,8 +126,8 @@ export function stacCollectionToForm(collection: StacCollection): CollectionForm
     description: collection.description,
     license: collection.license,
     spatial_bbox: bbox,
-    temporal_start: interval[0] ?? "",
-    temporal_end: interval[1] ?? "",
+    temporal_start: rfc3339ToDatetimeLocal(interval[0]),
+    temporal_end: rfc3339ToDatetimeLocal(interval[1]),
     keywords: collection.keywords ?? [],
     providers: collection.providers?.map((p) => ({
       name: p.name,
@@ -411,22 +412,24 @@ function CollectionFormInner({ existingCollection }: CollectionFormInnerProps) {
               <CardContent className="space-y-4">
                 <div className="grid grid-cols-2 gap-4">
                   <div className="space-y-2">
-                    <Label htmlFor="temporal_start">Start Date</Label>
+                    <Label htmlFor="temporal_start">Start Date (UTC)</Label>
                     <Input
                       id="temporal_start"
                       type="datetime-local"
+                      step={1}
                       {...register("temporal_start")}
                     />
                   </div>
                   <div className="space-y-2">
-                    <Label htmlFor="temporal_end">End Date</Label>
+                    <Label htmlFor="temporal_end">End Date (UTC)</Label>
                     <Input
                       id="temporal_end"
                       type="datetime-local"
+                      step={1}
                       {...register("temporal_end")}
                     />
                     <p className="text-xs text-muted-foreground">
-                      Leave blank for ongoing collections
+                      Times are UTC. Leave blank for ongoing collections
                     </p>
                   </div>
                 </div>
