@@ -31,6 +31,10 @@ Thumbs.db
 # Agent scratch output (noise in grep/glob results, not shared)
 .playwright-mcp/
 .superpowers/
+research_notes/
+reports/
+/image.png
+*.zip
 
 # Test artifacts
 app/test-results/
