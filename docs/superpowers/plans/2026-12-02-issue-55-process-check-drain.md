@@ -90,9 +90,10 @@ The expire leg uses `process_checks_pending_idx`. The finish and lost legs filte
 
 **Files:** `services/pipeline/src/pipeline/process/reconcile.py`, `services/pipeline/tests/test_process_reconcile.py`
 
-- [ ] Failing test: a `succeeded` verdict on a `SubmittedRun(is_test=True)` enqueues no finalize; `is_test=False` still does.
-- [ ] Gate at `reconcile.py:402`, comment citing D1/ADR 0014.
-- [ ] Test: an extractor test run (`association_id=None`, `is_test=True`) that dies does not call `on_dead` (already true; pin it).
+- [x] Failing test: a `succeeded` verdict on a `SubmittedRun(is_test=True)` enqueues no finalize; `is_test=False` still does.
+- [x] Gate at `reconcile.py:402`, comment citing D1/ADR 0014.
+- [x] Test: an extractor test run (`association_id=None`, `is_test=True`) that dies does not call `on_dead` (already true; pin it).
+- [x] Two existing tests (`test_the_watcher_and_the_tick_racing_collect_once`, `test_publish_happens_before_the_reap`) asserted a publish on a run the harness flags as a test run (no source, no association); they now use `source_id="s1"`, since both are about production runs.
 
 ### Task 3 · The drain job
 

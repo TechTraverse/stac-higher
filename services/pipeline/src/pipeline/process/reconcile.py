@@ -399,8 +399,10 @@ class Reconciler:
             PROCESS_RUNS.labels(outcome=status).inc()
         if wake:
             await self._wake_waiters(run)
-        if written == "succeeded":
-            # Only a SUCCESSFUL run publishes (ADR 0014).
+        if written == "succeeded" and not run.is_test:
+            # Only a SUCCESSFUL production run publishes (ADR 0014). A UI test
+            # run (#55 D1) is execution, not publication: its outputs stay
+            # under staging/runs/{run_id}/ for staging_cleanup to sweep.
             await self.enqueue_finalize(run.id, run.process_id)
         elif written == "dead" and run.association_id is not None and self.on_dead is not None:
             await self.on_dead(run, error or "run died")
