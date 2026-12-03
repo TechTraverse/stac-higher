@@ -1829,7 +1829,14 @@ which is not populated on `schedule` runs.
 
 ## Container images + scanning (C queue, epic #56)
 
-### I-122 · UI test runs are inserted and never drained 🔴
+### I-122 · UI test runs are inserted and never drained 🟢 (resolved 2026-12-03)
+**Resolved by #55:** `pipeline.process_check_drain`
+(`jobs/process_checks.py`, every minute) expires stale `pending` checks,
+starts fresh ones as flagged test runs on the check's revision through
+`trigger_run`, finishes checks from the run ledger, and fails lost ones. It is
+its own job rather than a run-tick leg, so a drain fault cannot stall
+production runs. A test run never publishes (`Reconciler._after_commit`).
+Original report:
 `POST /api/processes/[id]/test` INSERTs a `process_checks` row (the ADR
 0004 bridge, M5-A) and the UI polls it, but no registered pipeline job has
 ever called `claim_process_checks` / `attach_check_run` / `finish_check`

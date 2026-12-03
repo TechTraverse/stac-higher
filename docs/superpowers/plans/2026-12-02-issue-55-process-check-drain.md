@@ -137,10 +137,11 @@ The expire leg uses `process_checks_pending_idx`. The finish and lost legs filte
 
 ### Task 7 · Docs
 
-- [ ] `docs/ISSUES.md` I-122 → resolved (keep the entry, mark ✅, one line on the fix, `Tracked in: GitHub #55` stays).
-- [ ] `docs/processes.md`: what a test run does, that it does not publish (D1), counts toward the ceiling, expires after 15 min if not started.
-- [ ] `docs/FEATURES.md` Phase 9 row: test-run drain entry point.
-- [ ] `services/pipeline/README.md` env table + `docs/backend.md`: the three new settings.
+- [x] `docs/ISSUES.md` I-122 → resolved (keep the entry, mark ✅, one line on the fix, `Tracked in: GitHub #55` stays).
+- [x] `docs/processes.md`: what a test run does, that it does not publish (D1), counts toward the ceiling, expires after 15 min if not started.
+- [x] `docs/FEATURES.md` Phase 9 row: test-run drain entry point.
+- [x] `services/pipeline/README.md` env table + `docs/backend.md`: the three new settings.
+- [x] Also: `pipeline.process_check_drain` added to the pipeline README's jobs table, and the `/api/processes/[id]/test` route row in `docs/backend.md` now names the drain and says a test run never publishes.
 
 ### Task 8 · Gates
 
