@@ -6,13 +6,14 @@
 The drain's behaviour is unit-tested against `FakeProcessRepo`; this file
 proves the Postgres statements behind the seam do what the fake models:
 expiry, the claim (with its `deleted` join), the finishable sweep, the lost
-sweep and the `finish_check` guard.
+sweep, the `finish_check` guard, and the history sweep's retention delete.
 
 Safe against a shared database: the process is soft-deleted, so a live drain
 that claimed one of these checks would refuse it and start no run. The
 expire/lost sweeps are global UPDATEs, so their cutoffs sit in 1991 and the
 rows they target in 1990 — nothing real is that old. The claim targets rows
-dated 2100 with a 2099 floor for the same reason.
+dated 2100 with a 2099 floor for the same reason. The retention delete uses a
+~82-year window against rows finished in 1920.
 """
 
 import datetime as dt
@@ -64,13 +65,17 @@ async def proc():
             await conn.execute("DELETE FROM stac_higher.processes WHERE id = %s", (process_id,))
 
 
-async def _check(proc, *, requested_at, status="pending", run_id=None) -> str:
+async def _check(
+    proc, *, requested_at, status="pending", run_id=None, finished_at=None
+) -> str:
     async with await psycopg.AsyncConnection.connect(DATABASE_URL, autocommit=True) as conn:
         cur = await conn.execute(
             "INSERT INTO stac_higher.process_checks"
-            " (process_id, revision_id, requested_by, requested_at, status, run_id)"
-            " VALUES (%s, %s, 'itest', %s, %s, %s) RETURNING id",
-            (proc["process_id"], proc["revision_id"], requested_at, status, run_id),
+            " (process_id, revision_id, requested_by, requested_at, status, run_id,"
+            "  finished_at)"
+            " VALUES (%s, %s, 'itest', %s, %s, %s, %s) RETURNING id",
+            (proc["process_id"], proc["revision_id"], requested_at, status, run_id,
+             finished_at),
         )
         return str((await cur.fetchone())[0])
 
@@ -174,3 +179,22 @@ async def test_finish_check_never_overwrites_a_final_verdict(proc):
     assert not await repo.finish_check(check, status="failed", result={"error": "late"})
 
     assert await _state(check) == ("done", {"run_status": "succeeded"}, True, None)
+
+
+async def test_history_retention_deletes_only_old_finished_checks(proc):
+    from pipeline.history.sweep import PgHistoryRepo
+
+    ancient = dt.datetime(1920, 1, 1, tzinfo=dt.UTC)
+    done = await _check(proc, requested_at=ancient, status="done", finished_at=ancient)
+    failed = await _check(proc, requested_at=ancient, status="failed", finished_at=ancient)
+    running = await _check(proc, requested_at=ancient, status="running")
+    pending = await _check(proc, requested_at=ancient)
+    recent = await _check(proc, requested_at=OLD, status="done", finished_at=OLD)
+
+    n = await PgHistoryRepo(DATABASE_URL).delete_old_process_checks(30_000)
+
+    assert n == 2
+    assert await _state(done) is None and await _state(failed) is None
+    assert (await _state(running))[0] == "running"
+    assert (await _state(pending))[0] == "pending"
+    assert (await _state(recent))[0] == "done"

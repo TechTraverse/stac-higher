@@ -132,7 +132,8 @@ The expire leg uses `process_checks_pending_idx`. The finish and lost legs filte
 
 **Files:** `services/pipeline/src/pipeline/history/sweep.py`, `services/pipeline/src/pipeline/jobs/history.py`, history tests
 
-- [ ] `delete_old_process_checks(days)`: deletes `done`/`failed` rows past the window (never `pending`/`running`); reported in the hourly log line. Test against the history fake.
+- [x] `delete_old_process_checks(days)`: deletes `done`/`failed` rows past the window (never `pending`/`running`); reported in the hourly log line. Test against the history fake.
+- [x] As built: the window is `PROCESS_CHECKS_RETENTION_DAYS` (its own setting, not the connection-checks one), measured from `finished_at` (falling back to `requested_at`). `history_tick` takes a new `process_checks_days` argument; the hourly log line reports `process_checks_deleted`. The DB-gated `test_integration_process_checks.py` pins the DELETE.
 
 ### Task 7 · Docs
 
