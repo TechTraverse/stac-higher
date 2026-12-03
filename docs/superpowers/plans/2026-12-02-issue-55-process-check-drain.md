@@ -109,16 +109,17 @@ The expire leg uses `process_checks_pending_idx`. The finish and lost legs filte
 
 **File:** `services/pipeline/tests/test_process_check_drain.py` (new)
 
-- [ ] claim → `trigger_run` creates an `is_test` run on the **check's** revision (not current) → check attached, still `running`.
-- [ ] run `succeeded` → check `done`, result has `run_id`, `run_status`, `output_items`.
-- [ ] run `dead` / `cancelled` → check `failed` with the run's error; run `failed` (retry-pending) → check stays `running`.
-- [ ] pending older than max age → `failed` (expired) and **no run created** (the backlog case).
-- [ ] executor unavailable → nothing claimed, fresh checks stay `pending`, old ones expire.
-- [ ] deleted process → `failed`, no run; disabled process → run created.
-- [ ] `trigger_run` raises for one check → that check `failed`, the next check in the batch still starts.
-- [ ] start leg raises outright → finish leg still runs.
-- [ ] lost: `running`, no `run_id`, past max age + grace → `failed`.
-- [ ] rate-deferred run → attached, check `running`, no `run_now` enqueued (`trigger_run`'s existing rule).
+- [x] claim → `trigger_run` creates an `is_test` run on the **check's** revision (not current) → check attached, still `running`.
+- [x] run `succeeded` → check `done`, result has `run_id`, `run_status`, `output_items`.
+- [x] run `dead` / `cancelled` → check `failed` with the run's error; run `failed` (retry-pending) → check stays `running`.
+- [x] pending older than max age → `failed` (expired) and **no run created** (the backlog case).
+- [x] executor unavailable → nothing claimed, fresh checks stay `pending`, old ones expire.
+- [x] deleted process → `failed`, no run; disabled process → run created.
+- [x] `trigger_run` raises for one check → that check `failed`, the next check in the batch still starts.
+- [x] start leg raises outright → finish leg still runs.
+- [x] lost: `running`, no `run_id`, past max age + grace → `failed`.
+- [x] rate-deferred run → attached, check `running`, no `run_now` enqueued (`trigger_run`'s existing rule).
+- [x] Also covered: batching past one batch, the exception message never reaching the UI, a finished check never reopened, a check whose run row is gone, an expire-leg failure not blocking the start, an idle tick. Mutation-checked: removing the deleted-process refusal, the per-leg guard, or the expire leg each fails tests.
 
 ### Task 5 · Contract fixture
 
@@ -147,8 +148,8 @@ The expire leg uses `process_checks_pending_idx`. The finish and lost legs filte
 
 ## Review Focus
 
-1. **No catalog writes from a test run** (D1): `test_succeeded_test_run_does_not_finalize`.
-2. **The backlog never executes** (D5): `test_stale_pending_expires_without_a_run`.
-3. **Production runs are isolated from the drain** (D2): separate job; `test_start_leg_failure_still_finishes`.
-4. **Every terminal path closes the check, including app-side cancel** (D4): finish is a ledger sweep; `test_cancelled_run_fails_check`, `test_failed_retry_keeps_check_running`.
-5. **No check can stay `running` forever** (D6): `test_lost_check_fails`.
+1. **No catalog writes from a test run** (D1): `test_process_reconcile.py::test_a_succeeded_test_run_does_not_finalize`.
+2. **The backlog never executes** (D5): `test_process_check_drain.py::test_a_stale_pending_check_expires_without_a_run`.
+3. **Production runs are isolated from the drain** (D2): separate job; `test_a_start_leg_that_raises_does_not_stop_finish_or_lost`.
+4. **Every terminal path closes the check, including app-side cancel** (D4): finish is a ledger sweep; `test_a_dead_or_cancelled_run_fails_the_check_with_its_error`, `test_an_unfinished_run_keeps_the_check_running` (`failed` is retry-pending).
+5. **No check can stay `running` forever** (D6): `test_a_check_that_never_got_a_run_fails_as_lost_after_the_grace`, `test_a_check_whose_run_row_is_gone_fails_as_lost`.
