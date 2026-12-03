@@ -51,7 +51,7 @@ Every `pending` check older than `PROCESS_CHECK_MAX_AGE_SECONDS` (default `900`)
 
 ### D7 · Result shape, pinned by a contract fixture
 
-`result` = `{"run_id", "run_status", "output_items": <int>, "error": <str|null>}`. On expiry, refusal or lost: `{"error": …}` only, plus `run_id` when known. `error` is the run row's `error`, which the runs API already returns to the same readers, so this is not new exposure. The check status vocabulary (`pending|running|done|failed`, migration CHECK + `ApiProcessCheck` + pipeline strings) and the result keys get `tests/contract-fixtures/process-check.json` (`backend-invariants`: shared status strings ⇒ fixture), read by `contract-fixtures.test.ts` and `test_contract_fixtures.py`. No UI change: `TestRunCard` already stops at `done|failed` and renders `result` as JSON.
+`result` = `{"run_id", "run_status", "output_items": <int>, "error": <str|null>}`. On expiry, refusal or lost: `{"error": …}` only, plus `run_id` when known. `error` is the run row's `error`, which the runs API already returns to the same readers, so this is not new exposure (verified: the check poll route and `GET /api/processes/[id]/runs` both gate on `loadVisibleProcess`). **Ruled 2026-12-03: accepted, no redaction** (risk-review item 9a). A start failure still reports only the exception type. The check status vocabulary (`pending|running|done|failed`, migration CHECK + `ApiProcessCheck` + pipeline strings) and the result keys get `tests/contract-fixtures/process-check.json` (`backend-invariants`: shared status strings ⇒ fixture), read by `contract-fixtures.test.ts` and `test_contract_fixtures.py`. No UI change: `TestRunCard` already stops at `done|failed` and renders `result` as JSON.
 
 ### D8 · Accepted behaviour (documented, not changed)
 
