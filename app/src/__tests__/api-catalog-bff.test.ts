@@ -132,7 +132,7 @@ describe("path scoping", () => {
   ] as const)("forwards transaction shapes (%s /%s)", async (method, handler, path) => {
     const res = await call(handler, path, {
       method,
-      body: method === "DELETE" ? undefined : { id: "x" },
+      body: method === "DELETE" ? undefined : { id: path.split("/").pop() },
     });
     expect(res.status).toBe(201);
     expect(safeFetch).toHaveBeenCalledWith(
@@ -265,8 +265,8 @@ describe("retention & GC hooks (M2-F, ADR 0011)", () => {
 });
 
 describe("reserved item id _cube (Z-2, virtual cube spec §7)", () => {
-  const item = (id: string) => ({
-    type: "Feature", id, collection: "cube", geometry: null, properties: {}, links: [], assets: {},
+  const item = (id: string, collection = "cube") => ({
+    type: "Feature", id, collection, geometry: null, properties: {}, links: [], assets: {},
   });
   const handlers = { POST: postRoute, PUT: putRoute, DELETE: deleteRoute } as const;
   const send = (method: keyof typeof handlers, path: string, body?: unknown) =>
@@ -274,7 +274,7 @@ describe("reserved item id _cube (Z-2, virtual cube spec §7)", () => {
 
   it("refuses POSTing item _cube into any collection (422, not forwarded)", async () => {
     for (const collection of ["cube", "plain"]) {
-      const res = await send("POST", `collections/${collection}/items`, item("_cube"));
+      const res = await send("POST", `collections/${collection}/items`, item("_cube", collection));
       expect(res.status).toBe(422);
       expect((await res.json()).code).toBe("reserved_item_id");
     }
@@ -290,9 +290,12 @@ describe("reserved item id _cube (Z-2, virtual cube spec §7)", () => {
   });
 
   it("checks the body id as well as the path id, raw or percent-encoded", async () => {
-    expect((await send("PUT", "collections/cube/items/_cube", item("other"))).status).toBe(422);
-    expect((await send("PUT", "collections/cube/items/%5Fcube", item("other"))).status).toBe(422);
-    expect((await send("PUT", "collections/cube/items/other", item("_cube"))).status).toBe(422);
+    expect((await send("PUT", "collections/cube/items/_cube", item("_cube"))).status).toBe(422);
+    // A still-encoded id never reaches the reserved-id check: '%' is refused
+    // outright (400) because the checked and forwarded id could differ.
+    expect((await send("PUT", "collections/cube/items/%5Fcube", item("other"))).status).toBe(400);
+    // Body id differing from the path id is now refused before the reserved check.
+    expect((await send("PUT", "collections/cube/items/other", item("_cube"))).status).toBe(400);
     expect(safeFetch).not.toHaveBeenCalled();
   });
 
@@ -338,9 +341,9 @@ describe("session ownership rule (#213)", () => {
     ["item update", putRoute, "collections/c1/items/i1", "PUT"],
     ["item delete", deleteRoute, "collections/c1/items/i1", "DELETE"],
   ] as const;
-  const opts = (method: string, locals: Record<string, unknown>) => ({
+  const opts = (method: string, locals: Record<string, unknown>, path: string) => ({
     method,
-    body: method === "DELETE" ? undefined : { id: "x" },
+    body: method === "DELETE" ? undefined : { id: path.split("/").pop() },
     locals,
   });
 
@@ -348,7 +351,7 @@ describe("session ownership rule (#213)", () => {
     "refuses an operator outside the owning group: %s (403, nothing forwarded, no GC mark)",
     async (_n, handler, path, method) => {
       vi.mocked(getCollectionSettings).mockResolvedValue(owned());
-      const res = await call(handler, path, opts(method, outsider()));
+      const res = await call(handler, path, opts(method, outsider(), path));
       expect(res.status).toBe(403);
       expect(safeFetch).not.toHaveBeenCalled();
       expect(markAssetGcTolerant).not.toHaveBeenCalled();
@@ -363,7 +366,7 @@ describe("session ownership rule (#213)", () => {
       const res = await call(
         handler,
         path,
-        opts(method, sessionAs(["operator"], ["group-b"])),
+        opts(method, sessionAs(["operator"], ["group-b"]), path),
       );
       expect(res.status).toBe(201);
     },
@@ -374,7 +377,7 @@ describe("session ownership rule (#213)", () => {
     const res = await call(
       handler,
       path,
-      opts(method, sessionAs(["admin"], [])),
+      opts(method, sessionAs(["admin"], []), path),
     );
     expect(res.status).toBe(201);
   });
@@ -383,7 +386,7 @@ describe("session ownership rule (#213)", () => {
     "allows any operator on an unowned collection (ADR 0003): %s",
     async (_n, handler, path, method) => {
       // default beforeEach settings: groupId null
-      const res = await call(handler, path, opts(method, outsider()));
+      const res = await call(handler, path, opts(method, outsider(), path));
       expect(res.status).toBe(201);
     },
   );
@@ -408,7 +411,7 @@ describe("session ownership rule (#213)", () => {
     const res = await call(
       postRoute,
       "collections/c1/items",
-      opts("POST", sessionAs(["operator"], ["group-b"])),
+      opts("POST", sessionAs(["operator"], ["group-b"]), "collections/c1/items"),
     );
     expect(res.status).toBe(201);
   });
@@ -430,5 +433,116 @@ describe("session ownership rule (#213)", () => {
     });
     expect(res.status).toBe(401);
     expect(safeFetch).not.toHaveBeenCalled();
+  });
+});
+
+describe("id integrity: checked id === forwarded id (#213 follow-up)", () => {
+  const forwardedUrl = () => vi.mocked(safeFetch).mock.calls[0][0] as string;
+  const owned = () =>
+    makeCollectionSettings({ collectionId: "B", groupId: "group-b" });
+
+  it.each([
+    "collections/B%3Fx",
+    "collections/B%23x",
+    "collections/B%2Fx",
+    "collections/B?x",
+    "collections/B#x",
+    "collections/B%5Cx",
+    "collections/B\\x",
+    "collections/B%25x",
+    "collections/..",
+    "collections/.",
+    "collections/A/items/..",
+    "collections/A/items/.",
+    "collections/..%2FB",
+    "collections/B\u0000x",
+  ])("refuses unsafe id segment %s (400, nothing forwarded)", async (path) => {
+    const method = "DELETE";
+    const res = await call(deleteRoute, path, { method });
+    expect(res.status).toBe(400);
+    expect(safeFetch).not.toHaveBeenCalled();
+  });
+
+  it("the ownership check sees the id that is forwarded (encoded per segment)", async () => {
+    vi.mocked(getCollectionSettings).mockResolvedValue(owned());
+    const res = await call(deleteRoute, "collections/B", {
+      method: "DELETE",
+      locals: sessionAs(["operator"], ["group-a"]),
+    });
+    expect(res.status).toBe(403);
+    expect(getCollectionSettings).toHaveBeenCalledWith("B");
+  });
+
+  it("builds the upstream URL from validated ids with encodeURIComponent", async () => {
+    await call(putRoute, "collections/my col/items/é 1", {
+      method: "PUT",
+      body: { id: "é 1" },
+    });
+    expect(forwardedUrl()).toBe(
+      `${builtinCatalogUrl()}/collections/my%20col/items/%C3%A9%201`,
+    );
+  });
+});
+
+describe("body target must match the path (#213 follow-up)", () => {
+  const feature = (extra: Record<string, unknown> = {}) => ({
+    type: "Feature", geometry: null, properties: {}, ...extra,
+  });
+
+  it("refuses a collection PUT/PATCH whose body id differs", async () => {
+    for (const [h, m] of [[putRoute, "PUT"]] as const) {
+      const res = await call(h, "collections/c1", { method: m, body: { id: "other" } });
+      expect(res.status).toBe(400);
+    }
+    expect(safeFetch).not.toHaveBeenCalled();
+  });
+
+  it("refuses item POST with a different collection, PUT with a different id/collection", async () => {
+    expect(
+      (await call(postRoute, "collections/c1/items", { body: feature({ id: "i", collection: "other" }) })).status,
+    ).toBe(400);
+    expect(
+      (await call(postRoute, "collections/c1/items", {
+        body: { type: "FeatureCollection", features: [feature({ id: "a", collection: "c1" }), feature({ id: "b", collection: "other" })] },
+      })).status,
+    ).toBe(400);
+    expect(
+      (await call(putRoute, "collections/c1/items/i1", { method: "PUT", body: feature({ id: "other", collection: "c1" }) })).status,
+    ).toBe(400);
+    expect(
+      (await call(putRoute, "collections/c1/items/i1", { method: "PUT", body: feature({ id: "i1", collection: "other" }) })).status,
+    ).toBe(400);
+    expect(safeFetch).not.toHaveBeenCalled();
+  });
+
+  it("refuses JSON Patch operations on /id, /collection or the whole document", async () => {
+    const patchRoute = putRoute; // same handler; method drives behaviour
+    for (const path of ["/id", "/collection", ""]) {
+      const res = await call(patchRoute, "collections/c1/items/i1", {
+        method: "PATCH",
+        body: [{ op: "replace", path, value: "x" }],
+      });
+      expect(res.status).toBe(400);
+    }
+    expect(safeFetch).not.toHaveBeenCalled();
+  });
+
+  it("passes matching ids, absent ids, merge-patch bodies and other JSON Patch ops", async () => {
+    const ok = async (h: RouteHandler, path: string, method: string, body: unknown) => {
+      vi.mocked(safeFetch).mockResolvedValue(upstream() as never);
+      return (await call(h, path, { method, body })).status;
+    };
+    expect(await ok(putRoute, "collections/c1", "PUT", { id: "c1" })).toBe(201);
+    expect(await ok(putRoute, "collections/c1", "PUT", { title: "t" })).toBe(201);
+    expect(await ok(putRoute, "collections/c1/items/i1", "PUT", feature({ id: "i1", collection: "c1" }))).toBe(201);
+    expect(await ok(putRoute, "collections/c1/items/i1", "PATCH", { properties: { a: 1 } })).toBe(201);
+    expect(await ok(putRoute, "collections/c1/items/i1", "PATCH", [{ op: "add", path: "/properties/a", value: 1 }])).toBe(201);
+    expect(await ok(postRoute, "collections/c1/items", "POST", feature({ id: "new", collection: "c1" }))).toBe(201);
+  });
+
+  it("still forwards the original body bytes", async () => {
+    await call(putRoute, "collections/c1", { method: "PUT", body: { id: "c1", title: "t" } });
+    const opts = vi.mocked(safeFetch).mock.calls[0][1] as { body: ArrayBuffer };
+    expect(new TextDecoder().decode(opts.body)).toBe('{"id":"c1","title":"t"}');
   });
 });

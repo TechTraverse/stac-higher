@@ -82,6 +82,60 @@ function pathIds(path: string): { collection: string; item: string | null } | nu
   return null;
 }
 
+/**
+ * An id segment is safe to check AND forward only if URL machinery cannot
+ * reinterpret it: Astro hands `params.path` over `decodeURI`-decoded (so
+ * `%2E%2E` → `..` and `%5C` → `\`, while `%3F`/`%23`/`%2F` stay encoded), and
+ * the catalog would decode the forwarded URL again. Refuse empty, `.`/`..`,
+ * and anything containing `/ ? # % \` or a control character; STAC ids are
+ * otherwise free-form strings (no id pattern exists in the app), so spaces,
+ * unicode, `:` etc. remain legal.
+ */
+// eslint-disable-next-line no-control-regex
+const UNSAFE_ID = /[\u0000-\u001f\u007f/?#%\\]/;
+function isSafeIdSegment(seg: string): boolean {
+  return seg !== "" && seg !== "." && seg !== ".." && !UNSAFE_ID.test(seg);
+}
+
+/** Why a write body names a different target than the path, or null. */
+function bodyTargetMismatch(
+  doc: unknown,
+  method: string,
+  ids: { collection: string; item: string | null },
+  resourceType: "catalog_collection" | "catalog_item",
+): string | null {
+  if (typeof doc !== "object" || doc === null) return null;
+  if (Array.isArray(doc)) {
+    // JSON Patch: refuse operations that retarget or replace the document.
+    if (method !== "PATCH") return null;
+    for (const op of doc) {
+      const p = (op as { path?: unknown } | null)?.path;
+      if (p === "" || p === "/id" || p === "/collection") {
+        return `JSON Patch operations on '${String(p) || "(whole document)"}' are not allowed — the target is fixed by the URL`;
+      }
+    }
+    return null;
+  }
+  const body = doc as Record<string, unknown>;
+  if (resourceType === "catalog_collection") {
+    if (body.id !== undefined && body.id !== ids.collection) {
+      return `Body id must match the collection in the URL ("${ids.collection}")`;
+    }
+    return null;
+  }
+  const features = Array.isArray(body.features) ? body.features : [];
+  for (const f of [body, ...features]) {
+    const c = (f as { collection?: unknown } | null)?.collection;
+    if (c !== undefined && c !== ids.collection) {
+      return `Item collection must match the collection in the URL ("${ids.collection}")`;
+    }
+  }
+  if (ids.item !== null && body.id !== undefined && body.id !== ids.item) {
+    return `Body id must match the item in the URL ("${ids.item}")`;
+  }
+  return null;
+}
+
 const handler: APIRoute = async ({ params, request, cookies, locals }) => {
   const path = (params.path ?? "").replace(/\/+$/, "");
   const method = request.method.toUpperCase();
@@ -93,6 +147,20 @@ const handler: APIRoute = async ({ params, request, cookies, locals }) => {
   }
 
   const ids = pathIds(path);
+  if (ids && ![ids.collection, ids.item ?? "x"].every(isSafeIdSegment)) {
+    return jsonResponse(400, {
+      error:
+        "Collection and item ids in the URL must not be '.', '..', or contain '/', '?', '#', '%', '\\' or control characters",
+    });
+  }
+  // The upstream URL is rebuilt from the VALIDATED ids, so the id that was
+  // ownership-checked is exactly the id the catalog acts on.
+  const upstreamPath = ids
+    ? `collections/${encodeURIComponent(ids.collection)}` +
+      (txn.resourceType === "catalog_item"
+        ? `/items${ids.item !== null ? `/${encodeURIComponent(ids.item)}` : ""}`
+        : "")
+    : path;
   const bearerToken = locals.bearerToken;
   const isItemWrite = txn.resourceType === "catalog_item" && txn.action !== "delete";
 
@@ -251,6 +319,10 @@ const handler: APIRoute = async ({ params, request, cookies, locals }) => {
     // Z-2 (ADR 0022): `_cube` is reserved in every collection — it is a cube
     // repository's prefix, and a repository can outlive its sink row, so the
     // reservation does not depend on one (and cannot race a sink PUT).
+    if (ids) {
+      const mismatch = bodyTargetMismatch(doc, method, ids, txn.resourceType);
+      if (mismatch) return jsonResponse(400, { error: mismatch });
+    }
     if (isItemWrite && ids && writtenItemIds(ids.item, doc).some(isCubeItemId)) {
       return jsonResponse(422, {
         error: `Item id '${CUBE_ITEM_ID}' is reserved for cube repositories`,
@@ -285,7 +357,7 @@ const handler: APIRoute = async ({ params, request, cookies, locals }) => {
   }
 
   const response = await forwardUpstream(
-    `${builtinCatalogUrl()}/${path}`,
+    `${builtinCatalogUrl()}/${upstreamPath}`,
     { method, headers, body },
     FORWARDED_RESPONSE_HEADERS,
   );

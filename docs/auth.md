@@ -187,6 +187,13 @@ mark is written. This is checked **fail closed**: unreadable settings give
 `503`. The `externally_writable` precondition and the no-collection-create rule
 remain bearer-only; the archived item-write check stays best-effort.
 
+The checked id is also the forwarded id: each id segment is refused (400) if
+empty, `.`/`..`, or containing `/ ? # % \` or control characters, and the
+upstream URL is rebuilt with `encodeURIComponent` per segment. Body targets must
+match the URL (collection PUT/PATCH `id`; item `collection`, and `id` on item
+PUT/PATCH; JSON Patch ops on `/id`, `/collection` or the whole document are
+refused), otherwise 400. Applies to session and bearer callers alike.
+
 **Enforced-stack operator step (Phase 7, ADR 0015):** the auth-enforced
 overlay's proxy write policy exempts app-mediated writes via the
 `X-BFF-Auth` header, so `CATALOG_BFF_SHARED_SECRET` must be set on **both
