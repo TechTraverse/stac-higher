@@ -23,6 +23,7 @@ import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from pipeline.config import GC_HOLD_BACKOFF_SECONDS
 from pipeline.gc.repo import GcRepo
 from pipeline.metrics import GC_FAILURES
 from pipeline.storage.keys import CANONICAL_PREFIX
@@ -141,12 +142,14 @@ async def collect_tick(
                     "asset collect could not check the catalog; mark stays open",
                     extra={"mark_id": mark.id, "object_key": mark.object_key},
                 )
-                await repo.record_collect_error(mark.id, f"item check failed: {exc}")
+                await repo.defer_mark(
+                    mark.id, GC_HOLD_BACKOFF_SECONDS, f"item check failed: {exc}"
+                )
                 continue
             if present:
                 held += 1
                 GC_FAILURES.labels(stage="collect_held").inc()
-                logger.error(
+                logger.warning(
                     "asset collect held back: catalog item still exists",
                     extra={
                         "mark_id": mark.id,
@@ -155,7 +158,9 @@ async def collect_tick(
                         "item_id": mark.item_id,
                     },
                 )
-                await repo.record_collect_error(mark.id, "catalog item still exists")
+                await repo.defer_mark(
+                    mark.id, GC_HOLD_BACKOFF_SECONDS, "catalog item still exists"
+                )
                 continue
         try:
             deleted += await asyncio.to_thread(delete_under_prefix, mark.object_key)

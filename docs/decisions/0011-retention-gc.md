@@ -79,8 +79,13 @@ mark is involved.
   ever touches per-connection (destination) storage.
 - `asset_gc` rows are retained after collection as a small audit trail of
   byte deletions; M2-G's retention sweeps may prune them later.
-- Restoring an item within the grace window = re-ingest or re-create it; the
-  open mark for its prefix will still collect the OLD bytes when due, and
-  newly written objects under the same prefix would be deleted with them —
-  operators should clear the mark (or wait past collection) before re-using
-  an item id inside the grace window. Recorded as a residual in ISSUES.
+- Restoring an item within the grace window = re-ingest or re-create it. The
+  collector refuses to delete a mark's prefix while its catalog item exists
+  (#223), so the re-created item's bytes are protected: the old mark is held
+  (`collect_after` pushed back one hour each time, a warning logged, counted
+  as `collect_held`) for as long as the item exists. It never closes on its
+  own, and if the item is later deleted again the app's new mark is
+  deduplicated against the still-open old one (partial unique index
+  `asset_gc_open_key_idx`, `ON CONFLICT DO NOTHING`), so the prefix is
+  collected at the old mark's pushed-back `collect_after` (at most about an
+  hour), not after a fresh grace period. Recorded as a residual in ISSUES.

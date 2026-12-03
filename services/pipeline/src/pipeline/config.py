@@ -142,6 +142,9 @@ DEFAULT_HISTORY_RETENTION_DAYS = 365
 # Retention & GC (M2-F, ADR 0011). Batch size bounds one sweep tick's work;
 # large backlogs drain across the five-minute ticks.
 DEFAULT_GC_BATCH_ITEMS = 500
+#: How far a held asset_gc mark's ``collect_after`` is pushed (seconds), so
+#: held marks go to the back of the due queue instead of starving it (#223).
+GC_HOLD_BACKOFF_SECONDS = 3600
 
 # pgstac query queue (M3-A, spec §4.3/§4.6). `use_queue` is a SESSION GUC on
 # the writer's connections (pipeline/db/pgstac_session.py); the queue itself

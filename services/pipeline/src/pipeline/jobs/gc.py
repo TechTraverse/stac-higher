@@ -67,10 +67,8 @@ def register(queue: QueueBackend, settings: Settings) -> None:
                 "scheduled_timestamp": timestamp,
             },
         )
-        if result.errors or result.held:
-            raise RuntimeError(
-                f"asset collect had {result.errors} error(s), {result.held} held back"
-            )
+        if result.errors:  # held marks are a hold, not a failure
+            raise RuntimeError(f"asset collect had {result.errors} error(s)")
 
     queue.register_periodic(retention_gc, name=RETENTION_JOB_NAME, cron=CRON)
     queue.register_periodic(asset_collect, name=COLLECT_JOB_NAME, cron=CRON)

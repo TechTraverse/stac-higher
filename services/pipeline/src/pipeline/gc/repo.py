@@ -151,6 +151,12 @@ class GcRepo(abc.ABC):
         """Stamp ``collected_at`` (and clear any prior error)."""
 
     @abc.abstractmethod
+    async def defer_mark(self, mark_id: str, delay_seconds: int, error: str) -> None:
+        """Hold a due mark back: ``collect_after = now() + delay`` and record
+        ``error``. Pushes it behind the rest of the due queue so held marks
+        cannot starve ``list_due_marks`` (#223)."""
+
+    @abc.abstractmethod
     async def record_collect_error(self, mark_id: str, error: str) -> None:
         """Keep the mark open with the error — retried next tick."""
 
@@ -314,5 +320,17 @@ class PgGcRepo(GcRepo):
             await conn.execute(
                 "UPDATE stac_higher.asset_gc SET error = %s WHERE id = %s",
                 (error, mark_id),
+            )
+            await conn.commit()
+
+    async def defer_mark(  # pragma: no cover
+        self, mark_id: str, delay_seconds: int, error: str
+    ) -> None:
+        async with await self._connect() as conn:
+            await conn.execute(
+                "UPDATE stac_higher.asset_gc"
+                " SET collect_after = now() + make_interval(secs => %s), error = %s"
+                " WHERE id = %s AND collected_at IS NULL",
+                (delay_seconds, error, mark_id),
             )
             await conn.commit()

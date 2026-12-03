@@ -28,6 +28,11 @@ class FakeGcRepo(GcRepo):
     #: item ids (collection, id) still in the catalog; the collector's guard
     catalog: set[tuple[str, str]] = field(default_factory=set)
     item_exists_raises: bool = False
+    #: mark id -> seconds it was deferred by (fake clock: deferred marks drop
+    #: out of list_due_marks until ``now`` passes their new time)
+    deferred: dict[str, int] = field(default_factory=dict)
+    now: float = 0.0
+    not_before: dict[str, float] = field(default_factory=dict)
 
     async def list_gc_collections(self) -> list[RetentionCollection]:
         return list(self.collections)
@@ -84,10 +89,17 @@ class FakeGcRepo(GcRepo):
         return (collection_id, item_id) in self.catalog
 
     async def list_due_marks(self, limit: int) -> list[DueMark]:
-        return list(self.due)[:limit]
+        ready = [m for m in self.due if self.not_before.get(m.id, 0.0) <= self.now]
+        return ready[:limit]
+
+    async def defer_mark(self, mark_id: str, delay_seconds: int, error: str) -> None:
+        self.deferred[mark_id] = delay_seconds
+        self.not_before[mark_id] = self.now + delay_seconds
+        self.errors.append((mark_id, error))
 
     async def record_collected(self, mark_id: str) -> None:
         self.collected.append(mark_id)
+        self.due = [m for m in self.due if m.id != mark_id]
 
     async def record_collect_error(self, mark_id: str, error: str) -> None:
         self.errors.append((mark_id, error))
@@ -388,3 +400,49 @@ class TestJobsSurfaceFailure:
         with pytest.raises(RuntimeError, match="1 failure"):
             await handlers["pipeline.retention_gc"](0)
         assert ("ok", "x") in repo.deleted_items
+
+
+class TestHeldMarksDoNotStarve:
+    async def test_held_marks_at_the_front_do_not_block_the_rest(self):
+        held = [DueMark(f"h{i}", f"assets/c/h{i}/", "c", f"h{i}") for i in range(3)]
+        good = [DueMark("g1", "assets/c/g1/", "c", "g1")]
+        repo = FakeGcRepo(due=held + good, catalog={("c", f"h{i}") for i in range(3)})
+        swept: list[str] = []
+
+        def deleter(prefix: str) -> int:
+            swept.append(prefix)
+            return 1
+
+        first = await collect_tick(repo, deleter, batch_limit=3)
+        assert first.held == 3 and swept == []
+        assert set(repo.deferred) == {"h0", "h1", "h2"}
+
+        # next tick: the held marks are not re-examined, the good one goes
+        second = await collect_tick(repo, deleter, batch_limit=3)
+        assert second.held == 0
+        assert swept == ["assets/c/g1/"]
+
+        # after the back-off elapses they are looked at again
+        repo.now += 3601
+        third = await collect_tick(repo, deleter, batch_limit=3)
+        assert third.held == 3
+
+    async def test_collect_job_does_not_raise_for_held_marks(self, monkeypatch):
+        from pipeline.jobs import gc as gc_job
+
+        repo = FakeGcRepo(
+            due=[DueMark("h", "assets/c/h/", "c", "h")], catalog={("c", "h")}
+        )
+        monkeypatch.setattr(gc_job, "PgGcRepo", lambda url: repo)
+        monkeypatch.setattr(gc_job, "build_platform_client", lambda s: object())
+        found: dict = {}
+
+        class Q:
+            def register_periodic(self, fn, *, name, cron):
+                found[name] = fn
+
+        from pipeline.config import Settings
+
+        gc_job.register(Q(), Settings())
+        await found["pipeline.asset_collect"](0)  # must not raise
+        assert repo.deferred == {"h": 3600}
