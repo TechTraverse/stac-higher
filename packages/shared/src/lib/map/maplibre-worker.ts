@@ -1,8 +1,13 @@
 /// <reference types="vite/client" />
 /**
- * Where maplibre-gl 6 loads its web worker from. Imported for its side effect
- * by every module that constructs a maplibre map (`StacMap`,
- * `ItemGeometryEditor`), before the first map exists.
+ * Where maplibre-gl 6 loads its web worker from. Every module that constructs
+ * a maplibre map (`StacMap`, `ItemGeometryEditor`) passes this URL to its
+ * `<Map workerUrl>`; react-map-gl applies it with `setWorkerUrl` after it
+ * lazily imports maplibre-gl and before it constructs the map.
+ *
+ * This module must NOT import `maplibre-gl` itself: it is reachable from the
+ * shared barrel, so a static import would put the whole map library into the
+ * script every page loads (`scripts/check-bundle.mjs` guards that).
  *
  * maplibre 6 ships ESM and, by default, loads its worker from the file next to
  * its own module: `new URL("./maplibre-gl-worker.mjs", import.meta.url)`. The
@@ -17,10 +22,7 @@
  * and that import would 404), and hands back the emitted URL. maplibre starts
  * it as a module worker; the configs set `worker.format: "es"` to match.
  */
-import { setWorkerUrl } from "maplibre-gl";
 import workerUrl from "maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url";
-
-setWorkerUrl(workerUrl);
 
 /** The worker URL maplibre was given (exported so a test can pin it). */
 export const MAPLIBRE_WORKER_URL: string = workerUrl;

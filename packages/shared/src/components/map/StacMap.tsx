@@ -5,8 +5,8 @@ import Map, { NavigationControl, ScaleControl } from "react-map-gl/maplibre";
 import type { MapRef, MapMouseEvent } from "react-map-gl/maplibre";
 import type { LngLatBoundsLike } from "maplibre-gl";
 import "maplibre-gl/dist/maplibre-gl.css";
-// Before any map is constructed: maplibre 6 cannot find its worker once bundled.
-import "@shared/lib/map/maplibre-worker";
+// maplibre 6 cannot find its worker once bundled; passed as <Map workerUrl>.
+import { MAPLIBRE_WORKER_URL } from "@shared/lib/map/maplibre-worker";
 
 const BASEMAP_DARK =
   "https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json";
@@ -70,6 +70,7 @@ export function StacMap({
   return (
     <Map
       ref={mapRef}
+      workerUrl={MAPLIBRE_WORKER_URL}
       initialViewState={initialViewState}
       style={{ width: "100%", height: "100%" }}
       mapStyle={theme === "dark" ? BASEMAP_DARK : BASEMAP_LIGHT}
