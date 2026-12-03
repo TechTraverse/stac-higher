@@ -145,9 +145,9 @@ The expire leg uses `process_checks_pending_idx`. The finish and lost legs filte
 
 ### Task 8 · Gates
 
-- [ ] `uv run ruff check .` and `uv run pytest` in `services/pipeline/`.
-- [ ] `npm run verify` at the repo root.
-- [ ] PR: `#55: drain process_checks so UI test runs run (and don't publish)`, body `Closes #55`, gates run, lead-only live check, D1 ruling recorded, deviation from the issue: separate job instead of a run-tick leg (D2), `trigger_run` instead of `process_trigger` (D3).
+- [x] `uv run ruff check .` and `uv run pytest` in `services/pipeline/` (2805 passed). DB-gated `test_integration_process_checks.py` 6/6 against the compose database. `test_integration_process_reconcile.py::test_wake_capacity_waiters_clears_the_oldest_on_the_profile` is intermittent with and without this branch (5 of 6 runs failed on main's code); not touched here.
+- [x] `npm run verify` at the repo root: typecheck 0 errors, build green, 2499 tests pass; `ingest-form-extractor.test.tsx` times out at 5000 ms under full-suite load, identically on main's app code (passes alone).
+- [x] PR: `#55: drain process_checks so UI test runs run (and don't publish)`, body `Closes #55`, gates run, lead-only live check, D1 ruling recorded, deviation from the issue: separate job instead of a run-tick leg (D2), `trigger_run` instead of `process_trigger` (D3).
 
 ## Review Focus
 
