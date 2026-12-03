@@ -124,6 +124,13 @@ ADR 0009 "delete the data, keep the record" state; delete events never
 propagate to destinations) and `asset_collect` deletes due prefixes. The app
 marks on BFF item/collection deletes; `archived` refuses item writes and new
 associations (409). Nothing is deleted on an unconfigured platform.
+Failures are loud (#223): a failed expiry query or catalog delete is logged
+(`extra` carries `collection_id`/`item_id`), counted in
+`pipeline_gc_failures_total{stage}`, and does not stop the other collections;
+the `retention_gc` job then raises so the run shows as failed. The collector
+holds back any due mark whose catalog item still exists (`stage="collect_held"`,
+mark error "catalog item still exists") — bytes are never removed from under a
+live item; the next retention tick retries the delete.
 Residuals (grace-window item-id reuse, datetime-keyed retention): I-59.
 
 ## Cube repositories (Z-6, ADR 0022)

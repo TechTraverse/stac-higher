@@ -22,6 +22,12 @@ class FakeGcRepo(GcRepo):
     collected: list[str] = field(default_factory=list)
     errors: list[tuple[str, str]] = field(default_factory=list)
     delete_ok: bool = True
+    #: collection ids whose expiry query raises / item ids whose delete raises
+    list_raises: set[str] = field(default_factory=set)
+    delete_raises: set[str] = field(default_factory=set)
+    #: item ids (collection, id) still in the catalog; the collector's guard
+    catalog: set[tuple[str, str]] = field(default_factory=set)
+    item_exists_raises: bool = False
 
     async def list_gc_collections(self) -> list[RetentionCollection]:
         return list(self.collections)
@@ -38,6 +44,8 @@ class FakeGcRepo(GcRepo):
         retention_max_items: int | None = None,
     ) -> list[str]:
         self.expired_calls.append((collection_id, retention_days, limit, retention_max_items))
+        if collection_id in self.list_raises:
+            raise RuntimeError("statement timeout")
         return list(self.expired.get(collection_id, []))[:limit]
 
     async def mark_asset_prefix(
@@ -62,10 +70,18 @@ class FakeGcRepo(GcRepo):
         return True
 
     async def delete_item(self, item_id: str, collection_id: str) -> bool:
+        if item_id in self.delete_raises:
+            raise RuntimeError("deadlock detected")
         if not self.delete_ok:
             return False
         self.deleted_items.append((collection_id, item_id))
+        self.catalog.discard((collection_id, item_id))
         return True
+
+    async def item_exists(self, item_id: str, collection_id: str) -> bool:
+        if self.item_exists_raises:
+            raise RuntimeError("connection refused")
+        return (collection_id, item_id) in self.catalog
 
     async def list_due_marks(self, limit: int) -> list[DueMark]:
         return list(self.due)[:limit]
@@ -251,3 +267,124 @@ async def test_archived_ignores_the_count_cap():
     )
     await retention_tick(repo, batch_limit=100)
     assert repo.expired_calls == [("c", None, 100, None)]
+
+
+# --- failures are surfaced, never swallowed (#223) --------------------------- #
+
+
+class TestFailuresAreVisible:
+    async def test_list_failure_is_logged_counted_and_others_still_swept(self, caplog):
+        repo = FakeGcRepo(
+            collections=[
+                RetentionCollection("big", 14, 7),
+                RetentionCollection("small", 14, 7),
+            ],
+            expired={"small": ["s1"]},
+            list_raises={"big"},
+        )
+        with caplog.at_level("ERROR", logger="pipeline.gc.sweep"):
+            result = await retention_tick(repo, batch_limit=100)
+        assert result.failures == 1
+        assert result.collections == 2
+        assert result.expired_items == 1
+        assert ("small", "s1") in repo.deleted_items
+        rec = next(r for r in caplog.records if "could not list" in r.message)
+        assert rec.collection_id == "big"
+        assert "big" not in rec.getMessage()  # identifiers live in extra
+
+    async def test_delete_failure_is_logged_counted_and_loop_continues(self, caplog):
+        repo = FakeGcRepo(
+            collections=[RetentionCollection("c", 14, 7)],
+            expired={"c": ["bad", "good"]},
+            delete_raises={"bad"},
+        )
+        with caplog.at_level("ERROR", logger="pipeline.gc.sweep"):
+            result = await retention_tick(repo, batch_limit=100)
+        assert result.failures == 1
+        assert result.expired_items == 1
+        assert repo.deleted_items == [("c", "good")]
+        rec = next(r for r in caplog.records if "delete a catalog item" in r.message)
+        assert (rec.collection_id, rec.item_id) == ("c", "bad")
+
+    async def test_failure_increments_the_metric(self):
+        from pipeline.metrics import GC_FAILURES
+
+        before = GC_FAILURES.labels(stage="list_expired")._value.get()
+        repo = FakeGcRepo(
+            collections=[RetentionCollection("big", 14, 7)], list_raises={"big"}
+        )
+        await retention_tick(repo, batch_limit=100)
+        assert GC_FAILURES.labels(stage="list_expired")._value.get() == before + 1
+
+    async def test_failed_item_delete_never_leads_to_its_files_being_collected(self):
+        # Full sequence with grace already elapsed: mark, failed delete, collect.
+        repo = FakeGcRepo(
+            collections=[RetentionCollection("c", 14, 0)],
+            expired={"c": ["i1"]},
+            delete_raises={"i1"},
+            catalog={("c", "i1")},
+        )
+        await retention_tick(repo, batch_limit=100)
+        assert len(repo.marks) == 1
+        repo.due = [DueMark("m1", repo.marks[0]["prefix"], "c", "i1")]
+        swept: list[str] = []
+
+        def deleter(prefix: str) -> int:
+            swept.append(prefix)
+            return 1
+
+        result = await collect_tick(repo, deleter, batch_limit=10)
+        assert swept == []
+        assert repo.collected == []
+        assert result.held == 1
+        assert repo.errors[0][0] == "m1"
+
+    async def test_collects_once_the_item_is_really_gone(self):
+        repo = FakeGcRepo(due=[DueMark("m1", "assets/c/i1/", "c", "i1")])  # not in catalog
+        result = await collect_tick(repo, lambda p: 2, batch_limit=10)
+        assert result.collected_marks == 1
+        assert result.held == 0
+
+    async def test_catalog_check_failure_holds_the_mark(self):
+        repo = FakeGcRepo(
+            due=[DueMark("m1", "assets/c/i1/", "c", "i1")], item_exists_raises=True
+        )
+        swept: list[str] = []
+        result = await collect_tick(
+            repo, lambda p: swept.append(p) or 1, batch_limit=10
+        )
+        assert swept == []
+        assert result.errors == 1
+        assert repo.collected == []
+
+    async def test_collection_scoped_marks_skip_the_item_check(self):
+        repo = FakeGcRepo(due=[DueMark("m1", "assets/c/", "c", None)], item_exists_raises=True)
+        result = await collect_tick(repo, lambda p: 1, batch_limit=10)
+        assert result.collected_marks == 1
+
+
+class TestJobsSurfaceFailure:
+    async def _handlers(self, monkeypatch, repo):
+        from pipeline.config import Settings
+        from pipeline.jobs import gc as gc_job
+
+        monkeypatch.setattr(gc_job, "PgGcRepo", lambda url: repo)
+        found: dict = {}
+
+        class Q:
+            def register_periodic(self, fn, *, name, cron):
+                found[name] = fn
+
+        gc_job.register(Q(), Settings())
+        return found
+
+    async def test_retention_job_raises_after_sweeping_everything(self, monkeypatch):
+        repo = FakeGcRepo(
+            collections=[RetentionCollection("big", 14, 7), RetentionCollection("ok", 14, 7)],
+            expired={"ok": ["x"]},
+            list_raises={"big"},
+        )
+        handlers = await self._handlers(monkeypatch, repo)
+        with pytest.raises(RuntimeError, match="1 failure"):
+            await handlers["pipeline.retention_gc"](0)
+        assert ("ok", "x") in repo.deleted_items

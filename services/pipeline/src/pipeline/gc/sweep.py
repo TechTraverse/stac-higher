@@ -24,6 +24,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from pipeline.gc.repo import GcRepo
+from pipeline.metrics import GC_FAILURES
 from pipeline.storage.keys import CANONICAL_PREFIX
 
 logger = logging.getLogger(__name__)
@@ -43,21 +44,34 @@ class RetentionTickResult:
     collections: int
     expired_items: int
     marks_created: int
+    #: Collections whose expiry query failed + item deletes that failed. The
+    #: tick keeps going past each one; the job raises at the end if > 0.
+    failures: int = 0
 
 
 async def retention_tick(repo: GcRepo, *, batch_limit: int) -> RetentionTickResult:
     collections = 0
     expired = 0
     marks = 0
+    failures = 0
     for c in await repo.list_gc_collections():
         collections += 1
         reason = REASON_ARCHIVE if c.archived else REASON_RETENTION
-        items = await repo.list_expired_items(
-            c.collection_id,
-            c.retention_days,
-            batch_limit,
-            retention_max_items=c.retention_max_items,
-        )
+        try:
+            items = await repo.list_expired_items(
+                c.collection_id,
+                c.retention_days,
+                batch_limit,
+                retention_max_items=c.retention_max_items,
+            )
+        except Exception:  # one collection's failure must not stop the others
+            failures += 1
+            GC_FAILURES.labels(stage="list_expired").inc()
+            logger.exception(
+                "retention sweep could not list expired items; collection skipped",
+                extra={"collection_id": c.collection_id},
+            )
+            continue
         for item_id in items:
             # Mark BEFORE delete — see module docstring. (The repository's
             # shared insert refuses a cube repository's prefix — ADR 0022.)
@@ -69,10 +83,26 @@ async def retention_tick(repo: GcRepo, *, batch_limit: int) -> RetentionTickResu
                 c.gc_grace_days,
             ):
                 marks += 1
-            if await repo.delete_item(item_id, c.collection_id):
+            try:
+                deleted = await repo.delete_item(item_id, c.collection_id)
+            except Exception:
+                # The mark stays; the collector will not touch the bytes while
+                # the item is still in the catalog (collect_tick guard), and
+                # the next tick retries this delete.
+                failures += 1
+                GC_FAILURES.labels(stage="delete_item").inc()
+                logger.exception(
+                    "retention sweep could not delete a catalog item",
+                    extra={"collection_id": c.collection_id, "item_id": item_id},
+                )
+                continue
+            if deleted:
                 expired += 1
     return RetentionTickResult(
-        collections=collections, expired_items=expired, marks_created=marks
+        collections=collections,
+        expired_items=expired,
+        marks_created=marks,
+        failures=failures,
     )
 
 
@@ -81,6 +111,8 @@ class CollectTickResult:
     collected_marks: int
     deleted_objects: int
     errors: int
+    #: Due marks skipped because their catalog item is still present.
+    held: int = 0
 
 
 async def collect_tick(
@@ -93,11 +125,43 @@ async def collect_tick(
     collected = 0
     deleted = 0
     errors = 0
+    held = 0
     for mark in await repo.list_due_marks(batch_limit):
+        # Never remove bytes from under a live catalog item (#223): the mark is
+        # written BEFORE the catalog delete, so a failed/crashed delete leaves
+        # a due mark whose item still exists. Leave the mark open; the
+        # retention sweep retries the delete and the mark is collected after.
+        if mark.item_id is not None and mark.collection_id is not None:
+            try:
+                present = await repo.item_exists(mark.item_id, mark.collection_id)
+            except Exception as exc:  # cannot prove the item is gone: hold
+                errors += 1
+                GC_FAILURES.labels(stage="collect").inc()
+                logger.exception(
+                    "asset collect could not check the catalog; mark stays open",
+                    extra={"mark_id": mark.id, "object_key": mark.object_key},
+                )
+                await repo.record_collect_error(mark.id, f"item check failed: {exc}")
+                continue
+            if present:
+                held += 1
+                GC_FAILURES.labels(stage="collect_held").inc()
+                logger.error(
+                    "asset collect held back: catalog item still exists",
+                    extra={
+                        "mark_id": mark.id,
+                        "object_key": mark.object_key,
+                        "collection_id": mark.collection_id,
+                        "item_id": mark.item_id,
+                    },
+                )
+                await repo.record_collect_error(mark.id, "catalog item still exists")
+                continue
         try:
             deleted += await asyncio.to_thread(delete_under_prefix, mark.object_key)
         except Exception as exc:  # storage outage must not kill the sweep
             errors += 1
+            GC_FAILURES.labels(stage="collect").inc()
             logger.warning(
                 "asset collect failed; mark stays open",
                 extra={"mark_id": mark.id, "object_key": mark.object_key},
@@ -107,5 +171,5 @@ async def collect_tick(
         await repo.record_collected(mark.id)
         collected += 1
     return CollectTickResult(
-        collected_marks=collected, deleted_objects=deleted, errors=errors
+        collected_marks=collected, deleted_objects=deleted, errors=errors, held=held
     )

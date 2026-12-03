@@ -43,6 +43,7 @@ __all__ = [
     "DELIVERY_SECONDS",
     "FINALIZE_BYTES",
     "FINALIZE_ITEMS",
+    "GC_FAILURES",
     "INGEST_BYTES",
     "INGEST_EVENTS",
     "INGEST_FETCH_TRANSFERS",
@@ -190,6 +191,16 @@ ALERTS = Counter(
     "pipeline_alerts_total",
     "Alert lifecycle events, written by the flow monitor and the image alert writer",
     ["event"],  # raised | auto_resolved
+    registry=REGISTRY,
+)
+
+GC_FAILURES = Counter(
+    "pipeline_gc_failures_total",
+    "Retention/GC steps that failed or were held back (#223): list_expired "
+    "(expiry query errored), delete_item (catalog delete errored), "
+    "collect_held (due mark skipped because its catalog item still exists), "
+    "collect (storage delete errored)",
+    ["stage"],
     registry=REGISTRY,
 )
 

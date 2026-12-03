@@ -83,6 +83,11 @@ class DueMark:
 
     id: str
     object_key: str  # key PREFIX under the platform bucket
+    #: The catalog item this mark was written for, when it is item-scoped
+    #: (whole-collection and cube marks carry None). The collector refuses to
+    #: delete bytes while that item is still in the catalog.
+    collection_id: str | None = None
+    item_id: str | None = None
 
 
 class GcRepo(abc.ABC):
@@ -108,7 +113,8 @@ class GcRepo(abc.ABC):
         now - retention_days, and beyond the newest ``retention_max_items``
         by datetime. Both None means ALL item ids — that is how
         ``list_gc_collections`` expresses the archive path. Batched by
-        ``limit``; the periodic sweep drains large backlogs across ticks."""
+        ``limit``; the periodic sweep drains large backlogs across ticks.
+        A query error is logged and RAISED, never returned as "no items"."""
 
     @abc.abstractmethod
     async def mark_asset_prefix(
@@ -126,7 +132,15 @@ class GcRepo(abc.ABC):
     @abc.abstractmethod
     async def delete_item(self, item_id: str, collection_id: str) -> bool:
         """``pgstac.delete_item`` — failure-tolerant (an item already gone, or
-        a pgstac-less dev DB, must not kill the sweep). True on success."""
+        a pgstac-less dev DB, must not kill the sweep). True on success.
+        A database error is logged and RAISED — the sweep counts it and moves
+        on; it must never look like success (#223)."""
+
+    @abc.abstractmethod
+    async def item_exists(self, item_id: str, collection_id: str) -> bool:
+        """True while the item is still in the catalog. The collector's guard:
+        bytes are never removed from under a live catalog item (#223). Raises
+        on a database error."""
 
     @abc.abstractmethod
     async def list_due_marks(self, limit: int) -> list[DueMark]:
@@ -190,7 +204,8 @@ class PgGcRepo(GcRepo):
         # parameterised over NULLs, because `OFFSET NULL` is an error, not a
         # no-op.
         async with await self._connect() as conn:
-            # pgstac may be absent on a dev/unit DB — treat as no items.
+            # A failure here is logged and re-raised (#223); silently
+            # returning [] would switch retention off with no trace.
             try:
                 if retention_days is None and retention_max_items is None:
                     # archived (or a settings row with no rule at all)
@@ -225,7 +240,16 @@ class PgGcRepo(GcRepo):
                     cur = await conn.execute(sql, tuple(params))
                 rows = await cur.fetchall()
             except Exception:
-                return []
+                logger.exception(
+                    "listing expired items failed",
+                    extra={
+                        "collection_id": collection_id,
+                        "retention_days": retention_days,
+                        "retention_max_items": retention_max_items,
+                        "batch_limit": limit,
+                    },
+                )
+                raise
         return [str(r[0]) for r in rows]
 
     async def mark_asset_prefix(  # pragma: no cover
@@ -249,18 +273,33 @@ class PgGcRepo(GcRepo):
                 return True
             except Exception:
                 await conn.rollback()
-                return False
+                logger.exception(
+                    "catalog item delete failed",
+                    extra={"item_id": item_id, "collection_id": collection_id},
+                )
+                raise
+
+    async def item_exists(self, item_id: str, collection_id: str) -> bool:  # pragma: no cover
+        async with await self._connect() as conn:
+            cur = await conn.execute(
+                "SELECT 1 FROM pgstac.items WHERE id = %s AND collection = %s LIMIT 1",
+                (item_id, collection_id),
+            )
+            return await cur.fetchone() is not None
 
     async def list_due_marks(self, limit: int) -> list[DueMark]:  # pragma: no cover
         async with await self._connect() as conn:
             cur = await conn.execute(
-                "SELECT id, object_key FROM stac_higher.asset_gc"
+                "SELECT id, object_key, collection_id, item_id FROM stac_higher.asset_gc"
                 " WHERE collected_at IS NULL AND collect_after <= now()"
                 " ORDER BY collect_after LIMIT %s",
                 (limit,),
             )
             rows = await cur.fetchall()
-        return [DueMark(id=str(r[0]), object_key=r[1]) for r in rows]
+        return [
+            DueMark(id=str(r[0]), object_key=r[1], collection_id=r[2], item_id=r[3])
+            for r in rows
+        ]
 
     async def record_collected(self, mark_id: str) -> None:  # pragma: no cover
         async with await self._connect() as conn:
