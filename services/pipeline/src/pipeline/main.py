@@ -40,6 +40,7 @@ from pipeline.jobs import (
     notify,
     pgstac_drain,
     process,
+    process_checks,
     staging_cleanup,
 )
 from pipeline.log import configure_logging
@@ -91,6 +92,10 @@ def build_queue(settings: Settings) -> ProcrastinateQueue:
     # item_event leg and the cron tick queue runs through the §7 rate
     # ceiling; the run tick executes them behind the ADR 0013 executor.
     process.register(queue, settings)
+    # #55 (ADR 0004): drain process_checks -- a UI "Run once" becomes a flagged
+    # test run (never published) and the check gets its verdict. Its own job so
+    # a drain fault cannot stall the run tick.
+    process_checks.register(queue, settings)
     # C-2 (ADR 0021): drain image_scans -- the scanner as a platform run, one
     # at a time deployment-wide, the verdict evaluated here (spec §8.1).
     image_scans.register(queue, settings)

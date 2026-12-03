@@ -99,10 +99,11 @@ The expire leg uses `process_checks_pending_idx`. The finish and lost legs filte
 
 **Files:** `services/pipeline/src/pipeline/jobs/process_checks.py` (new), `services/pipeline/src/pipeline/main.py`, `services/pipeline/src/pipeline/config.py`
 
-- [ ] `config.py`: `process_check_max_age_seconds` (`PROCESS_CHECK_MAX_AGE_SECONDS`, 900), `process_check_lost_grace_seconds` (`PROCESS_CHECK_LOST_GRACE_SECONDS`, 600), `process_checks_retention_days` (`PROCESS_CHECKS_RETENTION_DAYS`, 30).
-- [ ] `drain_checks_tick(repo, *, now, enqueue_now, executor_available, max_age, lost_grace, batch_size=20, max_batches=50) -> DrainResult`, a pure function over the seam (like `drain.drain_tick`), legs in order: expire → start (skipped when `not executor_available`) → finish → fail lost. Each leg wrapped so a raise is logged and the next leg still runs. Per-check start failures (`trigger_run` raises) → that check `failed` with `{"error": "could not start: <type>"}`, logged with `exc_info`, loop continues.
-- [ ] `register(queue, settings)`: builds `PgProcessRepo`, `executor_available = _executor_or_none(settings, JOB_CHECK_DRAIN) is not None`, `enqueue_now` → `queue.enqueue(JOB_RUN_NOW, {"run_id": …})`; `queue.register_periodic(..., cron="* * * * *")`. One `logger.info` per tick with counts, only when non-zero.
-- [ ] `main.py`: `process_checks.register(queue, settings)` after `process.register`.
+- [x] `config.py`: `process_check_max_age_seconds` (`PROCESS_CHECK_MAX_AGE_SECONDS`, 900), `process_check_lost_grace_seconds` (`PROCESS_CHECK_LOST_GRACE_SECONDS`, 600), `process_checks_retention_days` (`PROCESS_CHECKS_RETENTION_DAYS`, 30).
+- [x] `drain_checks_tick(repo, *, now, enqueue_now, executor_available, max_age, lost_grace, batch_size=20, max_batches=50) -> DrainResult`, a pure function over the seam (like `drain.drain_tick`), legs in order: expire → start (skipped when `not executor_available`) → finish → fail lost. Each leg wrapped so a raise is logged and the next leg still runs. Per-check start failures (`trigger_run` raises) → that check `failed` with `{"error": "could not start: <type>"}`, logged with `exc_info`, loop continues.
+- [x] `register(queue, settings)`: builds `PgProcessRepo`, `executor_available = _executor_or_none(settings, JOB_CHECK_DRAIN) is not None`, `enqueue_now` → `queue.enqueue(JOB_RUN_NOW, {"run_id": …})`; `queue.register_periodic(..., cron="* * * * *")`. One `logger.info` per tick with counts, only when non-zero.
+- [x] `main.py`: `process_checks.register(queue, settings)` after `process.register`.
+- [x] Also done here: the check vocabulary (`CHECK_STATUSES`, `CHECK_TERMINAL`, `RESULT_KEYS`, error strings, result builder) lives in a new `process/checks.py`, which Task 5's fixture will pin. The settings reject zero (`_parse_positive_int`) and are listed in `.env.example`. `test_main_jobs.py` asserts the job is registered.
 
 ### Task 4 · Drain tests
 
