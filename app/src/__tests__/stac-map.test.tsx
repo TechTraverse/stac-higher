@@ -22,6 +22,13 @@ beforeEach(() => {
   mapProps.current = null;
 });
 
+describe("StacMap worker url", () => {
+  it("passes the bundled maplibre worker URL to <Map> (applied after the lazy library import)", () => {
+    render(<StacMap />);
+    expect(mapProps.current?.workerUrl).toMatch(/maplibre-gl-worker/);
+  });
+});
+
 describe("StacMap interaction props", () => {
   it("forwards the interactive layer ids and the cursor", () => {
     render(<StacMap interactiveLayerIds={["a-fill", "b-fill"]} cursor="pointer" />);
