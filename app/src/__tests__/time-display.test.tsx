@@ -88,6 +88,15 @@ describe("datetimeLocalToRfc3339 strictness and zero fractions", () => {
     }
     expect(datetimeLocalToRfc3339("2024-02-29T23:59:59")).toBe("2024-02-29T23:59:59Z");
   });
+  it("accepts years below 0100 (open-start sentinels)", () => {
+    expect(datetimeLocalToRfc3339("0001-01-01T00:00")).toBe("0001-01-01T00:00:00Z");
+    expect(datetimeLocalToRfc3339("0099-12-31T23:59")).toBe("0099-12-31T23:59:00Z");
+    expect(datetimeLocalToRfc3339("0000-01-01T00:00")).toBe("0000-01-01T00:00:00Z");
+    expect(datetimeLocalToRfc3339("0099-02-30T00:00")).toBeNull();
+    const stored = "0001-01-01T00:00:00Z";
+    const base = stacItemToForm(item(stored));
+    expect(itemFormSchema.safeParse(base).success).toBe(true);
+  });
   it("treats an all-zero fraction as none", () => {
     expect(datetimeLocalToRfc3339("2024-01-15T12:34:56.000")).toBe("2024-01-15T12:34:56Z");
     expect(datetimeLocalToRfc3339("2024-01-15T12:34:56.500")).toBe("2024-01-15T12:34:56.500Z");

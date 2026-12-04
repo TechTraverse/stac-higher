@@ -53,8 +53,12 @@ export function datetimeLocalToRfc3339(value: string | null | undefined): string
   const [y, mo, d] = date.split("-").map(Number);
   const [h, mi] = hm.split(":").map(Number);
   const s2 = Number(sec ?? 0);
-  const t = Date.UTC(y, mo - 1, d, h, mi, s2);
-  const back = new Date(t);
+  // Not Date.UTC(y, ...): it maps years 0-99 to 1900-1999, which would
+  // reject a stored open-start sentinel such as 0001-01-01.
+  const back = new Date(0);
+  back.setUTCFullYear(y, mo - 1, d);
+  back.setUTCHours(h, mi, s2, 0);
+  const t = back.getTime();
   if (
     Number.isNaN(t) ||
     back.getUTCFullYear() !== y ||
