@@ -30,16 +30,21 @@ def register(queue: QueueBackend, settings: Settings) -> None:
     async def retention_gc(timestamp: int) -> None:
         repo = PgGcRepo(settings.database_url)
         result = await retention_tick(repo, batch_limit=settings.gc_batch_items)
-        if result.expired_items or result.marks_created:
+        if result.expired_items or result.marks_created or result.failures:
             logger.info(
                 "retention sweep expired items",
                 extra={
                     "collections": result.collections,
                     "expired_items": result.expired_items,
                     "marks_created": result.marks_created,
+                    "failures": result.failures,
                     "scheduled_timestamp": timestamp,
                 },
             )
+        if result.failures:
+            # Every collection was still visited; fail the run so the job
+            # metrics / queue show it instead of a green tick (#223).
+            raise RuntimeError(f"retention sweep had {result.failures} failure(s)")
 
     async def asset_collect(timestamp: int) -> None:
         repo = PgGcRepo(settings.database_url)
@@ -58,9 +63,12 @@ def register(queue: QueueBackend, settings: Settings) -> None:
                 "collected_marks": result.collected_marks,
                 "deleted_objects": result.deleted_objects,
                 "errors": result.errors,
+                "superseded": result.superseded,
                 "scheduled_timestamp": timestamp,
             },
         )
+        if result.errors:  # superseded marks are expected, not a failure
+            raise RuntimeError(f"asset collect had {result.errors} error(s)")
 
     queue.register_periodic(retention_gc, name=RETENTION_JOB_NAME, cron=CRON)
     queue.register_periodic(asset_collect, name=COLLECT_JOB_NAME, cron=CRON)

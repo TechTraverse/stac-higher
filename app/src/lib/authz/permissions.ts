@@ -177,9 +177,9 @@ const SUB_ACTION_ROUTES: {
 
 /**
  * Match a request against the gated mutation table. Returns null for
- * everything that stays open (all reads, and the read-shaped POST utilities
- * `preview` / `resolve-schema`, which persist no user data beyond a TTL
- * cache).
+ * everything that stays open at the guard (all reads, and the read-shaped POST
+ * utilities `preview` / `resolve-schema`, which persist no user data beyond a
+ * TTL cache; those two require a login in-route, any role, #212).
  *
  * Today's gated surface is the extensions CRUD and the connections CRUD
  * (Phase 2); Phase 2+ adds associations and collection settings here.

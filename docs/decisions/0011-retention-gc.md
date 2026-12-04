@@ -1,6 +1,7 @@
 # ADR 0011 — Retention & GC: one marked-then-collected queue
 
-**Status:** accepted (M2-F)
+**Status:** accepted (M2-F); amended by PR #255 (2026-12-03) — the collector
+supersedes marks whose catalog item exists (see the restore bullet below)
 
 ## Context
 
@@ -79,8 +80,31 @@ mark is involved.
   ever touches per-connection (destination) storage.
 - `asset_gc` rows are retained after collection as a small audit trail of
   byte deletions; M2-G's retention sweeps may prune them later.
-- Restoring an item within the grace window = re-ingest or re-create it; the
-  open mark for its prefix will still collect the OLD bytes when due, and
-  newly written objects under the same prefix would be deleted with them —
-  operators should clear the mark (or wait past collection) before re-using
-  an item id inside the grace window. Recorded as a residual in ISSUES.
+- Restoring an item within the grace window = re-ingest or re-create it. The
+  collector never deletes bytes while a mark's catalog item exists (#223,
+  PR #255): a due item-scoped mark whose item is in the catalog is
+  **superseded** — closed (`collected_at = now()`, `error = 'superseded:
+  catalog item still exists'`) with no bytes deleted — once it is at least ten
+  minutes overdue (younger marks are left alone: the retention sweep may be
+  between its mark and its delete). The re-created item's bytes are
+  protected and the stale mark stops blocking push finalize. Because the
+  open-key unique index covers only open rows, a later delete of the item
+  writes a fresh mark with a full grace period; the retention sweep also
+  re-marks before every delete attempt AND again after a successful delete,
+  and the close itself is one atomic statement that only succeeds while the
+  item still exists in `pgstac.items` (an item deleted meanwhile leaves the
+  mark open to be collected normally). Together these close the race with a
+  concurrent retention delete: a mark closed in the window is replaced by the
+  post-delete re-mark. Still imperfect: (1) a failed-then-successful delete
+  whose old mark is still open reuses that mark and so loses part of its
+  grace; (2) the ten-minute floor is the protection against the mark-to-delete
+  race for grace 0; (3) a collector UPDATE whose snapshot predates a delete
+  commit and that closes the mark only after the post-delete re-mark was
+  deduplicated into it is theoretically possible within one statement's
+  window; (4) with grace 0 and a persistently failing delete, a superseded
+  row and a warning are created every 10-15 minutes (the failing delete itself
+  errors every tick); (5) the app's post-delete mark has no re-mark and is
+  swallowed by a still-open mark in the same narrow window. (3) and (5) are
+  additionally covered while the dispatcher runs: every `pgstac.items` delete
+  fires `item_events_capture_trg`, and the dispatcher marks the prefix when
+  the item is absent at claim time (not if the id was re-created first).

@@ -51,7 +51,7 @@ describe("formToStacItem — extension_properties", () => {
     geometry: null,
     properties: [],
     assets: [],
-    stac_extensions: ["https://example.com/eo/schema.json"],
+    stac_extensions: ["https://stac-extensions.github.io/eo/v1.0.0/schema.json"],
     extension_properties: {},
   };
 
@@ -59,7 +59,7 @@ describe("formToStacItem — extension_properties", () => {
     const data: ItemFormData = {
       ...baseFormData,
       extension_properties: {
-        "https://example.com/eo/schema.json": {
+        "https://stac-extensions.github.io/eo/v1.0.0/schema.json": {
           "eo:cloud_cover": 12,
           "eo:bands": [{ name: "B1" }],
         },
@@ -74,12 +74,12 @@ describe("formToStacItem — extension_properties", () => {
     const data: ItemFormData = {
       ...baseFormData,
       stac_extensions: [
-        "https://example.com/eo/schema.json",
-        "https://example.com/sar/schema.json",
+        "https://stac-extensions.github.io/eo/v1.0.0/schema.json",
+        "https://stac-extensions.github.io/sar/v1.0.0/schema.json",
       ],
       extension_properties: {
-        "https://example.com/eo/schema.json": { "eo:cloud_cover": 5 },
-        "https://example.com/sar/schema.json": { "sar:instrument_mode": "IW" },
+        "https://stac-extensions.github.io/eo/v1.0.0/schema.json": { "eo:cloud_cover": 5 },
+        "https://stac-extensions.github.io/sar/v1.0.0/schema.json": { "sar:instrument_mode": "IW" },
       },
     };
     const item = formToStacItem(data, "my-collection");
@@ -92,7 +92,7 @@ describe("formToStacItem — extension_properties", () => {
       ...baseFormData,
       properties: [{ key: "eo:cloud_cover", value: "99" }],
       extension_properties: {
-        "https://example.com/eo/schema.json": { "eo:cloud_cover": 1 },
+        "https://stac-extensions.github.io/eo/v1.0.0/schema.json": { "eo:cloud_cover": 1 },
       },
     };
     const item = formToStacItem(data, "my-collection");
@@ -112,7 +112,7 @@ describe("formToStacItem — extension_properties", () => {
   it("handles empty extension_properties gracefully", () => {
     const data: ItemFormData = {
       ...baseFormData,
-      extension_properties: { "https://example.com/eo/schema.json": {} },
+      extension_properties: { "https://stac-extensions.github.io/eo/v1.0.0/schema.json": {} },
     };
     const item = formToStacItem(data, "my-collection");
     expect(item.properties.datetime).toBeDefined();
@@ -120,7 +120,7 @@ describe("formToStacItem — extension_properties", () => {
 
   it("includes stac_extensions in output when present", () => {
     const item = formToStacItem(baseFormData, "my-collection");
-    expect(item.stac_extensions).toEqual(["https://example.com/eo/schema.json"]);
+    expect(item.stac_extensions).toEqual(["https://stac-extensions.github.io/eo/v1.0.0/schema.json"]);
   });
 
   it("omits stac_extensions from output when empty", () => {
@@ -146,24 +146,32 @@ describe("stacItemToForm — extension_properties", () => {
     assets: {},
     collection: "my-collection",
     stac_extensions: [
-      "https://example.com/eo/schema.json",
-      "https://example.com/sar/schema.json",
+      "https://stac-extensions.github.io/eo/v1.0.0/schema.json",
+      "https://stac-extensions.github.io/sar/v1.0.0/schema.json",
     ],
   };
 
   it("seeds each extension URL with the full item.properties", () => {
     const form = stacItemToForm(baseItem);
     expect(form.extension_properties).toBeDefined();
-    const eoProps = form.extension_properties!["https://example.com/eo/schema.json"];
+    const eoProps = form.extension_properties!["https://stac-extensions.github.io/eo/v1.0.0/schema.json"];
     expect(eoProps).toMatchObject({ "eo:cloud_cover": 20 });
   });
 
   it("seeds all extension URLs with the same properties object", () => {
     const form = stacItemToForm(baseItem);
-    const eoProps = form.extension_properties!["https://example.com/eo/schema.json"];
-    const sarProps = form.extension_properties!["https://example.com/sar/schema.json"];
+    const eoProps = form.extension_properties!["https://stac-extensions.github.io/eo/v1.0.0/schema.json"];
+    const sarProps = form.extension_properties!["https://stac-extensions.github.io/sar/v1.0.0/schema.json"];
     expect(eoProps).toMatchObject({ "eo:cloud_cover": 20 });
     expect(sarProps).toMatchObject({ "sar:instrument_mode": "IW" });
+  });
+
+  it("seeds each panel only with its own extension's properties", () => {
+    const form = stacItemToForm(baseItem);
+    const eoProps = form.extension_properties!["https://stac-extensions.github.io/eo/v1.0.0/schema.json"];
+    const sarProps = form.extension_properties!["https://stac-extensions.github.io/sar/v1.0.0/schema.json"];
+    expect(eoProps).toEqual({ "eo:cloud_cover": 20 });
+    expect(sarProps).toEqual({ "sar:instrument_mode": "IW" });
   });
 
   it("produces empty extension_properties when no stac_extensions", () => {
@@ -175,8 +183,8 @@ describe("stacItemToForm — extension_properties", () => {
   it("preserves stac_extensions in form data", () => {
     const form = stacItemToForm(baseItem);
     expect(form.stac_extensions).toEqual([
-      "https://example.com/eo/schema.json",
-      "https://example.com/sar/schema.json",
+      "https://stac-extensions.github.io/eo/v1.0.0/schema.json",
+      "https://stac-extensions.github.io/sar/v1.0.0/schema.json",
     ]);
   });
 });
@@ -196,7 +204,7 @@ describe("item form full round-trip", () => {
       links: [],
       assets: {},
       collection: "test-col",
-      stac_extensions: ["https://example.com/eo/schema.json"],
+      stac_extensions: ["https://stac-extensions.github.io/eo/v1.0.0/schema.json"],
     };
 
     const formData = stacItemToForm(originalItem);
@@ -204,7 +212,7 @@ describe("item form full round-trip", () => {
     const reconstructed = formToStacItem(formData, "test-col", "1.0.0");
 
     expect(reconstructed.id).toBe("roundtrip-item");
-    expect(reconstructed.stac_extensions).toEqual(["https://example.com/eo/schema.json"]);
+    expect(reconstructed.stac_extensions).toEqual(["https://stac-extensions.github.io/eo/v1.0.0/schema.json"]);
     expect(reconstructed.properties["eo:cloud_cover"]).toBe(42);
   });
 });
@@ -220,7 +228,7 @@ describe("formToStacCollection — extension_properties", () => {
     spatial_bbox: [-180, -90, 180, 90],
     temporal_start: "",
     temporal_end: "",
-    stac_extensions: ["https://example.com/eo/schema.json"],
+    stac_extensions: ["https://stac-extensions.github.io/eo/v1.0.0/schema.json"],
     extension_properties: {},
   };
 
@@ -228,7 +236,7 @@ describe("formToStacCollection — extension_properties", () => {
     const data: CollectionFormData = {
       ...baseFormData,
       extension_properties: {
-        "https://example.com/eo/schema.json": {
+        "https://stac-extensions.github.io/eo/v1.0.0/schema.json": {
           "eo:cloud_cover": [0, 100],
           "eo:bands": [{ name: "B1" }, { name: "B2" }],
         },
@@ -243,12 +251,12 @@ describe("formToStacCollection — extension_properties", () => {
     const data: CollectionFormData = {
       ...baseFormData,
       stac_extensions: [
-        "https://example.com/eo/schema.json",
-        "https://example.com/sar/schema.json",
+        "https://stac-extensions.github.io/eo/v1.0.0/schema.json",
+        "https://stac-extensions.github.io/sar/v1.0.0/schema.json",
       ],
       extension_properties: {
-        "https://example.com/eo/schema.json": { "eo:cloud_cover": [0, 50] },
-        "https://example.com/sar/schema.json": { "sar:frequency_band": ["C"] },
+        "https://stac-extensions.github.io/eo/v1.0.0/schema.json": { "eo:cloud_cover": [0, 50] },
+        "https://stac-extensions.github.io/sar/v1.0.0/schema.json": { "sar:frequency_band": ["C"] },
       },
     };
     const collection = formToStacCollection(data);
@@ -259,7 +267,7 @@ describe("formToStacCollection — extension_properties", () => {
   it("omits summaries when extension_properties are all empty", () => {
     const data: CollectionFormData = {
       ...baseFormData,
-      extension_properties: { "https://example.com/eo/schema.json": {} },
+      extension_properties: { "https://stac-extensions.github.io/eo/v1.0.0/schema.json": {} },
     };
     const collection = formToStacCollection(data);
     expect(collection.summaries).toBeUndefined();
@@ -288,8 +296,8 @@ describe("stacCollectionToForm — extension_properties", () => {
     },
     links: [],
     stac_extensions: [
-      "https://example.com/eo/schema.json",
-      "https://example.com/sar/schema.json",
+      "https://stac-extensions.github.io/eo/v1.0.0/schema.json",
+      "https://stac-extensions.github.io/sar/v1.0.0/schema.json",
     ],
     summaries: {
       "eo:cloud_cover": [0, 100],
@@ -300,13 +308,13 @@ describe("stacCollectionToForm — extension_properties", () => {
   it("seeds each extension URL with collection.summaries", () => {
     const form = stacCollectionToForm(baseCollection);
     expect(form.extension_properties).toBeDefined();
-    const eoProps = form.extension_properties!["https://example.com/eo/schema.json"];
+    const eoProps = form.extension_properties!["https://stac-extensions.github.io/eo/v1.0.0/schema.json"];
     expect(eoProps).toMatchObject({ "eo:cloud_cover": [0, 100] });
   });
 
   it("seeds all extension URLs with the same summaries", () => {
     const form = stacCollectionToForm(baseCollection);
-    const sarProps = form.extension_properties!["https://example.com/sar/schema.json"];
+    const sarProps = form.extension_properties!["https://stac-extensions.github.io/sar/v1.0.0/schema.json"];
     expect(sarProps).toMatchObject({ "sar:instrument_mode": ["IW", "EW"] });
   });
 
@@ -319,7 +327,7 @@ describe("stacCollectionToForm — extension_properties", () => {
   it("seeds with empty object when collection has no summaries", () => {
     const collection: StacCollection = { ...baseCollection, summaries: undefined };
     const form = stacCollectionToForm(collection);
-    expect(form.extension_properties!["https://example.com/eo/schema.json"]).toEqual({});
+    expect(form.extension_properties!["https://stac-extensions.github.io/eo/v1.0.0/schema.json"]).toEqual({});
   });
 });
 
@@ -336,7 +344,7 @@ describe("collection form full round-trip", () => {
         temporal: { interval: [[null, null]] },
       },
       links: [],
-      stac_extensions: ["https://example.com/eo/schema.json"],
+      stac_extensions: ["https://stac-extensions.github.io/eo/v1.0.0/schema.json"],
       summaries: { "eo:cloud_cover": [0, 50] },
     };
 
@@ -344,7 +352,7 @@ describe("collection form full round-trip", () => {
     const reconstructed = formToStacCollection(formData, "1.0.0");
 
     expect(reconstructed.id).toBe("roundtrip-col");
-    expect(reconstructed.stac_extensions).toEqual(["https://example.com/eo/schema.json"]);
+    expect(reconstructed.stac_extensions).toEqual(["https://stac-extensions.github.io/eo/v1.0.0/schema.json"]);
     expect(reconstructed.summaries?.["eo:cloud_cover"]).toEqual([0, 50]);
   });
 });

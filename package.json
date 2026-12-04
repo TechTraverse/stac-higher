@@ -6,7 +6,7 @@
     "packages/*"
   ],
   "scripts": {
-    "verify": "npm run check --workspace app && npm run build --workspace app && npm run test --workspace app",
+    "verify": "npm run check --workspace app && npm run build --workspace app && npm run check:bundle --workspace app && npm run test --workspace app",
     "db:migrate": "tsx scripts/apply-app-migrations.ts",
     "test:integration": "node --test \"tests/integration/**/*.test.mjs\""
   },

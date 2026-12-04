@@ -50,6 +50,7 @@ function BrowseCollectionsInner({ catalogId, src }: BrowseRouteProps) {
         <p className="mt-1 text-sm text-muted-foreground">
           {collections.length} collection{collections.length !== 1 ? "s" : ""} in
           this catalog
+          {data?.truncated && " (list may be incomplete: paging stopped early)"}
         </p>
       </div>
 

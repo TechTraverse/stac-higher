@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { datetimeLocalToRfc3339 } from "@/lib/datetime-local";
 
 export const stacLinkSchema = z.object({
   href: z.string().url("Must be a valid URL"),
@@ -28,6 +29,14 @@ const bboxSchema = z
   .array(z.number())
   .length(4, "Bbox must have 4 values: [minLng, minLat, maxLng, maxLat]");
 
+/** A datetime-local value (UTC), or empty for an open end. */
+const temporalInputSchema = z
+  .string()
+  .optional()
+  .refine((v) => !v || datetimeLocalToRfc3339(v) !== null, {
+    message: "Enter a valid date and time (UTC)",
+  });
+
 export const collectionFormSchema = z.object({
   id: z
     .string()
@@ -40,8 +49,8 @@ export const collectionFormSchema = z.object({
   description: z.string().min(1, "Description is required"),
   license: z.string().min(1, "License is required"),
   spatial_bbox: bboxSchema,
-  temporal_start: z.string().optional(),
-  temporal_end: z.string().optional(),
+  temporal_start: temporalInputSchema,
+  temporal_end: temporalInputSchema,
   keywords: z.array(z.string()).optional(),
   providers: z.array(stacProviderSchema).optional(),
   assets: z
@@ -55,6 +64,16 @@ export const collectionFormSchema = z.object({
   links: z.array(stacLinkSchema).optional(),
   stac_extensions: z.array(z.string()).optional(),
   extension_properties: z.record(z.string(), z.any()).optional(),
+}).superRefine((data, ctx) => {
+  const start = datetimeLocalToRfc3339(data.temporal_start);
+  const end = datetimeLocalToRfc3339(data.temporal_end);
+  if (start && end && Date.parse(start) > Date.parse(end)) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["temporal_end"],
+      message: "End date must not be before the start date",
+    });
+  }
 });
 
 export type CollectionFormData = z.infer<typeof collectionFormSchema>;
@@ -72,7 +91,14 @@ export const geojsonGeometrySchema = z.any().refine(
 
 export const itemFormSchema = z.object({
   id: z.string().min(1, "ID is required"),
-  datetime: z.string().min(1, "Datetime is required"),
+  // A `datetime-local` value: minutes, optional seconds and fraction.
+  datetime: z
+    .string()
+    .min(1, "Datetime is required")
+    .regex(
+      /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,9})?)?$/,
+      "Enter a valid date and time",
+    ),
   geometry: z.any().nullable() as z.ZodType<GeoJSON.Geometry | null>,
   properties: z.array(
     z.object({

@@ -1,5 +1,6 @@
 import type { APIRoute } from "astro";
 import { z } from "zod";
+import { authzError } from "@/lib/authz/guard";
 import { getOrFetchSchema } from "@/lib/extensions/schema-cache";
 import { SafeFetchError } from "@/lib/http/safe-fetch";
 
@@ -7,7 +8,11 @@ const bodySchema = z.object({
   url: z.string().url("Must be a valid URL"),
 });
 
-export const POST: APIRoute = async ({ request }) => {
+const unauthenticated = () =>
+  authzError(401, "unauthenticated", "Authentication required");
+
+export const POST: APIRoute = async ({ request, locals }) => {
+  if (!locals.auth?.authenticated) return unauthenticated();
   let body: unknown;
   try {
     body = await request.json();

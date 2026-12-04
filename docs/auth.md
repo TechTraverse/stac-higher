@@ -175,8 +175,35 @@ the write, so both postures share one code path. These routes are gated
 (operator+) and audited like every other mutation. `stacFetch` routes
 built-in-catalog writes here unconditionally; reads and external catalogs are
 untouched. Since Phase 7 the route also brokers **bearer-caller** writes
-(forwarding the caller's own token — the push path, `push-ingest.md`); the
-ADR 0008 session behavior above is unchanged.
+(forwarding the caller's own token — the push path, `push-ingest.md`).
+
+**Group ownership applies to session callers too** (issue #213). For every
+write that targets an existing collection (collection update/delete, item
+create/update/delete) the route applies the Settings route's rule
+(`canManageCollection`, ADR 0003): unowned collections (no settings row /
+`group_id` NULL) are writable by any operator; owned ones only by a member of
+the owning group or an admin. Others get `403`, nothing is forwarded and no GC
+mark is written. This is checked **fail closed**: unreadable settings give
+`503`. The `externally_writable` precondition and the no-collection-create rule
+remain bearer-only; the archived item-write check stays best-effort.
+
+The checked id is also the forwarded id: each id segment is taken from the raw
+(still-encoded) request path, decoded exactly once, and refused (400
+`invalid_id`) if empty, `.`/`..`, malformed, or containing `/ \ ? #` or control
+characters. Every other character, including `: @ & = + $ , ; %`, is accepted by the
+route as a literal id character (the default login proxy, per review and not
+verified here, refuses decoded paths containing `%` or `;`, so those two may
+still fail in front of the route). The permission guard classifies the same raw
+pathname with the same single decode, so what is forwarded is exactly what is
+gated and audited. Ownership, settings lookups, GC marks and body checks use
+the decoded id, the permission guard audits the same decoded id, and the
+upstream URL is rebuilt with `encodeURIComponent` per segment. Write bodies for
+an existing target must be strict UTF-8 JSON (400 `invalid_body` otherwise — the
+catalog's Python parser accepts forms JS rejects, e.g. UTF-16 or `NaN`). Body
+targets must match the URL (400 `target_mismatch`): collection PUT must carry
+`id` equal to the URL id (PATCH may omit it); item `collection`, and `id` on item
+PUT/PATCH, if present, must match; JSON Patch ops on `/id`, `/collection` or the
+whole document are refused. Applies to session and bearer callers alike.
 
 **Enforced-stack operator step (Phase 7, ADR 0015):** the auth-enforced
 overlay's proxy write policy exempts app-mediated writes via the
@@ -209,7 +236,8 @@ The permission guard (`src/lib/authz/guard.ts`, called from
   platform surface: extensions CRUD, connections CRUD + `test` +
   host-key reset, ingest/deliver associations (+ `backfill`, `redeliver`),
   notification channels CRUD, alert `ack`/`resolve`, collection settings
-  PUT, presigned-upload minting (`POST /api/uploads`), and the ADR 0008
+  PUT, presigned-upload minting (`POST /api/uploads`; canonical mode — body with
+  `item` — is browser-session only and group/archived-checked, #214), and the ADR 0008
   catalog BFF (`/api/catalog/[...path]` transaction writes). The audited
   action enum is `create | update | delete | test | backfill | redeliver |
   ack | resolve`. Anonymous → `401`, insufficient role → `403`, both with
@@ -218,6 +246,17 @@ The permission guard (`src/lib/authz/guard.ts`, called from
   only within their own groups) needs the row, so it is enforced inside the
   routes, not the guard. Deliberately ungated: `POST /api/alerts/read`
   (personal read-watermark, member+).
+- **Login-only utilities**: `POST /api/extensions/preview` and
+  `/api/extensions/resolve-schema` fetch a caller-supplied URL server-side, so
+  they answer `401` to anonymous callers (any authenticated role is enough; the
+  guard does not gate them, the routes check `locals.auth`). `resolve-schema`
+  is also called by the extension panels on the item and collection forms,
+  whose pages have no login gate: an anonymous visitor sees the panel's
+  error line "Sign in to load this extension's fields" instead of the fields. `/api/proxy` stays
+  open for anonymous external-catalog browsing (see `docs/ISSUES.md`, I-159 and
+  the proxy entry). All three go through `safeFetch`, which refuses private, loopback and
+  IANA special-purpose (not globally routable) addresses and re-checks every
+  redirect hop; only a few harmless headers survive a cross-origin redirect.
 - **Every gated mutation lands one `stac_higher.audit_log` row** (allowed or
   denied), as do OIDC login/logout. The table is append-only (DB triggers
   reject UPDATE/DELETE/TRUNCATE) and monthly-partitioned since migration 018

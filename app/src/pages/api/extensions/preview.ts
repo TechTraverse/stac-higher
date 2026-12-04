@@ -1,5 +1,6 @@
 import type { APIRoute } from "astro";
 import { z } from "zod";
+import { authzError } from "@/lib/authz/guard";
 
 import { SafeFetchError, safeFetch } from "@/lib/http/safe-fetch";
 
@@ -21,7 +22,11 @@ function extractVersion(schemaUrl: string): string {
   return match ? match[1] : "1.0.0";
 }
 
-export const POST: APIRoute = async ({ request }) => {
+const unauthenticated = () =>
+  authzError(401, "unauthenticated", "Authentication required");
+
+export const POST: APIRoute = async ({ request, locals }) => {
+  if (!locals.auth?.authenticated) return unauthenticated();
   try {
     const body = await request.json();
     const parsed = previewSchema.safeParse(body);

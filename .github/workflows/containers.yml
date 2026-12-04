@@ -245,23 +245,31 @@ jobs:
           provenance: ${{ env.RELEASE == 'true' && 'mode=max' || '' }}
           sbom: ${{ env.RELEASE == 'true' && 'true' || '' }}
       - name: Record digests
+        # Only the four digests cross into the shell. The whole metadata
+        # blob must not: on a push it carries per-platform provenance with
+        # the full GitHub event payload (every squashed commit message), and
+        # one environment string over ~128 KiB makes the runner fail to
+        # start bash with "Argument list too long" (#209).
         env:
-          METADATA: ${{ steps.bake.outputs.metadata }}
+          RUNTIME_DIGEST: ${{ fromJSON(steps.bake.outputs.metadata).runtime['containerimage.digest'] }}
+          RUNTIME_IMAGEID: ${{ fromJSON(steps.bake.outputs.metadata).runtime['containerimage.config.digest'] }}
+          STACTOOLS_DIGEST: ${{ fromJSON(steps.bake.outputs.metadata).stactools['containerimage.digest'] }}
+          STACTOOLS_IMAGEID: ${{ fromJSON(steps.bake.outputs.metadata).stactools['containerimage.config.digest'] }}
         run: |
           set -euo pipefail
           mkdir -p digests
-          # target -> manifest key
-          for pair in runtime:process-runtime stactools:process-runtime-stactools; do
-            target="${pair%%:*}"; key="${pair##*:}"
-            digest=$(jq -r --arg t "$target" '.[$t]["containerimage.digest"] // empty' <<<"$METADATA")
+          record() {
+            key="$1"; digest="$2"; imageid="$3"
             if [ -z "$digest" ]; then
               if [ "$PUSH" = "true" ]; then echo "::error::pushed $key but bake returned no digest"; exit 1; fi
               # unpushed build: the dry-run manifest gets the local image id
-              digest=$(jq -r --arg t "$target" '.[$t]["containerimage.config.digest"] // empty' <<<"$METADATA")
+              digest="$imageid"
             fi
             if [ -z "$digest" ]; then echo "::error::no digest or image id for $key"; exit 1; fi
             printf '%s\n' "$digest" > "digests/$key"
-          done
+          }
+          record process-runtime "$RUNTIME_DIGEST" "$RUNTIME_IMAGEID"
+          record process-runtime-stactools "$STACTOOLS_DIGEST" "$STACTOOLS_IMAGEID"
       - uses: actions/upload-artifact@v7
         with:
           name: digest-process-runtime
