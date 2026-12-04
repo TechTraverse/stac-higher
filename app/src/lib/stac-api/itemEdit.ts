@@ -149,6 +149,42 @@ export function pruneBlank(value: unknown): unknown {
   return value === null ? undefined : value;
 }
 
+/**
+ * The panel's value, normalised for writing: `undefined` array members become
+ * `null` (positions are never removed), `undefined` object members are absent
+ * unless the stored value had that member blank (then it is kept), and blank
+ * members the stored value already had survive. The one thing trimmed is
+ * trailing blank padding RJSF added beyond the stored array's length.
+ */
+export function normalizeAgainst(value: unknown, stored: unknown): unknown {
+  if (Array.isArray(value)) {
+    const was = Array.isArray(stored) ? stored : undefined;
+    const out = value.map((v, i) => normalizeAgainst(v, was?.[i]) ?? null);
+    const floor = was?.length ?? 0;
+    while (out.length > floor && isBlank(out[out.length - 1])) out.pop();
+    return out;
+  }
+  if (value && typeof value === "object") {
+    const was =
+      stored && typeof stored === "object" && !Array.isArray(stored)
+        ? (stored as Record<string, unknown>)
+        : {};
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (v === undefined) continue;
+      out[k] = normalizeAgainst(v, was[k]);
+    }
+    // A blank member the stored value had (null, {}) that the form dropped.
+    for (const [k, v] of Object.entries(was)) {
+      if (!(k in out) && isBlank(v) && (value as Record<string, unknown>)[k] === undefined) {
+        out[k] = v;
+      }
+    }
+    return out;
+  }
+  return value;
+}
+
 /** What the form knows about a loaded extension schema (see `panel-schema.ts`). */
 export interface PanelSchema {
   keys: string[];
@@ -202,17 +238,18 @@ export function panelProperties(
       // A key the item stores but the panel was never seeded with is not the
       // panel's to write: what it shows is a schema default, not the item.
       if (seeded && !seeded.has(key)) continue;
-      // Untouched (equal once blank members are pruned): the stored value as
-      // is, not RJSF's `[null, null]`-padded copy. Edited: the pruned value.
+      // Pruning is only the "did the user change it?" test. Untouched: the
+      // stored value as is, not RJSF's padded copy. Edited: the panel's value,
+      // with positions and the stored value's blank members kept.
       const pruned = pruneBlank(value);
       if (sameJson(pruned, pruneBlank(stored[key]))) out[key] = stored[key];
-      else if (pruned !== undefined) out[key] = pruned;
+      else if (pruned !== undefined) out[key] = normalizeAgainst(value, stored[key]);
       continue;
     }
     const pruned = pruneBlank(value);
     if (pruned === undefined) continue;
     if (schema && key in schema.defaults && sameJson(pruned, pruneBlank(schema.defaults[key]))) continue;
-    out[key] = pruned;
+    out[key] = normalizeAgainst(value, undefined);
   }
   return out;
 }

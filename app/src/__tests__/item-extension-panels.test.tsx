@@ -133,3 +133,43 @@ describe("panelProperties", () => {
     expect(panelProperties(url, { "eo:d": 5 }, { schema, stored: { "eo:d": 5 } })).toEqual({ "eo:d": 5 });
   });
 });
+
+describe("editing one member of a stored value keeps the rest (P1)", () => {
+  const EO = "https://stac-extensions.github.io/eo/v1.0.0/schema.json";
+  const write = (key: string, storedValue: unknown, panelValue: unknown) =>
+    panelProperties(
+      EO,
+      { [key]: panelValue },
+      { stored: { [key]: storedValue }, seeded: new Set([key]) },
+    )[key];
+
+  it("keeps a null array member in place", () => {
+    expect(write("eo:bb", [1, null, 3, 4], [9, undefined, 3, 4])).toEqual([9, null, 3, 4]);
+    expect(write("eo:bb", [1, null, 3, 4], [9, null, 3, 4])).toEqual([9, null, 3, 4]);
+  });
+
+  it("keeps a trailing null member", () => {
+    expect(write("eo:ext", ["2020", null], ["2021", undefined])).toEqual(["2021", null]);
+  });
+
+  it("keeps a blank object in the middle of an array", () => {
+    expect(
+      write("eo:bands", [{ name: "B1" }, {}, { name: "B3" }], [{ name: "X" }, {}, { name: "B3" }]),
+    ).toEqual([{ name: "X" }, {}, { name: "B3" }]);
+  });
+
+  it("keeps a null object member", () => {
+    expect(write("eo:obj", { a: "x", b: null }, { a: "y", b: undefined })).toEqual({ a: "y", b: null });
+    expect(write("eo:obj", { a: "x", b: null }, { a: "y" })).toEqual({ a: "y", b: null });
+  });
+
+  it("trims only trailing padding RJSF added beyond the stored length", () => {
+    expect(write("eo:ext", ["2020", "2021"], ["2022", "2021", undefined, undefined])).toEqual(["2022", "2021"]);
+  });
+
+  it("a value the item never stored keeps positions, undefined becomes null", () => {
+    expect(
+      panelProperties(EO, { "eo:new": [1, undefined, 3] }, { stored: {}, seeded: new Set() })["eo:new"],
+    ).toEqual([1, null, 3]);
+  });
+});

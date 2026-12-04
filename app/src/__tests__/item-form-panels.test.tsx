@@ -126,27 +126,27 @@ describe("no-op save through the real form", () => {
   it("version extension: stored values the panel would default are kept", async () => {
     const item = makeItem([VERSION], { version: "1", deprecated: true });
     await open(item);
-    expect(json((await save()).properties)).toEqual(json(item.properties));
+    expect(JSON.stringify((await save()).properties)).toBe(JSON.stringify(item.properties));
   });
 
   it("projection: a stored proj:geometry gains no nulls", async () => {
     const { datetime: _d, ...props } = projItemProperties;
     const item = makeItem([PROJECTION_SCHEMA_URL], props);
     await open(item);
-    expect(json(await save())).toEqual(json(item));
+    expect(JSON.stringify(await save())).toBe(JSON.stringify(item));
   });
 
   it("xarray-style array with minItems is not padded", async () => {
     const item = makeItem([XARRAY], { "xarray:dims": ["t"] });
     await open(item);
-    expect(json((await save()).properties)).toEqual(json(item.properties));
+    expect(JSON.stringify((await save()).properties)).toBe(JSON.stringify(item.properties));
   });
 
   it("schema failed to load: save is unchanged", async () => {
     failSchemas = true;
     const item = makeItem([VERSION], { version: "1", deprecated: true });
     await open(item);
-    expect(json(await save())).toEqual(json(item));
+    expect(JSON.stringify(await save())).toBe(JSON.stringify(item));
   });
 });
 
@@ -170,5 +170,14 @@ describe("timestamps: one editor per property", () => {
     await open(item());
     fireEvent.change(screen.getByDisplayValue("2024-01-01T00:00:00Z"), { target: { value: "" } });
     expect((await save()).properties).not.toHaveProperty("published");
+  });
+});
+
+describe("editing one element of a positional array (P1)", () => {
+  it("keeps the null members in place", async () => {
+    const item = makeItem([XARRAY], { "xarray:dims": ["a", null, "c"] });
+    await open(item);
+    fireEvent.change(screen.getByDisplayValue("a"), { target: { value: "z" } });
+    expect((await save()).properties["xarray:dims"]).toEqual(["z", null, "c"]);
   });
 });

@@ -85,7 +85,7 @@ export function formToStacItem(
 
   // Merge extension_properties (keyed by schema URL) into item properties
   const extProps: Record<string, unknown> = {};
-  // Only extensions still on the item: removing one drops its panel's values.
+  // Only extensions still on the item: removing one moves its values to the generic list (see reconcileExtensions).
   (data.stac_extensions ?? []).forEach((url) => {
     const props = data.extension_properties?.[url];
     if (props && typeof props === "object") {
