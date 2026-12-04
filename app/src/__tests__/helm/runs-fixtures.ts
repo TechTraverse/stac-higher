@@ -29,3 +29,45 @@ export const GPU_PROFILE = {
   image: null,
   backend: {},
 };
+
+// K-11 (#271): a family on a node pool the chart does not own, placed by `placement` (plan
+// docs/superpowers/plans/2026-12-04-k11-existing-node-pools.md, D1). tests/values/existing-pool.yaml carries the same.
+/** An existing pool's placement: its label, its own taint (Equal) and a Spot taint (Exists, NoExecute). */
+export const POOL = {
+  nodeSelector: { "example.com/pool": "shared" },
+  tolerations: [
+    { key: "example.com/pool", operator: "Equal", value: "shared", effect: "NoSchedule" },
+    { key: "example.com/spot", operator: "Exists", effect: "NoExecute" },
+  ],
+};
+
+/** Deep merge of plain objects (arrays and scalars replaced), as Helm merges values. */
+export function mergeValues(a: any, b: any): any {
+  if (!a || typeof a !== "object" || Array.isArray(a) || !b || typeof b !== "object" || Array.isArray(b)) return b;
+  const out = { ...a };
+  for (const [k, v] of Object.entries(b)) out[k] = k in a ? mergeValues(a[k], v) : v;
+  return out;
+}
+
+/**
+ * Values with family `shared` on POOL as the default family, `cpu-default` off and no NodePools (the first
+ * deployment's shape). `family` is spread over `shared`; `processRuns` is deep-merged over the result (other
+ * families, `profileFamilies`, `nodes`).
+ */
+export function shared(
+  family: object = {},
+  admission: "kueue" | "postgres" = "kueue",
+  withCapacity = admission === "postgres",
+  processRuns: object = {},
+) {
+  const runs = {
+    ...(admission === "postgres" ? { admission: "postgres" } : {}),
+    defaultFamily: "shared",
+    nodes: { enabled: false },
+    families: {
+      "cpu-default": { enabled: false },
+      shared: { placement: POOL, quota: { cpu: 8, memoryGi: 32, gpus: 0 }, ...(withCapacity ? { capacity: 2 } : {}), ...family },
+    },
+  };
+  return { processRuns: mergeValues(runs, processRuns) };
+}

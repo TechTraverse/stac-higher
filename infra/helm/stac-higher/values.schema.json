@@ -515,6 +515,87 @@
                 "pattern": "^$|^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$",
                 "maxLength": 253
               },
+              "placement": {
+                "type": "object",
+                "properties": {
+                  "nodeSelector": {
+                    "type": "object",
+                    "minProperties": 1,
+                    "propertyNames": {
+                      "maxLength": 316
+                    },
+                    "patternProperties": {
+                      "^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?$": {
+                        "type": "string",
+                        "maxLength": 63,
+                        "pattern": "^([A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?)?$"
+                      }
+                    },
+                    "additionalProperties": false
+                  },
+                  "tolerations": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "key": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 316,
+                          "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?$"
+                        },
+                        "operator": {
+                          "type": "string",
+                          "enum": [
+                            "Equal",
+                            "Exists"
+                          ]
+                        },
+                        "value": {
+                          "type": "string",
+                          "maxLength": 63,
+                          "pattern": "^([A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?)?$"
+                        },
+                        "effect": {
+                          "type": "string",
+                          "enum": [
+                            "NoSchedule",
+                            "PreferNoSchedule",
+                            "NoExecute"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "key",
+                        "operator",
+                        "effect"
+                      ],
+                      "additionalProperties": false,
+                      "if": {
+                        "properties": {
+                          "operator": {
+                            "const": "Exists"
+                          }
+                        },
+                        "required": [
+                          "operator"
+                        ]
+                      },
+                      "then": {
+                        "not": {
+                          "required": [
+                            "value"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                },
+                "required": [
+                  "nodeSelector"
+                ],
+                "additionalProperties": false
+              },
               "capacity": {
                 "type": "integer",
                 "minimum": 1

@@ -13,13 +13,21 @@ docs/superpowers/plans/2026-12-04-k10-postgres-admission.md, D1-D6).
 
 {{/*
 Every family, keys defaulted to the cpu-default shape (absent keys only: a false stays false). JSON object
-name -> family. quota and nodePool.requirements are never defaulted (validateRuns refuses them missing).
+name -> family. quota and nodePool.requirements are never defaulted (validateRuns refuses them missing). K-11: a
+family with placement (a pool the chart does not own) gets none of the derived keys dedicatedNodes, extraTaints
+and nodePool (validateRuns refuses them stated beside it, plan D2).
 */}}
 {{- define "stac-higher.runsAllFamilies" -}}
 {{- $out := dict -}}
 {{- range $name, $raw := .Values.processRuns.families -}}
 {{- $f := deepCopy ($raw | default dict) -}}
-{{- range $k, $d := dict "enabled" true "dedicatedNodes" true "extraTaints" list "gpuResource" "" "runtimeClass" "" -}}
+{{- $explicit := hasKey $f "placement" -}}
+{{- $defaults := dict "enabled" true "gpuResource" "" "runtimeClass" "" -}}
+{{- if not $explicit -}}
+{{- $_ := set $defaults "dedicatedNodes" true -}}
+{{- $_ := set $defaults "extraTaints" list -}}
+{{- end -}}
+{{- range $k, $d := $defaults -}}
 {{- if not (hasKey $f $k) -}}
 {{- $_ := set $f $k $d -}}
 {{- end -}}
@@ -27,6 +35,7 @@ name -> family. quota and nodePool.requirements are never defaulted (validateRun
 {{- if and (hasKey $f "quota") (not (hasKey $f.quota "gpus")) -}}
 {{- $_ := set $f.quota "gpus" 0 -}}
 {{- end -}}
+{{- if not $explicit -}}
 {{- $np := $f.nodePool | default dict -}}
 {{- $head := $np.headroom | default dict -}}
 {{- range $k := list "cpu" "memoryGi" -}}
@@ -36,6 +45,7 @@ name -> family. quota and nodePool.requirements are never defaulted (validateRun
 {{- end -}}
 {{- $_ := set $np "headroom" $head -}}
 {{- $_ := set $f "nodePool" $np -}}
+{{- end -}}
 {{- $_ := set $out $name $f -}}
 {{- end -}}
 {{- toJson $out -}}
@@ -100,13 +110,18 @@ name -> family. quota and nodePool.requirements are never defaulted (validateRun
 {{/*
 The backend.kubernetes block every profile of a family carries (JSON object; K-5's five keys). K-10 review: in
 postgres admission mode without queue (run Jobs name no LocalQueue; the pipeline reads a missing queue as null).
+K-11 (plan D1): a family with placement carries its nodeSelector and tolerations verbatim instead of the derived
+label and taint; every other key is derived as for any family.
 (dict "root" $ "name" <family> "family" <normalised family>)
 */}}
 {{- define "stac-higher.runsBackendBlock" -}}
 {{- $f := .family -}}
 {{- $sel := dict -}}
 {{- $tols := list -}}
-{{- if $f.dedicatedNodes -}}
+{{- if hasKey $f "placement" -}}
+{{- $sel = $f.placement.nodeSelector -}}
+{{- $tols = $f.placement.tolerations | default list -}}
+{{- else if $f.dedicatedNodes -}}
 {{- $_ := set $sel (include "stac-higher.runsFlavorLabel" .root) .name -}}
 {{- $tols = append $tols (include "stac-higher.runsToleration" .root | fromJson) -}}
 {{- end -}}
@@ -263,7 +278,15 @@ the other has every run refused at create. */ -}}
 {{- $fams := include "stac-higher.runsFamilies" . | fromJson -}}
 {{- include "stac-higher.runsCheckDefaultFamily" . -}}
 {{- $nodes := and $pr.clusterObjects $pr.nodes.enabled -}}
-{{- $many := gt (len $fams) 1 -}}
+{{- /* K-11 (plan D7): only families without placement are told apart by the flavor label; an explicit family is
+told apart by its own placement (checked after the loop). */ -}}
+{{- $derived := 0 -}}
+{{- range $name, $f := $fams -}}
+{{- if not (hasKey $f "placement") -}}
+{{- $derived = add1 $derived -}}
+{{- end -}}
+{{- end -}}
+{{- $many := gt (int $derived) 1 -}}
 {{- range $name := keys $fams | sortAlpha -}}
 {{- $f := get $fams $name -}}
 {{- $key := printf "processRuns.families.%s" $name -}}
@@ -273,6 +296,30 @@ the other has every run refused at create. */ -}}
 {{- if and (gt (int $f.quota.gpus) 0) (not $f.gpuResource) -}}
 {{- fail (printf "%s.quota.gpus is %d but the family has no gpuResource; set gpuResource (e.g. nvidia.com/gpu) or gpus: 0" $key (int $f.quota.gpus)) -}}
 {{- end -}}
+{{- if hasKey $f "placement" -}}
+{{- /* K-11 (plan D2-D4): a node pool the chart does not own. The derived keys are checked on the family as given
+(runsAllFamilies adds none of them to it); values.yaml states all three on cpu-default. */ -}}
+{{- $raw := get $pr.families $name | default dict -}}
+{{- $mixed := list -}}
+{{- range $k := list "dedicatedNodes" "extraTaints" "nodePool" -}}
+{{- if hasKey $raw $k -}}
+{{- $mixed = append $mixed $k -}}
+{{- end -}}
+{{- end -}}
+{{- if $mixed -}}
+{{- $fix := "" -}}
+{{- if eq $name "cpu-default" -}}
+{{- $fix = "; values.yaml sets them on cpu-default: add a family for the pool, set processRuns.defaultFamily to it and processRuns.families.cpu-default.enabled: false" -}}
+{{- end -}}
+{{- fail (printf "%s.placement cannot be combined with %s: a family is placed either by the chart's label and taint (dedicatedNodes, extraTaints, nodePool) or by placement, never both%s" $key (join ", " $mixed) $fix) -}}
+{{- end -}}
+{{- if $nodes -}}
+{{- fail (printf "%s.placement names a node pool the chart does not own, but processRuns.nodes.enabled renders NodePools: set processRuns.nodes.enabled: false (or processRuns.clusterObjects: false)" $key) -}}
+{{- end -}}
+{{- if and (eq $pr.admission "postgres") (not (hasKey $f "capacity")) -}}
+{{- fail (printf "%s.capacity is required with placement in postgres admission mode: how many runs of each of its profiles the pool holds" $key) -}}
+{{- end -}}
+{{- else -}}
 {{- if and (not $f.dedicatedNodes) (or $many $nodes) -}}
 {{- fail (printf "%s.dedicatedNodes must be true %s: the flavor label is what tells families' nodes apart" $key (ternary "with more than one enabled family" "while processRuns.nodes.enabled renders NodePools" $many)) -}}
 {{- end -}}
@@ -290,6 +337,28 @@ the other has every run refused at create. */ -}}
 {{- if and $nodes (not $reqs) -}}
 {{- fail (printf "%s.nodePool.requirements is required while processRuns.nodes.enabled: the NodePool's Karpenter requirements (EKS Auto Mode labels)" $key) -}}
 {{- end -}}
+{{- end -}}
+{{- end -}}
+{{- /* K-11 (plan D7): the enabled families' placements are pairwise distinct (two families with one placement would
+be two flavors with the same labels and one entry of the placement policy). Compared as the placement policy reads
+them, tolerations in any order; the explicit family of a pair is named (the later one when both are). */ -}}
+{{- $seenPlacement := dict -}}
+{{- range $name := keys $fams | sortAlpha -}}
+{{- $f := get $fams $name -}}
+{{- $e := include "stac-higher.runsPlacementOf" (dict "root" $ "name" $name "family" $f) | fromJson -}}
+{{- $tolKeys := list -}}
+{{- range $t := $e.tolerations -}}
+{{- $tolKeys = append $tolKeys (toJson $t) -}}
+{{- end -}}
+{{- $_ := set $e "tolerations" (sortAlpha $tolKeys) -}}
+{{- $k := toJson $e -}}
+{{- if hasKey $seenPlacement $k -}}
+{{- $other := get $seenPlacement $k -}}
+{{- $named := ternary $name $other (hasKey $f "placement") -}}
+{{- $peer := ternary $other $name (hasKey $f "placement") -}}
+{{- fail (printf "processRuns.families.%s.placement is the placement of processRuns.families.%s too: families are told apart by their placement (node selector, tolerations, runtime class); give each its own node label" $named $peer) -}}
+{{- end -}}
+{{- $_ := set $seenPlacement $k $name -}}
 {{- end -}}
 {{- $n := $pr.nodes -}}
 {{- if lt (int $n.terminationGracePeriodHours) 25 -}}
@@ -635,6 +704,20 @@ the pod-update policy's match condition, replaced exactly once or the render fai
 {{- end -}}
 
 {{/*
+One family's placement as the placement policy reads a pod (addendum A-R3): its block's nodeSelector, tolerations
+spelt in full with absent fields as the API reads them (operator Equal, value and effect ""), runtimeClassName ""
+for none. (dict "root" $ "name" <family> "family" <normalised family>) -> JSON object
+*/}}
+{{- define "stac-higher.runsPlacementOf" -}}
+{{- $b := include "stac-higher.runsBackendBlock" . | fromJson -}}
+{{- $tols := list -}}
+{{- range $t := $b.tolerations -}}
+{{- $tols = append $tols (dict "key" ($t.key | default "") "operator" ($t.operator | default "Equal") "value" ($t.value | default "") "effect" ($t.effect | default "")) -}}
+{{- end -}}
+{{- dict "nodeSelector" $b.node_selector "tolerations" $tols "runtimeClassName" ($b.runtime_class | default "") | toJson -}}
+{{- end -}}
+
+{{/*
 The placements a process run's pod template may carry (addendum A-R3): exactly one enabled family's derived
 nodeSelector + tolerations + runtimeClassName. Tolerations spelt in full, absent fields as the API reads them
 (operator Equal, value and effect ""). A list of objects, deduplicated, the default family first (JSON array).
@@ -645,12 +728,7 @@ In kueue admission mode an image scan may also carry no placement at all (stac-h
 {{- $out := list -}}
 {{- $seen := dict -}}
 {{- range $name := include "stac-higher.runsFamiliesOrdered" . | fromJsonArray -}}
-{{- $b := include "stac-higher.runsBackendBlock" (dict "root" $ "name" $name "family" (get $fams $name)) | fromJson -}}
-{{- $tols := list -}}
-{{- range $t := $b.tolerations -}}
-{{- $tols = append $tols (dict "key" ($t.key | default "") "operator" ($t.operator | default "Equal") "value" ($t.value | default "") "effect" ($t.effect | default "")) -}}
-{{- end -}}
-{{- $e := dict "nodeSelector" $b.node_selector "tolerations" $tols "runtimeClassName" ($b.runtime_class | default "") -}}
+{{- $e := include "stac-higher.runsPlacementOf" (dict "root" $ "name" $name "family" (get $fams $name)) | fromJson -}}
 {{- if not (hasKey $seen (toJson $e)) -}}
 {{- $_ := set $seen (toJson $e) true -}}
 {{- $out = append $out $e -}}

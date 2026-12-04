@@ -127,6 +127,11 @@ processRuns:
   # admission: postgres only: a family may also state capacity (integer >= 1), how many runs of each of its
   # profiles the pipeline admits at once; left out, it is derived from quota (README "Process runs"). In kueue mode
   # capacity is refused (Kueue's quota admits runs, so it would be ignored).
+  # A family on a node pool the chart does not own states placement: {nodeSelector: {label: value},
+  # tolerations: [{key, operator: Equal|Exists, value?, effect}]}, used verbatim instead of the derived label and
+  # taint; never beside dedicatedNodes, extraTaints or nodePool (so not on cpu-default: add a family, point
+  # defaultFamily at it, set cpu-default.enabled: false), and only with nodes.enabled: false; in postgres mode it
+  # states capacity (README "Process runs").
   families:
     cpu-default:
       enabled: true
