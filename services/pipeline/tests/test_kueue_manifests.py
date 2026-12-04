@@ -633,6 +633,7 @@ def test_the_postgres_role_is_the_role_without_its_kueue_grants():
     postgres = _one(_load(POSTGRES_ADMISSION / "pipeline-role.yaml"), "Role")
     assert {k: v for k, v in postgres.items() if k != "rules"} == {
         k: v for k, v in kueue.items() if k != "rules"}
-    kueue_rules = [r for r in kueue["rules"] if "kueue.x-k8s.io" in r["apiGroups"]]
+    kueue_rules = [r for r in kueue["rules"]
+                   if any(group == "kueue.x-k8s.io" for group in r["apiGroups"])]
     assert kueue_rules and all(r["apiGroups"] == ["kueue.x-k8s.io"] for r in kueue_rules)
     assert postgres["rules"] == [r for r in kueue["rules"] if r not in kueue_rules]

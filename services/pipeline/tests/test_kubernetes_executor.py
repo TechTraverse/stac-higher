@@ -603,7 +603,7 @@ def _kueue_requests(fake):
 def test_postgres_mode_submits_a_plain_job_and_reads_no_workload(pg_executor, fake):
     pg_executor.submit(spec(priority="interactive"))
     job = fake.objects(*JOBS)[NAME]
-    assert not [k for k in job["metadata"]["labels"] if "kueue.x-k8s.io" in k]
+    assert not [k for k in job["metadata"]["labels"] if k.split("/")[0] == "kueue.x-k8s.io"]
     assert "suspend" not in job["spec"]
     assert pg_executor.status(HANDLE).phase == "starting"
     fake.set_job_status(NAME, active=1, ready=1)

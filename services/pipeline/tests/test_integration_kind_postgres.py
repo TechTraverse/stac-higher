@@ -87,7 +87,7 @@ def test_kueue_is_not_installed():
     """The acceptance's premise: nothing of Kueue on the cluster, and the
     pipeline's discovery of its API answers 404."""
     versions = kubectl("api-versions").stdout.split()
-    assert not [v for v in versions if v.startswith("kueue.x-k8s.io/")], versions
+    assert not [v for v in versions if v.split("/")[0] == "kueue.x-k8s.io"], versions
     assert kget("namespace", "kueue-system", namespace=None) is None
     with pytest.raises(KubeNotFound):
         _kind.api().get("/apis/kueue.x-k8s.io")
