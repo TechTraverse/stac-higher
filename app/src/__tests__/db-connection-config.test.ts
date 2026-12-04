@@ -115,3 +115,46 @@ describe("poolConfigFromEnv timeouts", () => {
     ).toThrow(/DATABASE_STATEMENT_TIMEOUT_MS is too large/);
   });
 });
+
+// #219: production never falls back to the local compose database.
+describe("poolConfigFromEnv DATABASE_URL in production", () => {
+  const noFile = () => {
+    throw new Error("not read");
+  };
+  const URL = "postgresql://db.example.org:5432/app";
+
+  it.each([
+    ["unset", {}],
+    ["empty", { DATABASE_URL: "" }],
+    ["blank", { DATABASE_URL: "   " }],
+  ])("refuses to start when DATABASE_URL is %s", (_label, env) => {
+    expect(() => poolConfigFromEnv(env, noFile, true)).toThrow(
+      "DATABASE_URL is not set; refusing to use the development default in production",
+    );
+  });
+
+  it("uses DATABASE_URL when it is set", () => {
+    expect(poolConfigFromEnv({ DATABASE_URL: URL }, noFile, true).connectionString).toBe(URL);
+  });
+
+  it("keeps the development default outside production", () => {
+    expect(poolConfigFromEnv({}, noFile, false).connectionString).toBe(DEFAULT_DATABASE_URL);
+  });
+
+  it("is checked before anything else, so the error names the real problem", () => {
+    // A bad timeout would otherwise be reported first.
+    expect(() =>
+      poolConfigFromEnv({ DATABASE_STATEMENT_TIMEOUT_MS: "abc" }, noFile, true),
+    ).toThrow(/DATABASE_URL is not set/);
+  });
+
+  it("reads NODE_ENV=production when no flag is passed", () => {
+    const before = process.env.NODE_ENV;
+    process.env.NODE_ENV = "production";
+    try {
+      expect(() => poolConfigFromEnv({})).toThrow(/DATABASE_URL is not set/);
+    } finally {
+      process.env.NODE_ENV = before;
+    }
+  });
+});

@@ -32,7 +32,11 @@
 //    (`idle_in_transaction_session_timeout`).
 import { readFileSync } from "node:fs";
 import pg from "pg";
+import { isProdRuntime } from "../auth/config";
 
+/** The local compose database. Outside production only: a production build
+ * (or NODE_ENV=production, which the app image sets, so the migrate CLI too)
+ * without DATABASE_URL refuses to start talking to it (#219). */
 export const DEFAULT_DATABASE_URL =
   "postgresql://username:password@localhost:5433/postgis";
 
@@ -63,7 +67,13 @@ function millisFromEnv(
 export function poolConfigFromEnv(
   env: Record<string, string | undefined> = process.env,
   readFile: (path: string) => string = (p) => readFileSync(p, "utf8"),
+  prod: boolean = isProdRuntime(),
 ): pg.PoolConfig {
+  if (prod && !env.DATABASE_URL?.trim()) {
+    throw new Error(
+      "DATABASE_URL is not set; refusing to use the development default in production",
+    );
+  }
   const config: pg.PoolConfig = {
     connectionString: env.DATABASE_URL ?? DEFAULT_DATABASE_URL,
     connectionTimeoutMillis: millisFromEnv(
