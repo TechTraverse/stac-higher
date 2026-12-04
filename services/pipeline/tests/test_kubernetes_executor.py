@@ -11,6 +11,7 @@ import pytest
 
 from _fake_kube import FakeKube
 from _kube_executor_fixtures import DIGEST, NAME, NOW, RUN, SCAN, spec
+from pipeline.process import kubernetes_executor as kx
 from pipeline.process.executor import (
     ExecutorUnavailable,
     HardwareUnavailable,
@@ -616,15 +617,52 @@ def test_postgres_mode_submits_a_plain_job_and_reads_no_workload(pg_executor, fa
 
 
 def test_postgres_mode_never_reads_a_workload_even_with_kueue_installed(pg_executor, fake):
-    """The mode, not a 404, keeps the executor off Kueue's API: a suspended
-    Job (suspended by hand) reads as waiting without a Workload read."""
+    """The mode, not a 404, keeps the executor off Kueue's API: a Job
+    suspended after its create (by a Kueue managing queue-less Jobs, or by
+    hand) is read without a Workload read, and (K-10 review) is a dead run
+    naming the likely cause, since nothing in this mode unsuspends it."""
     fake.kueue = True
     pg_executor.submit(spec())
     fake.set_job_status(NAME, suspend=True)
     fake.calls.clear()
-    assert pg_executor.status(HANDLE).phase == "pending_capacity"
+    state = pg_executor.status(HANDLE)
     assert [(c.verb, c.resource) for c in fake.calls] == [("get", "jobs")]
     assert _kueue_requests(fake) == []
+    assert state.phase == "exited" and state.exit.exit_code == -1, state
+    assert state.exit.error == kx.SUSPENDED_ERROR
+    assert "manageJobsWithoutQueueName: true" in state.exit.error
+    assert "suspended by something other than the pipeline" in state.exit.error
+
+
+def test_the_submitted_phase_follows_the_admission_mode(executor, pg_executor):
+    """K-10 review: with Kueue a just-submitted Job waits for its quota; with
+    Postgres the claim admitted it, so it is starting (instance-level)."""
+    assert executor.submitted_phase == "pending_capacity"
+    assert pg_executor.submitted_phase == "starting"
+    assert KubernetesExecutor(api=executor.api, admission="postgres").submitted_phase == "starting"
+    assert KubernetesExecutor(api=executor.api).submitted_phase == "pending_capacity"
+
+
+def test_postgres_mode_discards_a_lost_job_before_its_requeue(pg_executor, fake):
+    """K-10 review: discard_lost deletes the Job (foreground) in postgres
+    mode, tolerates one already gone, and raises on an outage."""
+    pg_executor.submit(spec())
+    fake.calls.clear()
+    pg_executor.discard_lost(HANDLE)
+    assert [(c.method, c.resource) for c in fake.calls] == [("DELETE", "jobs")]
+    fake.finish_deletes()
+    assert NAME not in fake.objects(*JOBS)
+    pg_executor.discard_lost(HANDLE)  # 404: already gone
+    fake.fail_next("DELETE", "jobs", 503)
+    with pytest.raises(ExecutorUnavailable):
+        pg_executor.discard_lost(HANDLE)
+
+
+def test_kueue_mode_discards_nothing(executor, fake):
+    executor.submit(spec())
+    fake.calls.clear()
+    executor.discard_lost(HANDLE)
+    assert fake.calls == []
 
 
 def test_postgres_mode_places_a_scan(pg_executor, fake):

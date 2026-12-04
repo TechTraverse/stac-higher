@@ -9,6 +9,11 @@ claim has already admitted the run against its profile's
 ``backend.kubernetes.capacity`` (K-3's per-profile lock), so the Job carries
 no Kueue key, is never suspended, and no Workload is read or watched; an image
 scan carries ``PROCESS_K8S_SCAN_PLACEMENT``. No priorities or preemption.
+Without Kueue's ``waitForPodsReady`` the executor bounds the wait itself
+(K-10 review): a Job with no started pod :data:`NODE_WAIT_SECONDS` after its
+creation (no node for the pod, or no pod at all: a ResourceQuota refused it)
+is ``lost``, and ``discard_lost`` deletes it before the run is requeued; a
+Job something else suspended is a dead run naming the likely cause.
 
 **What one run is.** A Job ``stac-run-{run_id}-{hex6}`` (``stac-scan-`` for
 an image scan) in ``PROCESS_K8S_NAMESPACE``, labelled for Kueue in ``kueue``
@@ -132,6 +137,33 @@ POD_FAILURE_POLICY_REASON = "PodFailurePolicy"
 #: A container killed without an exit code reads as SIGKILL.
 SIGKILL_EXIT_CODE = 137
 
+#: K-10 review (postgres mode only): how long a run's Job may go without a
+#: started pod before the run is ``lost`` (requeued, no attempt spent). The
+#: Job's deadline counts from its creation (timeout + the manifests' 600 s
+#: slack) and the pod's from its start, so a pod that starts within this
+#: still gets its whole timeout. Not a setting: the executor's constructor
+#: field ``node_wait_seconds`` (tests shorten it).
+NODE_WAIT_SECONDS = 300
+NO_NODE_PREFIX = "no node for the run within"
+#: K-10 review (postgres mode only): nothing in this mode unsuspends a Job.
+SUSPENDED_ERROR = (
+    "the run's Job was suspended by something other than the pipeline, and in "
+    "postgres admission mode nothing unsuspends it: likely Kueue running in the "
+    "cluster with manageJobsWithoutQueueName: true (or another controller) "
+    "suspending queue-less Jobs"
+)
+
+
+def no_pod_detail(seconds: int) -> str:
+    """The ``lost`` detail of a Job that got no pod in time (postgres mode)."""
+    return (f"no pod was created within {seconds} s (a ResourceQuota or the Job "
+            "controller may have refused it)")
+
+
+def no_node_detail(seconds: int, words: str) -> str:
+    """The ``lost`` detail of a Job whose pod got no node in time (postgres mode)."""
+    return _clip(f"{NO_NODE_PREFIX} {seconds} s: {words}")
+
 #: K5-R21: the server ends each watch after this (``timeoutSeconds``), so a
 #: watch reconnects with a fresh token at least this often.
 WATCH_TIMEOUT_SECONDS = 300
@@ -233,13 +265,45 @@ def _memory_mb(pod: Mapping) -> int | None:
     return None
 
 
+def _pod_started(pod: Mapping | None) -> bool:
+    """The kubelet has the pod on a node (``status.startTime`` and
+    ``PodScheduled`` True), or its container already ran."""
+    if not pod:
+        return False
+    state = _container_status(pod).get("state") or {}
+    if "running" in state or "terminated" in state:
+        return True
+    return bool((pod.get("status") or {}).get("startTime")) and _is_true(
+        _conditions(pod), "PodScheduled")
+
+
+def _no_start_detail(pod: Mapping | None, seconds: int) -> str:
+    """Why a pod never started (postgres mode): no pod, or the scheduler's
+    words when it found no node."""
+    if not pod:
+        return no_pod_detail(seconds)
+    scheduled = _conditions(pod).get("PodScheduled") or {}
+    if scheduled.get("status") == "False":
+        return no_node_detail(seconds, str(scheduled.get("message")
+                                           or scheduled.get("reason") or "unschedulable"))
+    phase = (pod.get("status") or {}).get("phase") or "Pending"
+    return no_node_detail(seconds, f"its pod did not start ({phase})")
+
+
 def _job_state(job: Mapping, workload: Mapping | None, pod: Mapping | None, *,
-               now: dt.datetime) -> RunState:
+               now: dt.datetime, admission: str = DEFAULT_PROCESS_K8S_ADMISSION,
+               node_wait_seconds: int = NODE_WAIT_SECONDS) -> RunState:
     """The Job, its Workload (while suspended) and its newest pod onto K-4's
     phases — the plan's Task 6 table, first matching row wins. Kueue owns
     ``pending_capacity``, the kubelet ``starting``/``running``, the Job
     controller ``exited``; only an affirmed absence or a disruption is
-    ``lost``. Pure, so the table is testable on hand-built dicts."""
+    ``lost``. Pure, so the table is testable on hand-built dicts.
+
+    K-10 review, ``postgres`` mode only: a suspended Job is a dead run
+    (row 9p); a Job whose pod has not started ``node_wait_seconds`` after
+    the Job's creation is ``lost`` (row 14p), and so is a Job failed for its
+    deadline whose pod never started (row 4p)."""
+    postgres = admission == "postgres"
     meta = job.get("metadata") or {}
     spec = job.get("spec") or {}
     status = job.get("status") or {}
@@ -276,6 +340,10 @@ def _job_state(job: Mapping, workload: Mapping | None, pod: Mapping | None, *,
                 f"{DISRUPTION_EXIT} (Evicted): {pod_status.get('message') or ''}"))
         code = terminated.get("exitCode") if terminated else None
         code = code if isinstance(code, int) else None
+        if postgres and job_reason == "DeadlineExceeded" and not _pod_started(pod):
+            # row 4p (K-10 review): the deadline passed while no node took the
+            # pod (or no pod was created): infrastructure, not the run's time.
+            return RunState("lost", detail=_no_start_detail(pod, node_wait_seconds))
         if pod_status.get("reason") == "DeadlineExceeded" or job_reason == "DeadlineExceeded":
             return RunState(  # row 4
                 "exited", exit=ExitStatus(code or SIGKILL_EXIT_CODE, timed_out=True),
@@ -307,6 +375,8 @@ def _job_state(job: Mapping, workload: Mapping | None, pod: Mapping | None, *,
         return RunState("lost", detail=JOB_DELETING_DETAIL)
 
     if spec.get("suspend"):
+        if postgres:  # row 9p (K-10 review): nothing here would unsuspend it
+            return RunState("exited", exit=ExitStatus(-1, error=SUSPENDED_ERROR))
         if workload is None:  # row 9
             return RunState("pending_capacity")
         wl_conditions = _conditions(workload)
@@ -332,6 +402,10 @@ def _job_state(job: Mapping, workload: Mapping | None, pod: Mapping | None, *,
         message = (wl_conditions.get("QuotaReserved") or {}).get("message")
         return RunState("pending_capacity", detail=_clip(message) if message else None)
 
+    if postgres and not _pod_started(pod):  # row 14p (K-10 review)
+        created = k8s_time(meta.get("creationTimestamp"))
+        if created is not None and (now - created).total_seconds() >= node_wait_seconds:
+            return RunState("lost", detail=_no_start_detail(pod, node_wait_seconds))
     if not pod:  # row 14
         return RunState("starting")
     scheduled = pod_conditions.get("PodScheduled") or {}
@@ -412,6 +486,8 @@ class KubernetesExecutor(Executor):
     admission: str = DEFAULT_PROCESS_K8S_ADMISSION
     #: K-10 (plan D3): an image scan's placement in postgres mode.
     scan_placement: KubernetesBackend | None = None
+    #: K-10 review (postgres mode): :data:`NODE_WAIT_SECONDS`; tests shorten it.
+    node_wait_seconds: int = NODE_WAIT_SECONDS
     name: str = "kubernetes"
     #: Test seams: "now" for the start-failure grace, and the per-submission
     #: name suffix.
@@ -430,6 +506,13 @@ class KubernetesExecutor(Executor):
             admission=settings.process_k8s_admission,
             scan_placement=settings.process_k8s_scan_placement,
         )
+
+    @property
+    def submitted_phase(self) -> str:  # type: ignore[override]
+        """K-10 review: with Kueue a just-submitted Job waits for its quota
+        (``pending_capacity``); with Postgres the claim admitted it already,
+        so it is ``starting``."""
+        return "starting" if self.admission == "postgres" else "pending_capacity"
 
     def claim_capacities(self, profiles: HardwareProfileSet) -> dict[str, int | None] | None:
         """K-10 (plan D2): with Kueue its quota is the per-profile bound and
@@ -593,7 +676,7 @@ class KubernetesExecutor(Executor):
         """One read: the Job, then only what its state needs — the newest
         pod for a running or failed Job, the Workload for a suspended one
         (``kueue`` mode only: in ``postgres`` mode no Workload is read, and a
-        Job someone suspended reads as waiting).
+        Job someone suspended is a dead run naming the likely cause).
         A Job the API affirms is gone is ``lost``; any other error raises
         :class:`ExecutorUnavailable` (K-4: an outage is not an absence)."""
         try:
@@ -610,7 +693,21 @@ class KubernetesExecutor(Executor):
                 pod = _newest(self._job_pods(handle.id))
             elif suspended and not deleting and self.admission != "postgres":
                 workload = self._workload(job)
-        return _job_state(job, workload, pod, now=self._clock())
+        return _job_state(job, workload, pod, now=self._clock(), admission=self.admission,
+                          node_wait_seconds=self.node_wait_seconds)
+
+    def discard_lost(self, handle: RunHandle) -> None:
+        """K-10 review: before the Reconciler requeues a run this executor
+        reported ``lost``. In ``postgres`` mode a lost Job may be one whose
+        pod never got a node (row 14p): left in place, a node could still
+        come and run it beside its resubmission, so it is deleted
+        (foreground) first; an API error raises :class:`ExecutorUnavailable`
+        and the run stays as it is until the next pass. In ``kueue`` mode
+        every lost row is a Job that is gone, going or failed, which never
+        starts a pod again: nothing to do (``reap`` follows the requeue)."""
+        if self.admission != "postgres":
+            return
+        self._delete_job(handle.id)
 
     def _workload(self, job: Mapping) -> dict | None:
         """The Job's Kueue Workload, by its job-uid label; None when there is

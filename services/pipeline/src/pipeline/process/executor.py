@@ -341,6 +341,15 @@ class Executor(abc.ABC):
         and never interleaves it into the pipeline's own logs.
         """
 
+    def discard_lost(self, handle: RunHandle) -> None:
+        """K-10 review: make sure a run this backend reported ``lost`` can
+        never start later, beside the resubmission its requeue leads to. The
+        Reconciler calls it BEFORE the requeue; raise
+        :class:`ExecutorUnavailable` when that cannot be confirmed (the run is
+        left as it is and the next pass retries). Default: nothing (a lost run
+        on Docker or in memory has nothing left that could start)."""
+        return
+
     @abc.abstractmethod
     def reap(self, handle: RunHandle) -> None:
         """Remove the run's resources. Must be idempotent and must not raise

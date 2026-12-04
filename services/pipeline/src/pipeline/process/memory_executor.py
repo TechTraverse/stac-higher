@@ -59,6 +59,10 @@ class MemoryExecutor(Executor):
     submitted: list[RunSpec] = field(default_factory=list)
     cancelled: list[str] = field(default_factory=list)
     reaped: list[str] = field(default_factory=list)
+    #: K-10 review: ``discard_lost`` calls (handle ids), in order; raises
+    #: ``discard_error`` when set.
+    discarded: list[str] = field(default_factory=list)
+    discard_error: Exception | None = None
     status_calls: list[str] = field(default_factory=list)
     _reads: dict[str, int] = field(default_factory=dict)
 
@@ -96,6 +100,11 @@ class MemoryExecutor(Executor):
 
     def logs(self, handle: RunHandle, max_bytes: int) -> bytes:
         return self.log_output[:max_bytes]
+
+    def discard_lost(self, handle: RunHandle) -> None:
+        if self.discard_error is not None:
+            raise self.discard_error
+        self.discarded.append(handle.id)
 
     def reap(self, handle: RunHandle) -> None:
         self.reaped.append(handle.id)
