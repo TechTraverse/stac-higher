@@ -74,6 +74,8 @@ export interface StacCollectionsResponse {
   links: StacLink[];
   numberMatched?: number;
   numberReturned?: number;
+  /** Client-set: paging stopped before the server's last page (cap or unfollowable link). */
+  truncated?: boolean;
 }
 
 export interface StacItemCollection {
