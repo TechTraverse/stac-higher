@@ -15,6 +15,17 @@ for one. The AWS side is [`../../terraform/README.md`](../../terraform/README.md
 whose `helm_values` output this chart accepts as is. Chart `apiVersion: v2`;
 it works on Helm 3 and 4 and needs Kubernetes 1.34 or later.
 
+Tested range: Kubernetes 1.34 (the floor) and 1.37. `scripts/check-helm.sh`
+lints and renders every scenario for both, and `.github/workflows/helm.yml`
+validates each render against its version's schemas (kubeconform). The
+kind workflow (`.github/workflows/kind.yml`) runs the process-runs plane on
+both, in each admission mode: kind v0.33.0's node images v1.34.11 and
+v1.37.0, pinned in `infra/kind/versions.env`. Kueue v0.20.8 runs its own
+end-to-end suites on 1.34 to 1.37 (`E2E_K8S_VERSIONS` in its
+[`hack/make/test.mk`](https://github.com/kubernetes-sigs/kueue/blob/v0.20.8/hack/make/test.mk)).
+The minors between (1.35, 1.36) are not run here; what kind cannot show is
+`docs/ISSUES.md` I-185.
+
 ## Cluster prerequisites
 
 - EKS 1.34+ with Auto Mode (managed Karpenter, built-in load balancing, the

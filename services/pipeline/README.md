@@ -853,7 +853,7 @@ against a fake API server (`tests/_fake_kube.py`) that enforces that Role,
 and `tests/test_kubernetes_rbac.py` fails if any grant goes unused. On a
 real cluster it runs in K-6's kind leg (below).
 
-## Kubernetes integration suite (kind, K-6, K-10)
+## Kubernetes integration suite (kind, K-6, K-10, K-12)
 
 The kind modules run the executor against a kind cluster
 (`.github/workflows/kind.yml`), one leg per admission mode
@@ -883,6 +883,12 @@ For the `postgres` mode, export `DATABASE_URL` (a throwaway database: the
 capacity test claims runs on it) before `kind-up.sh`, which writes it to
 `kind.env`, and run `tests/test_integration_kind_postgres.py` in place of
 the kueue module.
+
+The workflow crosses the two modes with two Kubernetes versions (K-12): the
+chart's floor and a current one, both pinned in `infra/kind/versions.env`.
+`KIND_KUBERNETES=current scripts/kind-up.sh ...` creates the cluster on the
+current node image (the default is the floor); use the matching kubectl
+(`KUBECTL_VERSION_CURRENT`).
 
 The tests share one 1-CPU quota and run serially, each starting and ending
 with an empty runs namespace. The scenarios that settle K-5's open

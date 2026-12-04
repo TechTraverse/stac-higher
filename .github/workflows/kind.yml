@@ -14,11 +14,16 @@
 # module can drive claim -> executor -> Reconciler; it runs the shared
 # executor module and test_integration_kind_postgres.py.
 #
+# K-12 (issue #274): the admission axis is crossed with a Kubernetes-version
+# axis (KIND_KUBERNETES): `floor` (the chart's minimum, KIND_NODE_IMAGE) and
+# `current` (KIND_NODE_IMAGE_CURRENT), both pinned in infra/kind/versions.env
+# with their kubectl. Four legs; each runs its mode's modules unchanged.
+#
 # NOT a required check: path-filtered (a skipped path-filtered workflow
 # reports nothing), plus a weekly run that catches upstream drift (K6-R14).
-# On failure: the `kind-diagnostics-<mode>` artifact (never Secrets); always:
-# the `kind-evidence-<mode>` artifact (JUnit XML and the recordings,
-# observations.jsonl).
+# On failure: the `kind-diagnostics-<mode>-<kubernetes>` artifact (never
+# Secrets); always: the `kind-evidence-<mode>-<kubernetes>` artifact (JUnit XML
+# and the recordings, observations.jsonl).
 name: Kind
 
 on:
@@ -139,7 +144,7 @@ jobs:
         run: scripts/check-kueue.sh "$RUNNER_TEMP/check-kueue"
 
   kind:
-    name: Kubernetes executor · kind · ${{ matrix.admission }} admission
+    name: Kubernetes executor · kind · ${{ matrix.admission }} admission · Kubernetes ${{ matrix.kubernetes }}
     needs: [static]
     # Pinned like the e2e job (K6-R2): kind v0.33.0 on the ubuntu-latest
     # image is unverified, and the runner must not change the cluster under
@@ -147,19 +152,25 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
-      # One mode's failure must not hide the other's result.
+      # One leg's failure must not hide another's result.
       fail-fast: false
       matrix:
+        # K-12: the node image and kubectl (infra/kind/versions.env).
+        kubernetes: [floor, current]
+        admission: [kueue, postgres]
         include:
           # K6-R16: min_tests is the number of tests the leg's two modules
           # collect; raise it with every test added (a parametrized case
-          # counts once per case).
+          # counts once per case). The same for both Kubernetes versions.
           - admission: kueue
             modules: tests/test_integration_kind_executor.py tests/test_integration_kind_kueue.py
             min_tests: "80"
           - admission: postgres
             modules: tests/test_integration_kind_executor.py tests/test_integration_kind_postgres.py
             min_tests: "72"
+    env:
+      # K-12: scripts/kind-up.sh picks the node image by it.
+      KIND_KUBERNETES: ${{ matrix.kubernetes }}
     # K-10: the postgres leg's database, exactly as ci.yml's pipeline job runs
     # it; an empty image starts no service, so the kueue leg has none.
     services:
@@ -226,6 +237,10 @@ jobs:
         run: |
           set -euo pipefail
           source infra/kind/versions.env
+          if [ "$KIND_KUBERNETES" = current ]; then  # K-12: this leg's kubectl
+            KUBECTL_VERSION=$KUBECTL_VERSION_CURRENT
+            KUBECTL_SHA256=$KUBECTL_SHA256_CURRENT
+          fi
           curl -sSfL -o kind "https://github.com/kubernetes-sigs/kind/releases/download/${KIND_VERSION}/kind-linux-amd64"
           echo "${KIND_SHA256}  kind" | sha256sum -c -
           curl -sSfL -o kubectl "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl"
@@ -269,7 +284,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: kind-evidence-${{ matrix.admission }}
+          name: kind-evidence-${{ matrix.admission }}-${{ matrix.kubernetes }}
           path: ${{ runner.temp }}/kind-evidence
           if-no-files-found: ignore
           retention-days: 14
@@ -280,7 +295,7 @@ jobs:
         if: failure() || cancelled()
         uses: actions/upload-artifact@v7
         with:
-          name: kind-diagnostics-${{ matrix.admission }}
+          name: kind-diagnostics-${{ matrix.admission }}-${{ matrix.kubernetes }}
           path: ${{ runner.temp }}/kind-diagnostics
           if-no-files-found: ignore
           retention-days: 7
