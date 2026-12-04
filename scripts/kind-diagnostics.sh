@@ -29,6 +29,8 @@ save runs-objects.yaml k -n "$RUNS_NS" get jobs,pods -o yaml
 # Jobs and pods; the Kueue files then say only that the API does not exist.
 save runs-kueue-objects.yaml k -n "$RUNS_NS" get workloads.kueue.x-k8s.io,localqueues.kueue.x-k8s.io -o yaml
 save runs-events.txt k -n "$RUNS_NS" get events --sort-by=.lastTimestamp
+# K-10 review: the postgres leg's ResourceQuota (none in the kueue leg).
+save runs-resourcequota.txt k -n "$RUNS_NS" describe resourcequota
 save runs-pods-describe.txt k -n "$RUNS_NS" describe pods
 save all-events.txt k get events -A --sort-by=.lastTimestamp
 save networkpolicies.yaml k get networkpolicies -A -o yaml

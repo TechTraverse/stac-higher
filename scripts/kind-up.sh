@@ -163,6 +163,15 @@ for doc in yaml.safe_load_all(open(sys.argv[1])):
     --show-only templates/runs-quota.yaml >"$out/runs-quota.yaml" \
     || die "helm could not render the chart's runs ResourceQuota"
   k apply --server-side -f "$out/runs-quota.yaml"
+  # The API server refuses every pod in the namespace ("status unknown for
+  # quota") until the quota controller has computed the quota's usage.
+  counted=false
+  for _ in $(seq 1 30); do
+    if [ -n "$(k -n "$RUNS_NS" get resourcequota stac-higher-runs \
+      -o jsonpath='{.status.used.requests\.cpu}')" ]; then counted=true; break; fi
+    sleep 2
+  done
+  $counted || die "the runs ResourceQuota's usage was never computed (status.used)"
 fi
 
 step "admission policies: type-checked and enforcing (K6-R25)"
