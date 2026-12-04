@@ -1214,9 +1214,16 @@ with the pool's owner, not the chart:
   follows Kueue's rules as the chart reads them (own label keys, untolerated
   `NoSchedule`/`NoExecute` taints, zero quota for a requested resource,
   fall-through to later flavors); a Kueue release that assigns flavors
-  differently would need it revisited. Kueue-mode flavor choice for
-  explicit families is proven by render tests only: no kind leg runs an
-  explicit family under Kueue.
+  differently would need it revisited.
+- **What kind proves, and what it does not.** The postgres kind leg proves,
+  on a real API server, that a run of an explicit family is admitted by the
+  chart's placement policy, carries its placement verbatim and completes,
+  and that the family's selector without its tolerations is refused. No
+  kind node carries a family's taints (the kind family tolerates taints no
+  node has), so scheduling onto a really tainted pool is first proven at a
+  real deployment. No kind leg runs an explicit family under Kueue, so
+  Kueue's flavor choice for explicit families is render-proven only (the
+  simulation above).
 - **Nothing about the pool is checked.** The chart cannot see the cluster:
   not that any node carries the selector's labels, not that the taints match
   the tolerations, not how many runs the pool holds. A placement that matches
