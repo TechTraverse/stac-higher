@@ -1,8 +1,10 @@
 # K-10: kind-kueue.yaml's values with processRuns.admission: postgres, for the kind leg that runs without Kueue
-# (scripts/kind-up.sh renders the placement policy from it). The profile set is infra/hardware-profiles/kind.json
-# in full: in postgres mode the chart derives backend.kubernetes.capacity (plan D1; 1 for the kind quota), so the
-# file's capacity must equal it. postgres-admission.test.ts checks this file equals kind-kueue.yaml plus the mode
-# and the capacity, and that the render reproduces kind.json; keep the three in step.
+# (scripts/kind-up.sh renders the placement policy, the pipeline environment and the runs namespace's
+# ResourceQuota from it). The profile set is infra/hardware-profiles/kind.json without backend.kubernetes.queue:
+# in postgres mode the chart derives backend.kubernetes.capacity (plan D1; 1 for the kind quota) and no queue (run
+# Jobs name none), so the file must say the same. postgres-admission.test.ts checks this file equals
+# kind-kueue.yaml plus the mode and the capacity, minus the queue, and that the render reproduces kind.json so;
+# keep the three in step.
 processRuns:
   admission: postgres
   families:
@@ -27,7 +29,6 @@ config:
         image: null
         backend:
           kubernetes:
-            queue: process-runs
             node_selector: {}
             tolerations: []
             runtime_class: null

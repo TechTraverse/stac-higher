@@ -13,7 +13,9 @@
 #             policies);
 #   postgres  installs NO Kueue and applies infra/kubernetes/postgres-admission/
 #             (the admission policies without Kueue's rules, and the Role
-#             without its Kueue grant, which replaces the one above).
+#             without its Kueue grant, which replaces the one above), and the
+#             chart's ResourceQuota on the runs namespace (rendered with
+#             kind-postgres.yaml, K-10 review).
 # In both, the Helm chart's own placement policy (R-8: rendered with the
 # mode's kind-equivalent values, so the kind leg runs the chart's CEL on a
 # real API server); then it waits until the admission policies enforce (and
@@ -151,6 +153,16 @@ for doc in yaml.safe_load_all(open(sys.argv[1])):
         print(doc["data"]["PROCESS_K8S_SCAN_PLACEMENT"])
 ' "$out/config-env.yaml") || die "could not read PROCESS_K8S_SCAN_PLACEMENT from the chart's render"
   [ -n "$scan_placement" ] || die "the chart rendered no PROCESS_K8S_SCAN_PLACEMENT in postgres mode"
+  # K-10 review: the chart's ResourceQuota on the runs namespace, the cluster-side
+  # bound on what the pipeline can run at once in this mode (the postgres kind
+  # module reads it back and runs a pod past it).
+  helm template stac-higher infra/helm/stac-higher --namespace "$PIPELINE_NS" \
+    --kube-version 1.34.0 \
+    -f infra/helm/stac-higher/tests/values/base.yaml \
+    -f "$CHART_VALUES" \
+    --show-only templates/runs-quota.yaml >"$out/runs-quota.yaml" \
+    || die "helm could not render the chart's runs ResourceQuota"
+  k apply --server-side -f "$out/runs-quota.yaml"
 fi
 
 step "admission policies: type-checked and enforcing (K6-R25)"

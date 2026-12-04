@@ -106,6 +106,17 @@ def test_the_kind_set_parses_and_agrees_with_the_defaults():
     assert kubernetes_backend(standard) == KubernetesBackend(queue="process-runs", capacity=1)
 
 
+def test_the_charts_postgres_mode_block_without_a_queue_parses():
+    """K-10 review: in postgres admission mode the chart derives each block
+    without ``queue`` (kind.json minus its queue, as the postgres kind
+    scenario renders it); the pipeline reads it as no queue."""
+    doc = json.loads(KIND_SET.read_text())
+    for profile in doc["profiles"]:
+        del profile["backend"]["kubernetes"]["queue"]
+    standard = parse_hardware_profiles(doc).standard
+    assert kubernetes_backend(standard) == KubernetesBackend(queue=None, capacity=1)
+
+
 def test_path_prefers_the_env_var_then_the_checkout(tmp_path):
     custom = tmp_path / "profiles.json"
     assert hardware_profiles_path({PROFILES_ENV_VAR: str(custom)}) == custom

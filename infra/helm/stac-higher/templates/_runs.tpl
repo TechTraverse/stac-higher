@@ -98,7 +98,8 @@ name -> family. quota and nodePool.requirements are never defaulted (validateRun
 {{- end -}}
 
 {{/*
-The backend.kubernetes block every profile of a family carries (JSON object; K-5's five keys).
+The backend.kubernetes block every profile of a family carries (JSON object; K-5's five keys). K-10 review: in
+postgres admission mode without queue (run Jobs name no LocalQueue; the pipeline reads a missing queue as null).
 (dict "root" $ "name" <family> "family" <normalised family>)
 */}}
 {{- define "stac-higher.runsBackendBlock" -}}
@@ -121,7 +122,11 @@ The backend.kubernetes block every profile of a family carries (JSON object; K-5
 {{- $_ := set $ext $f.gpuResource "gpu_count" -}}
 {{- end -}}
 {{- $rc := $f.runtimeClass | default nil -}}
-{{- dict "queue" "process-runs" "node_selector" $sel "tolerations" $tols "runtime_class" $rc "extended_resources" $ext | toJson -}}
+{{- $block := dict "node_selector" $sel "tolerations" $tols "runtime_class" $rc "extended_resources" $ext -}}
+{{- if ne .root.Values.processRuns.admission "postgres" -}}
+{{- $_ := set $block "queue" "process-runs" -}}
+{{- end -}}
+{{- $block | toJson -}}
 {{- end -}}
 
 {{/*
@@ -474,6 +479,63 @@ silently; other backend keys are kept. In postgres admission mode the block also
 {{- end -}}
 {{- $_ := set $doc "profiles" $profiles -}}
 {{- toJson $doc -}}
+{{- end -}}
+
+{{/*
+K-10 review: the hard limits of the runs namespace's ResourceQuota in postgres admission mode, the cluster-side
+bound on what the pipeline identity can have running at once (docs/ISSUES.md I-184, I-197). requests and limits
+of cpu and memory are each the sum over enabled families of quota, plus the image scans' headroom (the pipeline's
+IMAGE_SCAN_CONCURRENCY, pipeline.env's or its default 1, times 1 CPU and the image policy's
+scan_limits.memory_mb) plus the exempt extractors' headroom (processRuns.extractMaxRunning times the default
+profile's cpu.max and memory_mb.max: extractor runs on "standard" sit outside its capacity, K-4). One
+requests.<gpuResource> per GPU resource: the sum of its families' quota.gpus. cpu in whole CPUs or millicores,
+memory in Mi. (root) -> JSON object of quantity strings
+*/}}
+{{- define "stac-higher.runsQuotaHard" -}}
+{{- $v := .Values -}}
+{{- $fams := include "stac-higher.runsFamilies" . | fromJson -}}
+{{- $penv := $v.pipeline.env | default dict -}}
+{{- /* services/pipeline/src/pipeline/config.py DEFAULT_IMAGE_SCAN_CONCURRENCY (postgres-admission.test.ts pins it). */ -}}
+{{- $scans := 1 -}}
+{{- if hasKey $penv "IMAGE_SCAN_CONCURRENCY" -}}
+{{- $scans = int (toString (get $penv "IMAGE_SCAN_CONCURRENCY")) -}}
+{{- end -}}
+{{- if lt $scans 1 -}}
+{{- fail (printf "pipeline.env.IMAGE_SCAN_CONCURRENCY must be a whole number >= 1 (the runs namespace's ResourceQuota holds that many image scans), got %q" (toString (get $penv "IMAGE_SCAN_CONCURRENCY"))) -}}
+{{- end -}}
+{{- $policy := include "stac-higher.imagePolicyJson" . | fromJson -}}
+{{- $scanMb := ($policy.scan_limits | default dict).memory_mb | default 0 -}}
+{{- $doc := include "stac-higher.runsProfileSource" . | fromJson -}}
+{{- $std := dict -}}
+{{- range $p := $doc.profiles -}}
+{{- if eq $p.id "standard" -}}
+{{- $std = $p -}}
+{{- end -}}
+{{- end -}}
+{{- if not $std -}}
+{{- fail "config.hardwareProfiles has no profile \"standard\": the pipeline's default profile, which extractor runs use (the runs namespace's ResourceQuota holds processRuns.extractMaxRunning of them)" -}}
+{{- end -}}
+{{- $extract := int $v.processRuns.extractMaxRunning -}}
+{{- $milli := 0 -}}
+{{- $mi := 0 -}}
+{{- $gpus := dict -}}
+{{- range $name := keys $fams | sortAlpha -}}
+{{- $f := get $fams $name -}}
+{{- $milli = add $milli (int (round (mulf (float64 $f.quota.cpu) 1000) 0)) -}}
+{{- $mi = add $mi (int (round (mulf (float64 $f.quota.memoryGi) 1024) 0)) -}}
+{{- if $f.gpuResource -}}
+{{- $_ := set $gpus $f.gpuResource (add (get $gpus $f.gpuResource | default 0) (int $f.quota.gpus)) -}}
+{{- end -}}
+{{- end -}}
+{{- $milli = add $milli (mul $scans 1000) (mul $extract (int (round (mulf (float64 $std.cpu.max) 1000) 0))) -}}
+{{- $mi = add $mi (mul $scans (int (round (float64 $scanMb) 0))) (mul $extract (int (round (float64 $std.memory_mb.max) 0))) -}}
+{{- $cpu := ternary (printf "%d" (div $milli 1000)) (printf "%dm" $milli) (eq (mod $milli 1000) 0) -}}
+{{- $mem := printf "%dMi" $mi -}}
+{{- $hard := dict "requests.cpu" $cpu "limits.cpu" $cpu "requests.memory" $mem "limits.memory" $mem -}}
+{{- range $res := keys $gpus | sortAlpha -}}
+{{- $_ := set $hard (printf "requests.%s" $res) (printf "%d" (int (get $gpus $res))) -}}
+{{- end -}}
+{{- $hard | toJson -}}
 {{- end -}}
 
 {{/*

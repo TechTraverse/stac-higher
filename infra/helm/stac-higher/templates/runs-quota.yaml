@@ -1,0 +1,21 @@
+{{- /* K-10 review: with processRuns.admission: postgres, a ResourceQuota on the runs namespace bounds what the
+pipeline identity can have running there at once (docs/ISSUES.md I-184, I-197): without Kueue's ClusterQueue the
+pipeline's claim is the only other bound. stac-higher.runsQuotaHard says what it holds: every enabled family's
+quota plus the image scans' and the exempt extractors' headroom. A run pod past it is refused by the API server;
+its Job then has no pod and the executor reads the run lost after NODE_WAIT_SECONDS (requeued, no attempt spent).
+Namespaced, so it renders whatever processRuns.clusterObjects says. None in kueue mode (Kueue's quota admits).
+scripts/kind-up.sh applies this file alone (--show-only) on the postgres kind leg. */ -}}
+{{- if eq .Values.processRuns.admission "postgres" }}
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: stac-higher-runs
+  namespace: {{ .Values.processRuns.namespace }}
+  labels:
+    {{- include "stac-higher.labels" (dict "root" . "component" "process-runs") | nindent 4 }}
+spec:
+  hard:
+    {{- range $k, $q := include "stac-higher.runsQuotaHard" . | fromJson }}
+    {{ $k }}: {{ $q | quote }}
+    {{- end }}
+{{- end }}

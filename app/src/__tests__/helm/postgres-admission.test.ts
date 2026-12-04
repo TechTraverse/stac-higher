@@ -52,6 +52,18 @@ const byKey = (docs: Doc[]) => Object.fromEntries(docs.map((d) => [`${d.kind}/${
 const FIXTURE = JSON.parse(readFileSync(join(REPO_DIR, "tests/contract-fixtures/process-k8s-cluster.json"), "utf8"));
 const EKS_CPU = JSON.parse(readFileSync(join(CHART_DIR, "files/hardware-profiles/eks-cpu.json"), "utf8"));
 const KIND_JSON = JSON.parse(readFileSync(join(REPO_DIR, "infra/hardware-profiles/kind.json"), "utf8"));
+/** K-10 review: in postgres admission mode the derived block has no queue (run Jobs name none), so the postgres
+ * render reproduces kind.json without it; kind.json keeps its queue for the kueue leg (kueue.test.ts). */
+const KIND_JSON_POSTGRES = (() => {
+  const doc = structuredClone(KIND_JSON);
+  for (const p of doc.profiles) delete p.backend.kubernetes.queue;
+  return doc;
+})();
+/** The pipeline's default image-scan concurrency (the chart's ResourceQuota headroom when pipeline.env sets none). */
+const PIPELINE_SCAN_CONCURRENCY = Number(
+  /^DEFAULT_IMAGE_SCAN_CONCURRENCY = (\d+)$/m.exec(readFileSync(join(REPO_DIR, "services/pipeline/src/pipeline/config.py"), "utf8"))?.[1],
+);
+const IMAGE_POLICY = JSON.parse(readFileSync(join(CHART_DIR, "files/image-policy/default.json"), "utf8"));
 const PG_DIR = join(REPO_DIR, "infra/kubernetes/postgres-admission");
 const PLACEMENT = "stac-higher-runs-placement";
 const RUNS_TOLERATION = { key: "stac-higher.io/runs", operator: "Equal", value: "true", effect: "NoSchedule" };
@@ -90,13 +102,14 @@ describe("postgres admission: carried files", () => {
     expect(readFileSync(join(copy, "admission-policy.yaml")).equals(want)).toBe(true);
   });
 
-  it("kind-postgres.yaml is kind-kueue.yaml plus the mode and kind.json's capacity", () => {
+  it("kind-postgres.yaml is kind-kueue.yaml plus the mode and kind.json's capacity, minus the queue", () => {
     const kueue = parse(readFileSync(join(VALUES_DIR, "kind-kueue.yaml"), "utf8"));
     const postgres = parse(readFileSync(join(VALUES_DIR, "kind-postgres.yaml"), "utf8"));
     expect(postgres.processRuns.admission).toBe("postgres");
-    expect(postgres.config.hardwareProfiles).toEqual(KIND_JSON);
+    expect(postgres.config.hardwareProfiles).toEqual(KIND_JSON_POSTGRES);
     delete postgres.processRuns.admission;
     for (const p of postgres.config.hardwareProfiles.profiles) delete p.backend.kubernetes.capacity;
+    for (const p of kueue.config.hardwareProfiles.profiles) delete p.backend.kubernetes.queue;
     expect(postgres).toEqual(kueue);
   });
 });
@@ -194,7 +207,7 @@ describe.skipIf(!helmReady())("postgres admission: capacity (plan D1)", () => {
     expect(profile(doc, "gpu-l4").backend.kubernetes.capacity).toBe(3);
   });
 
-  it("the block is kueue mode's plus capacity, and both sides still parse it", () => {
+  it("the block is kueue mode's plus capacity, minus the queue, and both sides still parse it", () => {
     for (const values of [{}, gpuValues()]) {
       const kueueValues = structuredClone(values) as any;
       if (kueueValues.processRuns) delete kueueValues.processRuns.admission;
@@ -204,7 +217,10 @@ describe.skipIf(!helmReady())("postgres admission: capacity (plan D1)", () => {
       for (const p of doc.profiles) {
         const { capacity, ...rest } = p.backend.kubernetes;
         expect(Number.isInteger(capacity) && capacity >= 1, p.id).toBe(true);
-        expect(rest, p.id).toEqual(profile(kueue, p.id).backend.kubernetes);
+        expect(p.backend.kubernetes, p.id).not.toHaveProperty("queue");
+        const { queue, ...kueueRest } = profile(kueue, p.id).backend.kubernetes;
+        expect(queue, p.id).toBe("process-runs");
+        expect(rest, p.id).toEqual(kueueRest);
       }
     }
   });
@@ -244,8 +260,15 @@ describe.skipIf(!helmReady())("postgres admission: capacity (plan D1)", () => {
     expect(profile(profilesOf(render(pg({ config: { hardwareProfiles: doc } }))), "standard").backend.kubernetes).toEqual(block);
   });
 
-  it("kind-postgres reproduces kind.json, capacity included", () => {
-    expect(profilesOf(render({}, "kind-postgres"))).toEqual(KIND_JSON);
+  it("kind-postgres reproduces kind.json, capacity included, queue left out", () => {
+    expect(profilesOf(render({}, "kind-postgres"))).toEqual(KIND_JSON_POSTGRES);
+  });
+
+  it("a supplied block with a queue is refused in postgres mode (the derived block has none)", () => {
+    const block = profile(profilesOf(render(pg())), "standard").backend.kubernetes;
+    const doc = structuredClone(EKS_CPU);
+    doc.profiles[0].backend = { kubernetes: { ...block, queue: "process-runs" } };
+    fails(pg({ config: { hardwareProfiles: doc } }), "config.hardwareProfiles", "standard");
   });
 });
 
@@ -286,5 +309,75 @@ describe.skipIf(!helmReady())("postgres admission: pipeline settings", () => {
     const r = renderChart(base({ processRuns: { admission: "other" } }));
     expect(r.ok).toBe(false);
     expect(r.stderr).toContain("admission");
+  });
+});
+
+describe.skipIf(!helmReady())("postgres admission: the runs namespace's ResourceQuota (K-10 review)", () => {
+  const quotas = (docs: Doc[]) => docs.filter((d) => d.kind === "ResourceQuota");
+  const hard = (docs: Doc[]) => {
+    const [q] = quotas(docs);
+    expect(q.metadata).toMatchObject({ name: "stac-higher-runs", namespace: FIXTURE.namespace });
+    return q.spec.hard;
+  };
+  /** Families' quota + scans × (1 CPU, scan_limits.memory_mb) + extractMaxRunning × standard's maxima. */
+  function expected(families: { cpu: number; memoryGi: number }[], std: any, scans: number, extract: number) {
+    const cpu = families.reduce((n, q) => n + q.cpu, 0) + scans + extract * std.cpu.max;
+    const mi = families.reduce((n, q) => n + q.memoryGi * 1024, 0) + scans * IMAGE_POLICY.scan_limits.memory_mb + extract * std.memory_mb.max;
+    return { cpu: String(cpu), memory: `${mi}Mi` };
+  }
+  const STD = EKS_CPU.profiles.find((p: any) => p.id === "standard");
+
+  it("pins the pipeline's scan concurrency default", () => {
+    expect(PIPELINE_SCAN_CONCURRENCY).toBe(1);
+  });
+
+  it("holds every family's quota plus the scans' and the exempt extractors' headroom", () => {
+    const want = expected([DEFAULT_QUOTA], STD, PIPELINE_SCAN_CONCURRENCY, 4);
+    expect(want).toEqual({ cpu: "33", memory: "135168Mi" }); // 16 + 1 + 4 × 4; 64 Gi + 4096 + 4 × 16384 Mi
+    expect(hard(render(pg()))).toEqual({
+      "requests.cpu": want.cpu, "limits.cpu": want.cpu, "requests.memory": want.memory, "limits.memory": want.memory,
+    });
+  });
+
+  it("adds each GPU family's quota and one requests.<gpuResource> per GPU resource", () => {
+    const want = expected([DEFAULT_QUOTA, GPU_FAMILY.quota], STD, 1, 4);
+    expect(hard(render(gpuValues()))).toEqual({
+      "requests.cpu": want.cpu, "limits.cpu": want.cpu, "requests.memory": want.memory, "limits.memory": want.memory,
+      "requests.nvidia.com/gpu": String(GPU_FAMILY.quota.gpus),
+    });
+    const two = { ...GPU_FAMILY, quota: { cpu: 8, memoryGi: 32, gpus: 3 } };
+    const docs = render(gpuValues({ families: { "gpu-l4": GPU_FAMILY, "gpu-l4b": two } }));
+    expect(hard(docs)["requests.nvidia.com/gpu"]).toBe("5");
+  });
+
+  it("follows extractMaxRunning, pipeline.env's IMAGE_SCAN_CONCURRENCY and the image policy", () => {
+    const want = expected([DEFAULT_QUOTA], STD, 3, 2);
+    const docs = render(pg({ processRuns: { extractMaxRunning: 2 }, pipeline: { env: { IMAGE_SCAN_CONCURRENCY: "3" } } }));
+    expect(hard(docs)).toMatchObject({ "requests.cpu": want.cpu, "requests.memory": want.memory });
+    const policy = { ...IMAGE_POLICY, scan_limits: { ...IMAGE_POLICY.scan_limits, memory_mb: 2048 } };
+    expect(hard(render(pg({ config: { imagePolicy: policy } })))["requests.memory"]).toBe(`${64 * 1024 + 2048 + 4 * 16384}Mi`);
+    fails(pg({ pipeline: { env: { IMAGE_SCAN_CONCURRENCY: "0" } } }), "pipeline.env.IMAGE_SCAN_CONCURRENCY");
+  });
+
+  it("a fractional CPU total is written in millicores", () => {
+    const doc = structuredClone(EKS_CPU);
+    doc.profiles.find((p: any) => p.id === "standard").cpu = { min: 0.25, max: 0.5, default: 0.5 };
+    const h = hard(render(pg({ config: { hardwareProfiles: doc }, processRuns: { extractMaxRunning: 3 } })));
+    expect(h["requests.cpu"]).toBe("18500m"); // 16 + 1 + 3 × 0.5
+    expect(h["limits.cpu"]).toBe("18500m");
+  });
+
+  it("kind-postgres holds the kind quota, one scan and four standard extractors", () => {
+    const std = KIND_JSON.profiles.find((p: any) => p.id === "standard");
+    const want = expected([{ cpu: 1, memoryGi: 4 }], std, 1, 4);
+    expect(want).toEqual({ cpu: "6", memory: "12288Mi" });
+    expect(hard(render({}, "kind-postgres"))).toEqual({
+      "requests.cpu": "6", "limits.cpu": "6", "requests.memory": "12288Mi", "limits.memory": "12288Mi",
+    });
+  });
+
+  it("renders with clusterObjects: false (namespaced), and never in kueue mode", () => {
+    expect(quotas(render(pg({ processRuns: { clusterObjects: false } })))).toHaveLength(1);
+    for (const scen of ["base", "kind-kueue", "gpu-family"]) expect(quotas(render({}, scen)), scen).toEqual([]);
   });
 });
