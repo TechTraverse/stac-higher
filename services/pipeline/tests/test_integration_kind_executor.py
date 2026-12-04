@@ -83,22 +83,51 @@ def test_the_tests_run_as_the_pipeline_service_account():
     assert review["status"]["userInfo"]["username"] == _kind.PIPELINE_USER
 
 
+#: K-12: a ServiceAccount name nothing binds, in the pipeline's namespace and
+#: with its groups: what the cluster's default roles grant every such identity.
+BASELINE_USER = f"system:serviceaccount:{_kind.PIPELINE_NAMESPACE}:stac-higher-k12-baseline"
+BASELINE_GROUPS = ("system:serviceaccounts",
+                   f"system:serviceaccounts:{_kind.PIPELINE_NAMESPACE}",
+                   "system:authenticated")
+
+
+def _baseline(namespace: str) -> set[tuple[str, str, str]]:
+    """The rules the cluster's default roles grant any ServiceAccount of the
+    pipeline's namespace (K-12: Kubernetes 1.37 adds clustertrustbundles
+    get/list/watch for every authenticated identity; 1.34 does not). Read
+    through the admin kubeconfig by impersonating an unbound ServiceAccount."""
+    review = {"apiVersion": "authorization.k8s.io/v1", "kind": "SelfSubjectRulesReview",
+              "spec": {"namespace": namespace}}
+    impersonate = [f"--as={BASELINE_USER}",
+                   *(f"--as-group={group}" for group in BASELINE_GROUPS)]
+    done = kubectl("create", "-f", "-", "-o", "json", *impersonate, input=json.dumps(review))
+    status = json.loads(done.stdout)["status"]
+    assert status["incomplete"] is False, status
+    return _triples(status["resourceRules"])
+
+
 def test_the_pipeline_identity_has_exactly_the_roles_rules():
     """K6-R3: the real authorizer grants the pipeline exactly pipeline-role.yaml
-    in the runs namespace, and nothing namespaced elsewhere."""
-    everyone = {"authorization.k8s.io", "authentication.k8s.io"}  # self-reviews
+    in the runs namespace, and nothing namespaced elsewhere, beyond what the
+    cluster's default roles grant every ServiceAccount (K-12: that baseline
+    differs between Kubernetes minors, so it is read, not listed)."""
 
     def granted(namespace: str) -> set[tuple[str, str, str]]:
         review = _review("/apis/authorization.k8s.io/v1/selfsubjectrulesreviews",
                          "SelfSubjectRulesReview", {"namespace": namespace})
         assert review["status"]["incomplete"] is False, review["status"]
-        return {t for t in _triples(review["status"]["resourceRules"]) if t[0] not in everyone}
+        return _triples(review["status"]["resourceRules"])
 
     role = yaml.safe_load(ROLE_FILE.read_text())
     expected = _triples(role["rules"])
     assert not any("*" in part for t in expected for part in t)
-    assert granted(NAMESPACE) == expected
-    assert granted("default") == set()
+    # The baseline holds at least the self-reviews every identity may create,
+    # so an impersonation that silently failed cannot pass as "no defaults".
+    baseline = _baseline(NAMESPACE)
+    assert ("authorization.k8s.io", "selfsubjectrulesreviews", "create") in baseline, baseline
+    assert not expected & baseline, "the Role must not repeat a default grant"
+    assert granted(NAMESPACE) == baseline | expected
+    assert granted("default") == _baseline("default")
 
 
 def test_the_cluster_runs_the_pinned_node_image():
