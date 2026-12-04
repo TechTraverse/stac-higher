@@ -8,7 +8,13 @@ import { itemFormSchema, type ItemFormData } from "@/lib/stac-api/schemas";
 import type { StacItem } from "@/lib/stac-api/types";
 import { geometryToBbox } from "@/lib/map/bbox";
 import { getItem } from "@/lib/stac-api/items";
+import { useQueryClient } from "@tanstack/react-query";
 import { useExtensions } from "@/lib/extensions/queries";
+import {
+  extensionSchemaKey,
+  panelSchemaInfo,
+} from "@/lib/extensions/panel-schema";
+import type { PreparedExtensionSchema } from "@/lib/extensions/ref-resolve";
 import {
   encodePropertyValue,
   extensionOwnedProperties,
@@ -18,6 +24,7 @@ import {
   localInputToUtc,
   mergeItemEdit,
   panelProperties,
+  type PanelSchema,
   type RegistryEntry,
   utcToLocalInput,
 } from "@/lib/stac-api/itemEdit";
@@ -44,7 +51,13 @@ export function formToStacItem(
   data: ItemFormData,
   collectionId: string,
   stacVersion = "1.0.0",
-  registry: RegistryEntry[] = [],
+  opts: {
+    registry?: RegistryEntry[];
+    /** The loaded schema of an extension, when cached (its keys allow-list the panel). */
+    schema?: (url: string) => PanelSchema | undefined;
+    /** The properties the item already stored (none for a new item). */
+    stored?: Record<string, unknown>;
+  } = {},
 ): StacItem {
   const assets: Record<string, { href: string; type?: string; title?: string; description?: string; roles?: string[] }> = {};
   data.assets?.forEach(({ key, asset }) => {
@@ -73,7 +86,11 @@ export function formToStacItem(
   (data.stac_extensions ?? []).forEach((url) => {
     const props = data.extension_properties?.[url];
     if (props && typeof props === "object") {
-      Object.assign(extProps, panelProperties(url, props, registry));
+      Object.assign(extProps, panelProperties(url, props, {
+        registry: opts.registry,
+        schema: opts.schema?.(url),
+        stored: opts.stored,
+      }));
     }
   });
 
@@ -108,6 +125,7 @@ export function loadedAsForm(item: StacItem, collectionId: string): StacItem {
     parsed.success ? (parsed.data as ItemFormData) : form,
     collectionId,
     item.stac_version,
+    { stored: item.properties },
   );
 }
 
@@ -198,9 +216,34 @@ function ItemFormInner({ collectionId, existingItem }: ItemFormInnerProps) {
   const properties = useFieldArray({ control, name: "properties" });
   const assets = useFieldArray({ control, name: "assets" });
 
+  // Property rows are validated by Zod with no input of their own to hang the
+  // message on, so list them (an invisible failure makes Update do nothing).
+  const propertyErrors = (
+    Array.isArray(errors.properties)
+      ? errors.properties.flatMap((row, i) =>
+          row
+            ? [row.key?.message, row.value?.message]
+                .filter(Boolean)
+                .map((m) => `Property ${i + 1}: ${m}`)
+            : [],
+        )
+      : []
+  ).concat(errors.properties?.message ? [errors.properties.message] : []);
+
   const { data: registry } = useExtensions();
   const registryRef = useRef(registry);
   registryRef.current = registry;
+  const queryClient = useQueryClient();
+  /** The panel's cached schema (set once its panel has loaded it). */
+  const schemaOf = (url: string) =>
+    panelSchemaInfo(queryClient.getQueryData<PreparedExtensionSchema>(extensionSchemaKey(url)));
+  const buildOpts = {
+    get registry() {
+      return registryRef.current;
+    },
+    schema: schemaOf,
+    stored: existingItem?.properties,
+  };
 
   /** Re-home properties for a new extension list (see `reconcileExtensions`). */
   const applyExtensions = (urls: string[], previous: string[]) => {
@@ -210,6 +253,8 @@ function ItemFormInner({ collectionId, existingItem }: ItemFormInnerProps) {
       properties: getValues("properties") ?? [],
       extensionProperties: getValues("extension_properties") ?? {},
       registry: registryRef.current,
+      schema: schemaOf,
+      stored: existingItem?.properties,
     });
     setValue("stac_extensions", urls);
     properties.replace(next.properties);
@@ -232,11 +277,11 @@ function ItemFormInner({ collectionId, existingItem }: ItemFormInnerProps) {
     watchAll,
     collectionId,
     existingItem?.stac_version,
-    registry,
+    buildOpts,
   );
 
   const onSubmit = async (data: ItemFormData) => {
-    const item = formToStacItem(data, collectionId, existingItem?.stac_version, registry);
+    const item = formToStacItem(data, collectionId, existingItem?.stac_version, buildOpts);
 
     if (existingItem) {
       // A full-document PUT: re-read the stored item and merge, so links, a
@@ -376,6 +421,11 @@ function ItemFormInner({ collectionId, existingItem }: ItemFormInnerProps) {
                 </Button>
               </CardHeader>
               <CardContent className="space-y-3">
+                {propertyErrors.map((message, i) => (
+                  <p key={i} className="text-xs text-destructive" role="alert">
+                    {message}
+                  </p>
+                ))}
                 {properties.fields.length === 0 && (
                   <p className="text-sm text-muted-foreground">
                     No additional properties. Datetime is already included.

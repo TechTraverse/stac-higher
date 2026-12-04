@@ -17,6 +17,7 @@ import {
   type PreparedExtensionSchema,
 } from "@/lib/extensions/ref-resolve";
 import { RawJsonField } from "./RawJsonField";
+import { extensionSchemaKey } from "@/lib/extensions/panel-schema";
 
 const ThemedForm = withTheme(shadcnTheme);
 
@@ -41,7 +42,7 @@ async function fetchSchema(url: string): Promise<unknown> {
 
 function useExtensionSchema(url: string) {
   return useQuery<PreparedExtensionSchema>({
-    queryKey: ["extension-schema", url],
+    queryKey: extensionSchemaKey(url),
     // Remote $refs inside the schema (e.g. the projection extension's GeoJSON
     // geometry, I-67) are inlined or degraded before RJSF ever sees them.
     queryFn: async () => prepareExtensionSchema(await fetchSchema(url), fetchSchema),

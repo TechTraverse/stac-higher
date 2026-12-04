@@ -104,32 +104,84 @@ export function extensionOwnedProperties(
   );
 }
 
+/** Item-level names a panel must never write into `item.properties`. */
+const ITEM_LEVEL_KEYS = new Set([
+  "type",
+  "properties",
+  "stac_extensions",
+  "stac_version",
+  "id",
+  "geometry",
+  "bbox",
+  "links",
+  "assets",
+  "collection",
+]);
+
+/**
+ * `undefined`/`null`, `{}`, `[]`, or an array/object whose members are all
+ * blank (`[{}]`, `[undefined x4]`, `{bbox: [undefined x4]}`): what a schema
+ * form fills in unprompted.
+ */
+export function isBlank(value: unknown): boolean {
+  if (value === undefined || value === null) return true;
+  if (Array.isArray(value)) return value.every(isBlank);
+  if (typeof value === "object") return Object.values(value).every(isBlank);
+  return false;
+}
+
+/** What the form knows about a loaded extension schema (see `panel-schema.ts`). */
+export interface PanelSchema {
+  keys: string[];
+  defaults: Record<string, unknown>;
+}
+
 /**
  * What a panel may write into `item.properties`. RJSF hands back the whole
  * form data, which can carry schema-envelope keys (`type`, `properties`,
  * `stac_extensions`, ...) that must never reach the item (pgstac 500s on a
- * nested `properties`). A known prefix keeps only `<prefix>:*`; an extension
- * whose prefix is unknown (even after the registry loaded) keeps only
- * namespaced keys (containing ":"), so item-level names, which have none, can
- * never get through.
+ * nested `properties`).
+ *
+ * - Item-level names are never written.
+ * - Allowed keys: the loaded schema's own property names (what the panel
+ *   renders) plus the extension's `<prefix>:*` keys; without a schema, the
+ *   prefix rule, or, when even the prefix is unknown, any namespaced key (one
+ *   containing ":").
+ * - A key the item did not already store (`stored`) is written only when it is
+ *   not blank and not just the schema default RJSF injected, so a panel that
+ *   was never touched adds nothing. A stored key, or one the user entered,
+ *   still saves. This applies to panel output only, never to generic rows.
  */
 export function panelProperties(
   url: string,
   panel: Record<string, unknown>,
-  registry: RegistryEntry[] = [],
+  {
+    registry = [],
+    schema,
+    stored,
+  }: { registry?: RegistryEntry[]; schema?: PanelSchema; stored?: Record<string, unknown> } = {},
 ): Record<string, unknown> {
   const prefix = extensionPrefix(url, registry);
-  return Object.fromEntries(
-    Object.entries(panel).filter(([key]) =>
-      prefix ? key.startsWith(`${prefix}:`) : key.includes(":"),
-    ),
-  );
-}
-
-/** `{}`, `[]`, `[{}]`: the blank defaults a schema form fills in unprompted. */
-function isBlankDefault(value: unknown): boolean {
-  if (Array.isArray(value)) return value.every((v) => isBlankDefault(v));
-  return typeof value === "object" && value !== null && Object.keys(value).length === 0;
+  const schemaKeys = new Set(schema?.keys ?? []);
+  const allowed = (key: string) => {
+    if (ITEM_LEVEL_KEYS.has(key)) return false;
+    if (schemaKeys.has(key)) return true;
+    if (prefix) return key.startsWith(`${prefix}:`);
+    return !schema && key.includes(":");
+  };
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(panel)) {
+    if (!allowed(key)) continue;
+    if (stored && key in stored) {
+      // Blank over blank is not an edit: keep the stored form (`[]`, not `[{}]`).
+      out[key] = isBlank(value) && isBlank(stored[key]) ? stored[key] : value;
+      continue;
+    }
+    if (isBlank(value)) continue;
+    if (schema && key in schema.defaults && sameJson(value, schema.defaults[key])) continue;
+    out[key] = value;
+  }
+  return out;
 }
 
 /** Whether any of the item's extensions claims this property key. */
@@ -188,12 +240,18 @@ export function reconcileExtensions({
   properties,
   extensionProperties,
   registry = [],
+  schema,
+  stored,
 }: {
   urls: string[];
   previous: string[];
   properties: ListEntry[];
   extensionProperties: Record<string, Record<string, unknown>>;
   registry?: RegistryEntry[];
+  /** The loaded schema info for an extension URL, when it is cached. */
+  schema?: (url: string) => PanelSchema | undefined;
+  /** The properties the item already stored. */
+  stored?: Record<string, unknown>;
 }): { properties: ListEntry[]; extensionProperties: Record<string, Record<string, unknown>> } {
   let list = [...properties];
   const ext = { ...extensionProperties };
@@ -206,7 +264,12 @@ export function reconcileExtensions({
       ...list.map((e) => e.key),
       ...Object.values(ext).flatMap((p) => Object.keys(p ?? {})),
     ]);
-    for (const [key, value] of Object.entries(panel)) {
+    // Only what the panel owns and what is real: never schema-envelope keys,
+    // blank defaults nobody typed, or undefined values (not a value, and they
+    // would fail the list's validation).
+    const kept = panelProperties(url, panel, { registry, schema: schema?.(url), stored });
+    for (const [key, value] of Object.entries(kept)) {
+      if (value === undefined) continue;
       if (!held.has(key)) list.push({ key, value: encodePropertyValue(value) });
     }
   }
@@ -265,14 +328,6 @@ export function mergeItemEdit({
   const properties: Record<string, unknown> = { ...latest.properties };
   for (const key of new Set([...Object.keys(loaded.properties), ...Object.keys(edited.properties)])) {
     if (!sameJson(edited.properties[key], loaded.properties[key])) {
-      // A blank default the panel filled in for a property the item never had
-      // (or only had blank): not an edit.
-      if (
-        isBlankDefault(edited.properties[key]) &&
-        (!(key in loaded.properties) || isBlankDefault(loaded.properties[key]))
-      ) {
-        continue;
-      }
       setOrDelete(properties, key, edited.properties[key]);
     }
   }

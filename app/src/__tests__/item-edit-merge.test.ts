@@ -64,7 +64,7 @@ function submit(item: StacItem, edit: (form: ItemFormData) => void = () => {}): 
   const form = stacItemToForm(item);
   edit(form);
   const parsed = itemFormSchema.parse(form);
-  const edited = formToStacItem(parsed, "col", item.stac_version);
+  const edited = formToStacItem(parsed, "col", item.stac_version, { stored: item.properties });
   return mergeItemEdit({ loaded: loadedAsForm(item, "col"), edited, latest: item });
 }
 
@@ -399,5 +399,59 @@ describe("extension panel output is filtered (live 500, #229)", () => {
     const saved = submit(stored(), dirtyPanels);
     expect(saved.properties).not.toHaveProperty("eo:bands");
     expect(submit(withBands, dirtyPanels).properties["eo:bands"]).toEqual([]);
+  });
+});
+
+describe("removing an extension re-homes only real, owned values (#229 N3/N4)", () => {
+  const reconcile = (panel: Record<string, unknown>, stored = {}) =>
+    reconcileExtensions({
+      urls: [VIEW],
+      previous: [EO, VIEW],
+      properties: [],
+      extensionProperties: { [EO]: panel, [VIEW]: {} },
+      stored,
+    });
+
+  it("drops envelope keys and blank defaults, keeps owned values", () => {
+    const out = reconcile({
+      type: "Feature",
+      properties: { "auth:schemes": {} },
+      stac_extensions: [],
+      "eo:bands": [{}],
+      "eo:cloud_cover": 5,
+    });
+    expect(out.properties).toEqual([{ key: "eo:cloud_cover", value: "5" }]);
+  });
+
+  it("creates no row for a cleared (undefined) value", () => {
+    expect(reconcile({ "eo:cloud_cover": undefined }).properties).toEqual([]);
+  });
+
+  it("keeps a stored value even if blank", () => {
+    expect(reconcile({ "eo:bands": [] }, { "eo:bands": [] }).properties).toEqual([
+      { key: "eo:bands", value: "[]" },
+    ]);
+  });
+});
+
+describe("generic rows and create mode", () => {
+  it("a generic row the user typed as [] is saved", () => {
+    const saved = submit(original(), (f) => f.properties!.push({ key: "tags", value: "[]" }));
+    expect(saved.properties.tags).toEqual([]);
+  });
+
+  it("create mode applies the same panel filter", () => {
+    const built = formToStacItem(
+      {
+        id: "n",
+        datetime: "2024-01-15T06:34",
+        geometry: null,
+        properties: [],
+        stac_extensions: [EO],
+        extension_properties: { [EO]: { "eo:bands": [{}], type: "Feature", "eo:cloud_cover": 3 } },
+      },
+      "col",
+    );
+    expect(built.properties).toEqual({ datetime: "2024-01-15T12:34:00.000Z", "eo:cloud_cover": 3 });
   });
 });
