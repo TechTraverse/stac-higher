@@ -1,5 +1,6 @@
 import type { APIRoute } from "astro";
 import { timingSafeEqual } from "node:crypto";
+import { authzError } from "@/lib/authz/guard";
 import { forwardUpstream } from "@/lib/http/forward";
 import { jsonResponse } from "@/lib/http/response";
 import { DEFAULT_MAX_BYTES } from "@/lib/http/safe-fetch";
@@ -22,7 +23,16 @@ function tokensMatch(a: string, b: string): boolean {
   return timingSafeEqual(aBuf, bBuf);
 }
 
-export const ALL: APIRoute = async ({ request }) => {
+export const ALL: APIRoute = async ({ request, locals }) => {
+  // Login required (#212): the proxy fetches a caller-chosen public host, so
+  // anonymous callers would make the app an open relay. Any authenticated
+  // role will do; dev-bypass mode carries a static authenticated identity, so
+  // local dev and the e2e suite are unaffected. Checked first so nothing is
+  // parsed or fetched for an anonymous caller.
+  if (!locals.auth?.authenticated) {
+    return authzError(401, "unauthenticated", "Authentication required");
+  }
+
   // Layer 1: reject explicitly cross-site browser calls. Sec-Fetch-Site is set
   // by all modern browsers; absent header (server-to-server, older clients)
   // falls through to the token check below.

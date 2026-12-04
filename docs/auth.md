@@ -227,8 +227,10 @@ mode ignores it entirely.
 The permission guard (`src/lib/authz/guard.ts`, called from
 `src/middleware.ts`) consumes `locals.auth` exclusively:
 
-- **Reads stay open** — no existing page or catalog read route is gated on
-  login. (The platform surfaces — connections, associations, settings,
+- **Reads stay open** — the built-in catalog's reads and the pages are not
+  gated on login. External catalogs are not part of this: the generic
+  `/api/proxy` that reads them requires a login (see "Login-only utilities").
+  (The platform surfaces — connections, associations, settings,
   alerts, channels, audit — require authentication and are group-scoped
   in-route.)
 - **Gated API mutations** require the `operator` or `admin` role. The
@@ -246,15 +248,18 @@ The permission guard (`src/lib/authz/guard.ts`, called from
   only within their own groups) needs the row, so it is enforced inside the
   routes, not the guard. Deliberately ungated: `POST /api/alerts/read`
   (personal read-watermark, member+).
-- **Login-only utilities**: `POST /api/extensions/preview` and
+- **Login-only utilities**: `/api/proxy` (every method), `POST /api/extensions/preview` and
   `/api/extensions/resolve-schema` fetch a caller-supplied URL server-side, so
   they answer `401` to anonymous callers (any authenticated role is enough; the
   guard does not gate them, the routes check `locals.auth`). `resolve-schema`
   is also called by the extension panels on the item and collection forms,
   whose pages have no login gate: an anonymous visitor sees the panel's
-  error line "Sign in to load this extension's fields" instead of the fields. `/api/proxy` stays
-  open for anonymous external-catalog browsing (see `docs/ISSUES.md`, I-159 and
-  the proxy entry). All three go through `safeFetch`, which refuses private, loopback and
+  error line "Sign in to load this extension's fields" instead of the fields. `/api/proxy` is the
+  browser's path to external catalogs, so a signed-out visitor sees "Sign in
+  to browse external catalogs" on the browse pages, the catalog "Test
+  connection" toast and the StacIndex import dialog; catalogs that are not
+  proxied are read directly by the browser and are unaffected. In dev-bypass
+  mode the static identity counts as signed in. All three go through `safeFetch`, which refuses private, loopback and
   IANA special-purpose (not globally routable) addresses and re-checks every
   redirect hop; only a few harmless headers survive a cross-origin redirect.
 - **Every gated mutation lands one `stac_higher.audit_log` row** (allowed or

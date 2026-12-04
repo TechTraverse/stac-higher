@@ -868,15 +868,15 @@ private/loopback targets, re-checks every redirect hop, and recognises the
 hex-form IPv4-mapped and the IANA special-purpose ranges, #212). Narrowing it is an
 `/api/*` change and needs the `/search` carve-out above.
 
-**Still anonymous (#212):** the proxy does not require a login. External-catalog
-browsing is a documented anonymous read (`docs/auth.md`, "Reads stay open"), and
-its `X-Proxy-Endpoint` check compares two caller-controlled headers, so it is
-not a gate. Anonymous callers can still reach any public host through it, and
-anything on `SAFE_FETCH_ALLOW_HOSTS` (in the local stack, the catalog's write
-API). `safeFetch` also checks the address it resolved, then lets `fetch`
+**Login required (#212):** `/api/proxy` answers 401 to anonymous callers, so it
+is no longer a public relay. Any signed-in user can still reach any public host
+through it, and anything on `SAFE_FETCH_ALLOW_HOSTS` (in the local stack, the
+catalog's write API): its `X-Proxy-Endpoint` check compares two
+caller-controlled headers (and is a plain prefix match), so it is not a gate.
+Restricting targets to registered catalogs would close that and is not done. `safeFetch` also checks the address it resolved, then lets `fetch`
 resolve the name again, so DNS rebinding is not closed (pinning the connect
 address needs an undici dispatcher, a new dependency). `POST
-/api/extensions/preview` and `/resolve-schema` do require a login (401).
+/api/extensions/preview` and `/resolve-schema` require a login too (401).
 Ranges knowingly left open: `2001::/23` outside the blocked parts (a few
 globally reachable anycast assignments live there, so it is not blocked whole),
 `5f00::/16` (SRv6 SIDs), and the IPv4-mapped form `::ffff:a.b.c.d` is judged by

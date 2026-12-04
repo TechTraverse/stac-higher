@@ -27,6 +27,19 @@ function isReadShapedPost(method: string, path: string): boolean {
   );
 }
 
+export const PROXY_SIGN_IN_MESSAGE = "Sign in to browse external catalogs";
+
+/** True for the app's own 401 (`code: "unauthenticated"`), not an upstream's. */
+export async function isLoginRequired(response: Response): Promise<boolean> {
+  if (response.status !== 401) return false;
+  try {
+    const body = (await response.clone().json()) as { code?: unknown };
+    return body.code === "unauthenticated";
+  } catch {
+    return false;
+  }
+}
+
 export async function stacFetch<T>(
   path: string,
   options: FetchOptions = {},
@@ -98,6 +111,10 @@ export async function stacFetch<T>(
   });
 
   if (!response.ok) {
+    // The proxy requires a login (#212); say so instead of a bare 401.
+    if (fetchUrl === "/api/proxy" && (await isLoginRequired(response))) {
+      throw new StacApiError(PROXY_SIGN_IN_MESSAGE, 401);
+    }
     let detail: string | undefined;
     try {
       const errorBody = await response.json();
