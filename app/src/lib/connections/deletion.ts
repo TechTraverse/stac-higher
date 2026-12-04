@@ -141,6 +141,10 @@ async function removeReferenceItems(connectionId: string): Promise<void> {
   }
 }
 
+/** Bounds for the soft-delete transaction (#219); see softDeleteConnection. */
+export const SOFT_DELETE_STATEMENT_TIMEOUT = "10min";
+export const SOFT_DELETE_LOCK_TIMEOUT = "10s";
+
 /**
  * Soft-delete a connection (ADR 0009): remove its reference-backed items,
  * then — in one transaction — mark their ledger rows, soft-delete the
@@ -156,6 +160,17 @@ export async function softDeleteConnection(
   const client = await getClient();
   try {
     await client.query("BEGIN");
+    // The ingest_files UPDATE below touches every file ingested through the
+    // connection, which on a large one may outrun the pool's 30 s
+    // DATABASE_STATEMENT_TIMEOUT_MS (#219). Raise it for this transaction
+    // only, but keep it finite: it holds row locks the pipeline's ingest jobs
+    // wait on (with no timeout of their own), so an unbounded run could keep
+    // their worker slots indefinitely. lock_timeout stops the delete itself
+    // queueing behind a pipeline transaction. Both revert at COMMIT/ROLLBACK.
+    // The 10 min bound is unmeasured: #283 measures it and decides whether to
+    // batch the UPDATE or move it to the pipeline.
+    await client.query(`SET LOCAL statement_timeout = '${SOFT_DELETE_STATEMENT_TIMEOUT}'`);
+    await client.query(`SET LOCAL lock_timeout = '${SOFT_DELETE_LOCK_TIMEOUT}'`);
     await client.query(
       `UPDATE stac_higher.ingest_files f
           SET reference_removed_at = now()

@@ -1855,6 +1855,14 @@ export async function runMigrations(): Promise<void> {
   const client = await getClient();
   try {
     await client.query("BEGIN");
+    // The pool's DATABASE_STATEMENT_TIMEOUT_MS (#219) is for request queries.
+    // A migration (018's partition conversion, an index build) may run
+    // longer, and the advisory-lock wait behind another process's migration
+    // counts as statement time too, so lift it for this transaction only:
+    // SET LOCAL reverts at COMMIT/ROLLBACK, before the client returns to the
+    // pool. Lock waits on hot tables stay bounded by each entry's own
+    // `SET LOCAL lock_timeout` (029). Issued BEFORE the advisory lock.
+    await client.query("SET LOCAL statement_timeout = 0");
     await client.query("SELECT pg_advisory_xact_lock($1)", [ADVISORY_KEY]);
 
     // One round-trip for the whole applied set rather than one per migration:

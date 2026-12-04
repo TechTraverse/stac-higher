@@ -118,6 +118,11 @@ describe("softDeleteConnection", () => {
 
     const txSql = client.query.mock.calls.map(([sql]) => String(sql));
     expect(txSql[0]).toBe("BEGIN");
+    // #219: bounded, not lifted — a finite statement limit and a lock-wait
+    // limit, both transaction-scoped, set before the bulk UPDATE.
+    expect(txSql[1]).toBe("SET LOCAL statement_timeout = '10min'");
+    expect(txSql[2]).toBe("SET LOCAL lock_timeout = '10s'");
+    expect(txSql[3]).toContain("UPDATE stac_higher.ingest_files");
     expect(txSql.at(-1)).toBe("COMMIT");
     const scrub = txSql.find((sql) =>
       sql.includes("UPDATE stac_higher.connections"),
