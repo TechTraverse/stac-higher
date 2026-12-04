@@ -69,7 +69,7 @@ from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from typing import ClassVar
 
-from pipeline.process.hardware import HardwareProfile
+from pipeline.process.hardware import HardwareProfile, HardwareProfileSet
 
 #: Kueue's two priority classes (K-5/K-6): the Kubernetes executor labels each
 #: run Job with one; Docker does not read them.
@@ -304,11 +304,14 @@ class Executor(abc.ABC):
     #: The phase ``record_submission`` writes: what a just-submitted run is on
     #: this backend.
     submitted_phase: ClassVar[str] = "pending_capacity"
-    #: K-5 (K5-R19): does the claim admit this backend's runs against the
-    #: profiles' local ``docker.capacity`` (K-3)? True for a backend with no
-    #: scheduler of its own (Docker); False where the backend owns admission
-    #: (Kubernetes: Kueue's quota), so a profile is never gated twice.
-    enforces_local_capacity: ClassVar[bool] = False
+
+    def claim_capacities(self, profiles: HardwareProfileSet) -> dict[str, int | None] | None:
+        """K-10 (plan D2; replaces K5-R19's class flag): the
+        per-profile capacities the claim admits this backend's runs against
+        (K-3), or None when the backend owns admission itself (Kubernetes
+        with Kueue's quota), so a profile is never gated twice. The default
+        is a backend that admits nothing on its own."""
+        return None
 
     @abc.abstractmethod
     def submit(self, spec: RunSpec) -> RunHandle:

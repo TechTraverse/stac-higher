@@ -450,7 +450,37 @@ def test_from_settings_reads_the_k8s_settings(tmp_path):
     assert dict(ex.registry_mirrors) == {"ghcr.io": "m.test/g"}
     assert ex.name == "kubernetes"
     assert ex.submitted_phase == "pending_capacity"
-    assert ex.enforces_local_capacity is False
+    assert ex.admission == "kueue"
+    assert ex.claim_capacities(_one_slot_profiles()) is None
+
+
+def _one_slot_profiles():
+    from pipeline.process.hardware import parse_hardware_profiles
+
+    return parse_hardware_profiles({"version": 1, "profiles": [{
+        "id": "standard", "label": "S", "description": "", "tier": "cpu",
+        "accelerator": None, "cpu": {"min": 1, "max": 1, "default": 1},
+        "memory_mb": {"min": 128, "max": 512, "default": 512}, "gpu_count": None,
+        "max_queue_wait_seconds": 60, "image": None,
+        "backend": {"kubernetes": {"capacity": 1}, "docker": {"capacity": 5}},
+    }]})
+
+
+def test_from_settings_reads_the_admission_mode(tmp_path):
+    from pipeline.config import Settings
+
+    settings = Settings.from_env(env={
+        "PROCESS_EXECUTOR": "kubernetes",
+        "PROCESS_K8S_API_URL": "http://127.0.0.1:1",
+        "PROCESS_K8S_TOKEN_FILE": str(tmp_path / "t"),
+        "PROCESS_K8S_ADMISSION": "postgres",
+        "PROCESS_K8S_SCAN_PLACEMENT": '{"node_selector": {"f": "cpu-default"}}',
+    })
+    ex = KubernetesExecutor.from_settings(settings)
+    assert ex.admission == "postgres"
+    assert dict(ex.scan_placement.node_selector) == {"f": "cpu-default"}
+    # K-10 (plan D2): postgres mode admits against backend.kubernetes.capacity, never docker's.
+    assert ex.claim_capacities(_one_slot_profiles()) == {"standard": 1}
 
 
 

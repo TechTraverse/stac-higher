@@ -24,6 +24,7 @@ from pipeline.process.executor import (
     RunSpec,
     RunState,
 )
+from pipeline.process.hardware import HardwareProfileSet, docker_capacities
 
 
 def exited(
@@ -46,8 +47,6 @@ class MemoryExecutor(Executor):
 
     name: str = "memory"
     submitted_phase: str = "starting"
-    #: Docker's admission, for the capacity tests (K-5, K5-R19).
-    enforces_local_capacity = True
     #: Per run id, the states ``status()`` returns in order; the last repeats.
     states: dict[str, list[RunState]] = field(default_factory=dict)
     #: The script for a run without its own entry in ``states``.
@@ -66,6 +65,10 @@ class MemoryExecutor(Executor):
     @staticmethod
     def handle_for(run_id: str) -> RunHandle:
         return RunHandle(id=f"mem-{run_id}", backend="memory")
+
+    def claim_capacities(self, profiles: HardwareProfileSet) -> dict[str, int | None]:
+        """Docker's admission, for the capacity tests (K-10 plan D2)."""
+        return docker_capacities(profiles)
 
     def _run_id(self, handle: RunHandle) -> str:
         return handle.id.removeprefix("mem-")

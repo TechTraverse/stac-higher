@@ -69,7 +69,7 @@ from pipeline.process.executor import (
     RunState,
     oom_error,
 )
-from pipeline.process.hardware import docker_backend
+from pipeline.process.hardware import HardwareProfileSet, docker_backend, docker_capacities
 from pipeline.process.http_stream import (
     HttpStreamError,
     is_chunked,
@@ -231,9 +231,6 @@ class DockerExecutor(Executor):
     #: K-4 A5: `submit` returns after `POST /start` succeeded, so the
     #: container is running (or already exited) — never queued for capacity.
     submitted_phase = "running"
-    #: K-5 (K5-R19): the daemon has no scheduler; the claim admits Docker
-    #: runs against the profiles' `docker.capacity` (K-3).
-    enforces_local_capacity = True
     #: A pull streams progress, so this bounds each socket read, not the
     #: whole pull. Generous: a first pull of a large user image is slow.
     pull_timeout_seconds: int = 900
@@ -250,6 +247,11 @@ class DockerExecutor(Executor):
         parsed = urlparse(self.docker_host)
         # tcp:// is docker's spelling of what is plain HTTP on the wire.
         self._base = f"http://{parsed.netloc}/{API_VERSION}"
+
+    def claim_capacities(self, profiles: HardwareProfileSet) -> dict[str, int | None]:
+        """The daemon has no scheduler: the claim admits Docker runs against
+        the profiles' ``docker.capacity`` (K-3; K-10 plan D2)."""
+        return docker_capacities(profiles)
 
     # -- Engine API plumbing ------------------------------------------------
 

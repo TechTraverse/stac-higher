@@ -36,6 +36,13 @@ const profile = (doc: any, id: string) => doc.profiles.find((p: any) => p.id ===
 
 const EKS_CPU = JSON.parse(readFileSync(join(CHART_DIR, "files/hardware-profiles/eks-cpu.json"), "utf8"));
 const KIND_JSON = JSON.parse(readFileSync(join(REPO_DIR, "infra/hardware-profiles/kind.json"), "utf8"));
+/** K-10 (plan D1): `backend.kubernetes.capacity` is derived only in postgres admission mode, so the
+ * kueue-mode render reproduces kind.json without it. */
+const KIND_JSON_KUEUE = (() => {
+  const doc = structuredClone(KIND_JSON);
+  for (const p of doc.profiles) delete p.backend.kubernetes.capacity;
+  return doc;
+})();
 const RUNS_TOLERATION = { key: "stac-higher.io/runs", operator: "Equal", value: "true", effect: "NoSchedule" };
 const GPU_TOLERATION = { key: "nvidia.com/gpu", operator: "Exists", effect: "NoSchedule" };
 const cpuBlock = (family: string) => ({
@@ -79,10 +86,10 @@ describe.skipIf(!helmReady())("hardware profiles derived from processRuns.famili
 
   it("kind.json round-trips", () => {
     const kind = {
-      config: { hardwareProfiles: KIND_JSON },
+      config: { hardwareProfiles: KIND_JSON_KUEUE },
       processRuns: { families: { "cpu-default": { dedicatedNodes: false, quota: { cpu: 1, memoryGi: 4, gpus: 0 } } }, nodes: { enabled: false } },
     };
-    expect(profilesOf(render(kind))).toEqual(KIND_JSON);
+    expect(profilesOf(render(kind))).toEqual(KIND_JSON_KUEUE);
   });
 
   it("a hand-written backend.kubernetes must equal the derived one", () => {
@@ -158,7 +165,7 @@ const PLACEMENT = "stac-higher-runs-placement";
 const commonObjects = (docs: Doc[]) =>
   docs.filter((d) => ["LocalQueue", "WorkloadPriorityClass", ...VAP_KINDS].includes(d.kind) && d.metadata.name !== PLACEMENT);
 const KIND_VALUES = {
-  config: { hardwareProfiles: KIND_JSON },
+  config: { hardwareProfiles: KIND_JSON_KUEUE },
   processRuns: { families: { "cpu-default": { dedicatedNodes: false, quota: { cpu: 1, memoryGi: 4, gpus: 0 } } }, nodes: { enabled: false } },
 };
 /** Every string anywhere in a value. */
@@ -345,7 +352,7 @@ describe.skipIf(!helmReady())("R-8 scenario files", () => {
     const docs = render({}, "kind-kueue");
     const want = loadYamlDir(join(REPO_DIR, "infra/kueue/kind"));
     expect(byKey(ofKinds(docs, ["ResourceFlavor", "ClusterQueue"]).map(stripChartMetadata))).toEqual(byKey(want));
-    expect(profilesOf(docs)).toEqual(KIND_JSON);
+    expect(profilesOf(docs)).toEqual(KIND_JSON_KUEUE);
   });
 
   it("gpu-family carries the shared GPU family and profile", () => {

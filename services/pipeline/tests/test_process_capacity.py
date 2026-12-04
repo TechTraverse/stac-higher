@@ -28,10 +28,11 @@ from test_process_triggers import FakeStore, FakeSts
 NOW = dt.datetime(2026, 9, 15, tzinfo=dt.UTC)
 
 
-def profiles(capacity, *, large_capacity=1, docker=None):
+def profiles(capacity, *, large_capacity=1, docker=None, kubernetes=None):
     standard_docker = (
         docker if docker is not None else {"device_requests": [], "capacity": capacity}
     )
+    k8s = {"kubernetes": kubernetes} if kubernetes is not None else {}
     return parse_hardware_profiles(
         {
             "version": 1,
@@ -41,14 +42,14 @@ def profiles(capacity, *, large_capacity=1, docker=None):
                     "accelerator": None, "cpu": {"min": 0.25, "max": 4, "default": 1},
                     "memory_mb": {"min": 128, "max": 16384, "default": 512}, "gpu_count": None,
                     "max_queue_wait_seconds": 60, "image": None,
-                    "backend": {"docker": standard_docker},
+                    "backend": {"docker": standard_docker, **k8s},
                 },
                 {
                     "id": "cpu-large", "label": "L", "description": "", "tier": "cpu-large",
                     "accelerator": None, "cpu": {"min": 2, "max": 8, "default": 4},
                     "memory_mb": {"min": 4096, "max": 32768, "default": 8192}, "gpu_count": None,
                     "max_queue_wait_seconds": 60, "image": None,
-                    "backend": {"docker": {"capacity": large_capacity}},
+                    "backend": {"docker": {"capacity": large_capacity}, **k8s},
                 },
             ],
         }
@@ -106,6 +107,29 @@ async def test_a_waiting_run_is_claimable_once_its_retry_is_due_and_room_frees()
     assert (row["status"], row["phase"], row["executor_backend"]) == (
         "running", "starting", "docker",
     )
+
+
+@pytest.mark.asyncio
+async def test_a_postgres_mode_kubernetes_executor_admits_its_kubernetes_capacity():
+    """K-10 (plan D1, D2): without Kueue the claim admits Kubernetes runs
+    against ``backend.kubernetes.capacity``; a ``docker.capacity`` in the same
+    profile is not read."""
+    from pipeline.process.kubernetes_executor import KubernetesExecutor
+
+    set_ = profiles(5, large_capacity=5, kubernetes={"capacity": 1})
+    executor = KubernetesExecutor(api=object(), admission="postgres")
+    caps = executor.claim_capacities(set_)
+    assert caps == {"standard": 1, "cpu-large": 1}
+    repo = FakeProcessRepo()
+    first = await _enqueue(repo)
+    assert await repo.claim_run(first, NOW, capacities=caps, backend="kubernetes") is not None
+    second = await _enqueue(repo)
+    assert await repo.claim_run(second, NOW, capacities=caps, backend="kubernetes") is None
+    row = repo.enqueued[1]
+    assert (row["status"], row["phase"]) == ("queued", PHASE_PENDING_CAPACITY)
+    assert row["phase_detail"] == "profile 'standard' is at its capacity of 1 on this host"
+    # Kueue mode: the claim admits everything (Kueue's quota is the bound).
+    assert KubernetesExecutor(api=object()).claim_capacities(set_) is None
 
 
 @pytest.mark.asyncio

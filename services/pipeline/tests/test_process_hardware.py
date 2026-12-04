@@ -102,7 +102,8 @@ def test_the_kind_set_parses_and_agrees_with_the_defaults():
     standard = load_hardware_profiles(KIND_SET).standard
     assert standard.cpu.default == DEFAULT_HARDWARE_CPU
     assert standard.gpu_count is None
-    assert kubernetes_backend(standard) == KubernetesBackend(queue="process-runs")
+    # K-10: one slot, read only in postgres admission mode.
+    assert kubernetes_backend(standard) == KubernetesBackend(queue="process-runs", capacity=1)
 
 
 def test_path_prefers_the_env_var_then_the_checkout(tmp_path):
@@ -358,3 +359,77 @@ def test_a_gpu_block_parses():
 def test_a_malformed_kubernetes_block_names_the_profile(bad):
     with pytest.raises(HardwareProfileError, match=r"profile 'standard': backend\.kubernetes"):
         parse_hardware_profiles(_one_profile({"kubernetes": bad}))
+
+
+# ---------------------------------------------------------------------------
+# K-10: backend.kubernetes.capacity (postgres admission mode) and the scan placement
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("raw", "want"), [(None, None), (2, 2), (2.0, 2), (1, 1)])
+def test_the_kubernetes_capacity_parses(raw, want):
+    block = {"queue": "process-runs"} if raw is None else {"capacity": raw}
+    capacity = kubernetes_backend(
+        parse_hardware_profiles(_one_profile({"kubernetes": block})).standard
+    ).capacity
+    assert capacity == want
+    assert capacity is None or type(capacity) is int
+    nulled = parse_hardware_profiles(_one_profile({"kubernetes": {"capacity": None}})).standard
+    assert kubernetes_backend(nulled).capacity is None
+
+
+@pytest.mark.parametrize("bad", [0, -1, 1.5, "2", True])
+def test_a_bad_kubernetes_capacity_names_the_profile_and_the_field(bad):
+    with pytest.raises(
+        HardwareProfileError, match=r"profile 'standard': backend\.kubernetes\.capacity"
+    ):
+        parse_hardware_profiles(_one_profile({"kubernetes": {"capacity": bad}}))
+
+
+def test_kubernetes_capacities_maps_every_profile():
+    from pipeline.process.hardware import kubernetes_capacities
+
+    assert kubernetes_capacities(load_hardware_profiles(KIND_SET)) == {"standard": 1}
+    # The docker block is not read: local.json carries no kubernetes capacity.
+    assert kubernetes_capacities(load_hardware_profiles(LOCAL_SET)) == {
+        "standard": None,
+        "cpu-large": None,
+    }
+
+
+def test_the_scan_placement_parser_takes_only_placement_keys():
+    from pipeline.process.hardware import parse_scan_placement
+
+    placement = parse_scan_placement(
+        '{"node_selector": {"stac-higher.io/flavor": "cpu-default"},'
+        ' "tolerations": [{"key": "stac-higher.io/runs", "operator": "Equal",'
+        ' "value": "true", "effect": "NoSchedule"}], "runtime_class": "gvisor"}'
+    )
+    assert dict(placement.node_selector) == {"stac-higher.io/flavor": "cpu-default"}
+    assert placement.tolerations == ({
+        "key": "stac-higher.io/runs", "operator": "Equal", "value": "true",
+        "effect": "NoSchedule",
+    },)
+    assert placement.runtime_class == "gvisor"
+    assert (placement.queue, placement.capacity, dict(placement.extended_resources)) == (
+        None, None, {},
+    )
+    assert parse_scan_placement("{}") == KubernetesBackend()
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "not json",
+        "[]",
+        '{"queue": "q"}',
+        '{"capacity": 1}',
+        '{"extended_resources": {}}',
+        '{"tolerations": [{"key": "x", "effect": "Sometimes"}]}',
+    ],
+)
+def test_a_bad_scan_placement_is_refused(bad):
+    from pipeline.process.hardware import parse_scan_placement
+
+    with pytest.raises(HardwareProfileError, match="PROCESS_K8S_SCAN_PLACEMENT"):
+        parse_scan_placement(bad)

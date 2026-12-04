@@ -18,7 +18,8 @@
           "node_selector": {},
           "tolerations": [],
           "runtime_class": null,
-          "extended_resources": {}
+          "extended_resources": {},
+          "capacity": 1
         }
       }
     }

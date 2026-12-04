@@ -75,12 +75,18 @@ class _KubeLike:
     """Stands in for a backend that owns admission (Kueue)."""
 
     name = "kubernetes"
-    enforces_local_capacity = False
+
+    def claim_capacities(self, profiles):
+        return None
 
 
 class _DockerLike:
     name = "docker"
-    enforces_local_capacity = True
+
+    def claim_capacities(self, profiles):
+        from pipeline.process.hardware import docker_capacities
+
+        return docker_capacities(profiles)
 
 
 @pytest.fixture
@@ -158,3 +164,41 @@ async def test_the_reaper_gets_the_queue_wait_ceiling(wired, monkeypatch):
     monkeypatch.setattr(jobs, "PgImagesRepo", lambda _url: type("R", (), {"scan_statuses": 1})())
     await queue.periodic[jobs.JOB_REAP].func(0)
     assert seen["max_age_seconds"] == reap_max_age_seconds(_profiles())
+
+
+# -- K-10: the executor names the claim's capacities (plan D2) ------------------
+
+
+def _kind_profiles():
+    from pathlib import Path
+
+    from pipeline.process.hardware import load_hardware_profiles
+
+    return load_hardware_profiles(
+        Path(__file__).resolve().parents[3] / "infra" / "hardware-profiles" / "kind.json"
+    )
+
+
+@pytest.mark.parametrize(("admission", "want"), [("kueue", None), ("postgres", {"standard": 1})])
+def test_the_kubernetes_claim_admits_by_its_admission_mode(admission, want):
+    from pipeline.process.kubernetes_executor import KubernetesExecutor
+
+    executor = KubernetesExecutor(api=object(), admission=admission)
+    assert jobs._claim_admission(executor, _kind_profiles()) == {
+        "capacities": want, "backend": "kubernetes",
+    }
+    assert jobs._claim_admission(executor, None) == {"capacities": None, "backend": "kubernetes"}
+
+
+def test_the_docker_claim_admits_against_docker_capacity():
+    from pipeline.process.docker_executor import DockerExecutor
+    from pipeline.process.hardware import docker_capacities
+
+    executor = DockerExecutor(docker_host="tcp://proxy:2375")
+    profiles = _profiles()
+    assert jobs._claim_admission(executor, profiles) == {
+        "capacities": docker_capacities(profiles), "backend": "docker",
+    }
+    assert jobs._claim_admission(executor, None) == {"capacities": None, "backend": "docker"}
+    # kind.json's kubernetes capacity is not Docker's: the standard profile is unbounded there.
+    assert jobs._claim_admission(executor, _kind_profiles())["capacities"] == {"standard": None}

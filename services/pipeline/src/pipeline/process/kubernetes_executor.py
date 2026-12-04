@@ -45,6 +45,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from pipeline.config import (
+    DEFAULT_PROCESS_K8S_ADMISSION,
     DEFAULT_PROCESS_K8S_DEFAULT_QUEUE,
     DEFAULT_PROCESS_K8S_NAMESPACE,
     DEFAULT_PROCESS_K8S_RUN_SERVICE_ACCOUNT,
@@ -85,6 +86,7 @@ from pipeline.process.kubernetes_manifests import (
 
 if TYPE_CHECKING:
     from pipeline.config import Settings
+    from pipeline.process.hardware import HardwareProfileSet, KubernetesBackend
 
 logger = logging.getLogger(__name__)
 
@@ -396,6 +398,11 @@ class KubernetesExecutor(Executor):
     default_queue: str = DEFAULT_PROCESS_K8S_DEFAULT_QUEUE
     run_service_account: str = DEFAULT_PROCESS_K8S_RUN_SERVICE_ACCOUNT
     registry_mirrors: Mapping[str, str] = field(default_factory=dict)
+    #: K-10: ``PROCESS_K8S_ADMISSION`` -- ``kueue`` (Kueue admits each Job)
+    #: or ``postgres`` (the claim admits against ``backend.kubernetes.capacity``).
+    admission: str = DEFAULT_PROCESS_K8S_ADMISSION
+    #: K-10 (plan D3): an image scan's placement in postgres mode.
+    scan_placement: KubernetesBackend | None = None
     name: str = "kubernetes"
     #: Test seams: "now" for the start-failure grace, and the per-submission
     #: name suffix.
@@ -411,7 +418,20 @@ class KubernetesExecutor(Executor):
             default_queue=settings.process_k8s_default_queue,
             run_service_account=settings.process_k8s_run_service_account,
             registry_mirrors=dict(settings.process_k8s_registry_mirrors),
+            admission=settings.process_k8s_admission,
+            scan_placement=settings.process_k8s_scan_placement,
         )
+
+    def claim_capacities(self, profiles: HardwareProfileSet) -> dict[str, int | None] | None:
+        """K-10 (plan D2): with Kueue its quota is the per-profile bound and
+        the claim admits every run (it reads ``pending_capacity`` until Kueue
+        admits the Job); with Postgres admitting, the claim gates each
+        profile on ``backend.kubernetes.capacity``."""
+        if self.admission == "postgres":
+            from pipeline.process.hardware import kubernetes_capacities
+
+            return kubernetes_capacities(profiles)
+        return None
 
     # -- paths ----------------------------------------------------------------
 
