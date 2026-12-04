@@ -315,6 +315,39 @@ def test_isolation_problem():
     assert km.isolation_problem({"spec": None}, "ns")
 
 
+def test_isolation_problem_names_the_configured_policy():
+    """R-12: the problem names the policy the executor was configured to read."""
+    other = km.isolation_problem(None, "ns", "other-deny")
+    assert "'other-deny'" in other and km.DEFAULT_DENY_POLICY not in other
+    assert f"{km.DEFAULT_DENY_POLICY!r}" in km.isolation_problem(None, "ns")
+
+
+CUSTOM_CLASSES = {"interactive": "x-runs-interactive", "triggered": "x-runs-triggered"}
+
+
+def test_the_priority_label_names_the_configured_class():
+    """R-12: a run's logical priority maps to its release's WorkloadPriorityClass;
+    a scan's (triggered) too."""
+    assert dict(km.DEFAULT_PRIORITY_CLASSES) == {"interactive": "interactive",
+                                                 "triggered": "triggered"}
+    ctx = dataclasses.replace(CTX, priority_classes=CUSTOM_CLASSES)
+    interactive = km.build_job(_spec(priority="interactive"), name=NAME, ctx=ctx,
+                               pull_secret=None)
+    triggered = km.build_job(_spec(priority="triggered"), name=NAME, ctx=ctx, pull_secret=None)
+    scan = km.build_job(
+        _spec(kind="image_scan", run_id=SCAN, process_id="img-1", profile=None,
+              image="stac-higher-image-scanner:local", priority="interactive"),
+        name=km.job_name("image_scan", SCAN, "ffffff"), ctx=ctx, pull_secret=None,
+    )
+    assert [j["metadata"]["labels"][km.PRIORITY_LABEL] for j in (interactive, triggered, scan)] == [
+        "x-runs-interactive", "x-runs-triggered", "x-runs-triggered",
+    ]
+    # Postgres mode: no Kueue label at all, whatever the mapping.
+    pg = dataclasses.replace(ctx, admission="postgres")
+    assert km.PRIORITY_LABEL not in km.build_job(
+        _spec(), name=NAME, ctx=pg, pull_secret=None)["metadata"]["labels"]
+
+
 def test_a_scan_job():
     spec = _spec(kind="image_scan", run_id=SCAN, process_id="img-1", profile=None,
                  image="stac-higher-image-scanner:local", priority="interactive")

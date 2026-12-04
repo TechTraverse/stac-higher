@@ -87,6 +87,12 @@ S3 in cloud; distinct from per-connection endpoints):
   it fails startup) -- a JSON object with the ``node_selector``,
   ``tolerations`` and ``runtime_class`` keys of ``backend.kubernetes``: the
   placement of an image scan's Job, which has no profile.
+  ``PROCESS_K8S_PRIORITY_CLASSES`` (R-12, kueue mode only; set in postgres
+  mode it fails startup) -- a JSON object mapping each logical priority
+  (``interactive``, ``triggered``) to the WorkloadPriorityClass name its Jobs
+  carry; unset, each names itself. ``PROCESS_K8S_DEFAULT_DENY_POLICY`` (R-12)
+  -- the runs namespace's default-deny NetworkPolicy the executor requires
+  before starting runs (default ``stac-higher-runs-default-deny``).
 """
 
 from __future__ import annotations
@@ -97,6 +103,7 @@ import re
 import urllib.parse
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
 if TYPE_CHECKING:
@@ -256,6 +263,16 @@ DEFAULT_PROCESS_K8S_DEFAULT_QUEUE = "process-runs"
 #: quota, or the claim against each profile's ``backend.kubernetes.capacity``.
 PROCESS_K8S_ADMISSIONS = ("kueue", "postgres")
 DEFAULT_PROCESS_K8S_ADMISSION = "kueue"
+#: R-12: the WorkloadPriorityClass each logical priority's Jobs name
+#: (``PROCESS_K8S_PRIORITY_CLASSES``, kueue mode): itself unless the chart
+#: renders a release's own classes. Keys are ``executor.PRIORITIES``
+#: (``tests/test_contract_fixtures.py`` pins both against the cluster fixture).
+DEFAULT_PROCESS_K8S_PRIORITY_CLASSES: Mapping[str, str] = MappingProxyType(
+    {"interactive": "interactive", "triggered": "triggered"}
+)
+#: R-12: the runs namespace's default-deny NetworkPolicy
+#: (``PROCESS_K8S_DEFAULT_DENY_POLICY``); the chart renders it under this name.
+DEFAULT_PROCESS_K8S_DEFAULT_DENY_POLICY = "stac-higher-runs-default-deny"
 #: K-5: plain http:// to the API server only to these hosts (the unit tests'
 #: fake API server; never a real cluster).
 _LOOPBACK_HOSTS = ("127.0.0.1", "::1", "localhost")
@@ -384,6 +401,9 @@ def _k8s_settings(env: Mapping[str, str]) -> dict[str, object]:
         "process_k8s_registry_mirrors": _parse_registry_mirrors(
             env.get("PROCESS_K8S_REGISTRY_MIRRORS")
         ),
+        "process_k8s_default_deny_policy": _parse_default_deny_policy(
+            env.get("PROCESS_K8S_DEFAULT_DENY_POLICY")
+        ),
         **_k8s_admission_settings(env),
     }
 
@@ -410,7 +430,65 @@ def _k8s_admission_settings(env: Mapping[str, str]) -> dict[str, object]:
         from pipeline.process.hardware import parse_scan_placement
 
         placement = parse_scan_placement(placement_raw)
-    return {"process_k8s_admission": admission, "process_k8s_scan_placement": placement}
+    return {
+        "process_k8s_admission": admission,
+        "process_k8s_scan_placement": placement,
+        "process_k8s_priority_classes": _parse_priority_classes(
+            env.get("PROCESS_K8S_PRIORITY_CLASSES"), admission
+        ),
+    }
+
+
+#: R-12: a WorkloadPriorityClass name the Job's ``kueue.x-k8s.io/priority-class``
+#: label carries: a DNS subdomain that is also a valid label value (at most 63).
+_PRIORITY_CLASS_RE = re.compile(r"^[a-z0-9]([-a-z0-9.]{0,61}[a-z0-9])?$")
+#: A Kubernetes object name: a DNS-1123 subdomain (at most 253).
+_DNS_SUBDOMAIN_RE = re.compile(r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$")
+
+
+def _parse_priority_classes(value: str | None, admission: str) -> Mapping[str, str]:
+    """R-12: ``PROCESS_K8S_PRIORITY_CLASSES``, a JSON object with exactly the
+    keys of ``DEFAULT_PROCESS_K8S_PRIORITY_CLASSES``, each a WorkloadPriorityClass
+    name; unset or blank is the default (each priority names itself). Kueue mode
+    only: in postgres mode Jobs carry no priority label, so a value is a mistake."""
+    what = "PROCESS_K8S_PRIORITY_CLASSES"
+    raw = (value or "").strip()
+    if not raw:
+        return DEFAULT_PROCESS_K8S_PRIORITY_CLASSES
+    if admission != "kueue":
+        raise ValueError(
+            f"{what} applies only with PROCESS_K8S_ADMISSION=kueue (it is {admission!r}): "
+            "in postgres mode run Jobs carry no priority class"
+        )
+    try:
+        doc = json.loads(raw)
+    except ValueError as err:
+        raise ValueError(f"{what} must be a JSON object: {err}") from err
+    expected = set(DEFAULT_PROCESS_K8S_PRIORITY_CLASSES)
+    if not isinstance(doc, dict) or set(doc) != expected:
+        raise ValueError(
+            f"{what} must be a JSON object with exactly the keys {sorted(expected)} "
+            f"(priority -> WorkloadPriorityClass name), got {raw!r}"
+        )
+    for priority, name in doc.items():
+        if not isinstance(name, str) or _PRIORITY_CLASS_RE.fullmatch(name) is None:
+            raise ValueError(
+                f"{what}: the class for {priority!r} must be a WorkloadPriorityClass name "
+                f"(lower-case letters, digits, '-' and '.', at most 63), got {name!r}"
+            )
+    return MappingProxyType({p: doc[p] for p in DEFAULT_PROCESS_K8S_PRIORITY_CLASSES})
+
+
+def _parse_default_deny_policy(value: str | None) -> str:
+    """R-12: ``PROCESS_K8S_DEFAULT_DENY_POLICY``, a NetworkPolicy name (DNS-1123
+    subdomain); unset or blank is the chart's name."""
+    name = _optional(value) or DEFAULT_PROCESS_K8S_DEFAULT_DENY_POLICY
+    if len(name) > 253 or _DNS_SUBDOMAIN_RE.fullmatch(name) is None:
+        raise ValueError(
+            "PROCESS_K8S_DEFAULT_DENY_POLICY must be a NetworkPolicy name (a DNS-1123 "
+            f"subdomain, at most 253), got {value!r}"
+        )
+    return name
 
 
 def _parse_k8s_api_url(env: Mapping[str, str]) -> str | None:
@@ -689,6 +767,10 @@ class Settings:
     process_k8s_admission: Literal["kueue", "postgres"] = DEFAULT_PROCESS_K8S_ADMISSION
     #: K-10 (plan D3): an image scan's placement in postgres mode; None = none.
     process_k8s_scan_placement: KubernetesBackend | None = None
+    #: R-12: logical priority -> WorkloadPriorityClass name (kueue mode).
+    process_k8s_priority_classes: Mapping[str, str] = DEFAULT_PROCESS_K8S_PRIORITY_CLASSES
+    #: R-12: the default-deny NetworkPolicy ``require_isolation`` reads.
+    process_k8s_default_deny_policy: str = DEFAULT_PROCESS_K8S_DEFAULT_DENY_POLICY
     #: C-2 image scanner (spec §6, §11) -- see the DEFAULT_IMAGE_SCANNER_* constants.
     image_scanner_image: str = DEFAULT_IMAGE_SCANNER_IMAGE
     process_scanner_network: str = DEFAULT_PROCESS_SCANNER_NETWORK

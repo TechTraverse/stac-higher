@@ -412,6 +412,31 @@ def test_a_passed_isolation_check_is_cached_briefly(executor, fake):
         executor.submit(spec())
 
 
+def _rename_policy(fake, old, new):
+    """Serve the fake's default-deny policy under another name."""
+    policies = fake.objects("networking.k8s.io", "networkpolicies")
+    policy = policies.pop(old)
+    policy["metadata"]["name"] = new
+    policies[new] = policy
+
+
+def test_require_isolation_reads_the_configured_policy(executor, fake):
+    """R-12: the executor reads the policy it was configured with, and only it."""
+    _rename_policy(fake, "stac-higher-runs-default-deny", "other-deny")
+    executor.default_deny_policy = "other-deny"
+    executor.require_isolation()
+    executor.default_deny_policy = "stac-higher-runs-default-deny"
+    with pytest.raises(ExecutorUnavailable, match="stac-higher-runs-default-deny"):
+        executor.require_isolation()
+    # The reverse: only the default name is served.
+    reset_isolation_cache()
+    _rename_policy(fake, "other-deny", "stac-higher-runs-default-deny")
+    executor.require_isolation()
+    executor.default_deny_policy = "other-deny"
+    with pytest.raises(ExecutorUnavailable, match="'other-deny'"):
+        executor.require_isolation()
+
+
 @pytest.mark.parametrize(
     ("level", "hosts", "why"),
     [
@@ -453,6 +478,31 @@ def test_from_settings_reads_the_k8s_settings(tmp_path):
     assert ex.submitted_phase == "pending_capacity"
     assert ex.admission == "kueue"
     assert ex.claim_capacities(_one_slot_profiles()) is None
+
+
+def test_from_settings_carries_the_names(tmp_path):
+    """R-12: the priority classes and the default-deny policy come from Settings."""
+    from pipeline.config import Settings
+
+    settings = Settings.from_env(env={
+        "PROCESS_EXECUTOR": "kubernetes",
+        "PROCESS_K8S_API_URL": "http://127.0.0.1:1",
+        "PROCESS_K8S_TOKEN_FILE": str(tmp_path / "t"),
+        "PROCESS_K8S_PRIORITY_CLASSES":
+            '{"interactive":"x-runs-interactive","triggered":"x-runs-triggered"}',
+        "PROCESS_K8S_DEFAULT_DENY_POLICY": "other-deny",
+    })
+    ex = KubernetesExecutor.from_settings(settings)
+    assert dict(ex.priority_classes) == {
+        "interactive": "x-runs-interactive", "triggered": "x-runs-triggered",
+    }
+    assert ex.default_deny_policy == "other-deny"
+    defaults = KubernetesExecutor.from_settings(Settings.from_env(env={
+        "PROCESS_EXECUTOR": "kubernetes", "PROCESS_K8S_API_URL": "http://127.0.0.1:1",
+    }))
+    assert dict(defaults.priority_classes) == {"interactive": "interactive",
+                                               "triggered": "triggered"}
+    assert defaults.default_deny_policy == "stac-higher-runs-default-deny"
 
 
 def _one_slot_profiles():

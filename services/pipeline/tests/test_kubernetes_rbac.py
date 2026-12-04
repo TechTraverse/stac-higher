@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import re
+from collections.abc import Collection
 from pathlib import Path
 
 import pytest
@@ -338,16 +339,20 @@ def _disk_safe(volume: dict) -> bool:
             and empty_dir.get("medium") == "Memory" and "sizeLimit" in empty_dir)
 
 
-def vap_job_violations(job: dict, mode: str = "kueue") -> list[str]:
+def vap_job_violations(
+    job: dict, mode: str = "kueue", priority_classes: Collection[str] = PRIORITIES
+) -> list[str]:
     """Job CREATE in the runs namespace, under the admission policy of
-    ``mode`` (K-10: ``postgres`` drops the four rules that assume Kueue)."""
+    ``mode`` (K-10: ``postgres`` drops the four rules that assume Kueue).
+    R-12: ``priority_classes`` is the release's ``[priority-class]`` list (the
+    chart substitutes another release's names; the default is the legacy set)."""
     problems = []
     kueue = mode == "kueue"
     name = job["metadata"]["name"]
     labels = job["metadata"].get("labels") or {}
     if kueue and not labels.get("kueue.x-k8s.io/queue-name"):
         problems.append("queue label")
-    if kueue and labels.get("kueue.x-k8s.io/priority-class") not in PRIORITIES:
+    if kueue and labels.get("kueue.x-k8s.io/priority-class") not in priority_classes:
         problems.append("priority class")
     template_labels = (job["spec"]["template"].get("metadata") or {}).get("labels") or {}
     expected = SCAN_PAIR if name.startswith(km.NAME_PREFIX["image_scan"]) else PROCESS_PAIR
@@ -502,6 +507,21 @@ def test_the_deadline_bounds_admit_the_longest_run_the_platform_allows():
     assert vap_job_violations(kueue_mutated(job)) == []
     job["spec"]["template"]["spec"]["activeDeadlineSeconds"] += 1
     assert vap_job_violations(kueue_mutated(job)) == ["deadlines"]
+
+
+def test_jobs_with_configured_priority_classes_pass_their_rule_set():
+    """R-12: a release's Jobs name its own WorkloadPriorityClasses, which its
+    ``[priority-class]`` list allows and the legacy list refuses."""
+    ctx = km.JobContext("second-runs", "process-runs", "stac-higher-run", {},
+                        priority_classes={"interactive": "x-runs-interactive",
+                                          "triggered": "x-runs-triggered"})
+    custom = {"x-runs-interactive", "x-runs-triggered"}
+    for overrides in ({}, {"priority": "interactive"}, {"kind": "image_scan", "profile": None}):
+        run = spec(**overrides)
+        job = km.build_job(run, name=km.job_name(run.kind, run.run_id, "a1b2c3"), ctx=ctx,
+                           pull_secret=None)
+        assert vap_job_violations(kueue_mutated(job), priority_classes=custom) == []
+        assert vap_job_violations(kueue_mutated(job)) == ["priority class"]
 
 
 # -- K-10: postgres admission mode ------------------------------------------------

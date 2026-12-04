@@ -712,6 +712,12 @@ def test_process_k8s_cluster_names_match_the_executor():
     assert set(fixture["priorityClasses"]) == set(executor.PRIORITIES)
     assert fixture["kueueApiVersion"] == f"kueue.x-k8s.io/{km.KUEUE_API_VERSION}"
     assert fixture["defaultDenyPolicy"] == km.DEFAULT_DENY_POLICY
+    # R-12: the settings' defaults are the legacy release's names.
+    assert dict(config.DEFAULT_PROCESS_K8S_PRIORITY_CLASSES) == {
+        p: p for p in fixture["priorityClasses"]
+    }
+    assert dict(config.DEFAULT_PROCESS_K8S_PRIORITY_CLASSES) == dict(km.DEFAULT_PRIORITY_CLASSES)
+    assert fixture["defaultDenyPolicy"] == config.DEFAULT_PROCESS_K8S_DEFAULT_DENY_POLICY
     assert fixture["runKindLabel"] == executor.RUN_KIND_LABEL
     assert fixture["networkLevelLabel"] == km.NETWORK_LEVEL_LABEL
 
