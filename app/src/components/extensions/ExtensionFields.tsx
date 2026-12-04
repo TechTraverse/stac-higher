@@ -33,6 +33,9 @@ async function fetchSchema(url: string): Promise<unknown> {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ url }),
   });
+  if (res.status === 401) {
+    throw new Error("Sign in to load this extension's fields");
+  }
   if (!res.ok) {
     const body = (await res.json().catch(() => null)) as { error?: string } | null;
     throw new Error(body?.error ?? `Failed to fetch schema: ${res.status}`);

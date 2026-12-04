@@ -21,11 +21,29 @@ function makeRequest(body: unknown): Request {
   });
 }
 
-function makeContext(request: Request) {
-  return { request } as Parameters<typeof POST>[0];
+const bypassAuth = {
+  authenticated: true,
+  mode: "bypass",
+  identity: { sub: "dev", roles: ["operator"], groups: [] },
+};
+
+function makeContext(request: Request, auth: unknown = bypassAuth) {
+  return { request, locals: { auth } } as unknown as Parameters<typeof POST>[0];
 }
 
 describe("extension preview API route", () => {
+  it("returns 401 for an anonymous caller without fetching", async () => {
+    const res = await POST(
+      makeContext(
+        makeRequest({ url: "http://example.com/schema.json" }),
+        { authenticated: false, mode: "oidc" },
+      ),
+    );
+    expect(res.status).toBe(401);
+    expect((await res.json()).code).toBe("unauthenticated");
+    expect(mockFetch).not.toHaveBeenCalled();
+  });
+
   it("returns 400 for an invalid URL", async () => {
     const res = await POST(makeContext(makeRequest({ url: "not-a-url" })));
     expect(res.status).toBe(400);
