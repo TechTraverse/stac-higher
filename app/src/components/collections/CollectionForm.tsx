@@ -12,6 +12,7 @@ import {
   type CollectionFormData,
 } from "@/lib/stac-api/schemas";
 import type { StacCollection } from "@/lib/stac-api/types";
+import { LocalTimeHint } from "@/components/shared/LocalTimeHint";
 import { datetimeLocalToRfc3339, rfc3339ToDatetimeLocal } from "@/lib/datetime-local";
 import { getCollection } from "@/lib/stac-api/collections";
 import { mergeCollectionEdit } from "@/lib/stac-api/collectionEdit";
@@ -418,6 +419,7 @@ function CollectionFormInner({ existingCollection }: CollectionFormInnerProps) {
                       type="datetime-local"
                       {...register("temporal_start")}
                     />
+                    <LocalTimeHint value={watchAll.temporal_start} />
                     {errors.temporal_start && (
                       <p className="text-xs text-destructive">
                         {errors.temporal_start.message}
@@ -431,6 +433,7 @@ function CollectionFormInner({ existingCollection }: CollectionFormInnerProps) {
                       type="datetime-local"
                       {...register("temporal_end")}
                     />
+                    <LocalTimeHint value={watchAll.temporal_end} />
                     {errors.temporal_end && (
                       <p className="text-xs text-destructive">
                         {errors.temporal_end.message}

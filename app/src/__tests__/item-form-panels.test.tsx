@@ -181,3 +181,27 @@ describe("editing one element of a positional array (P1)", () => {
     expect((await save()).properties["xarray:dims"]).toEqual(["z", null, "c"]);
   });
 });
+
+describe("time handling through the real form (#263)", () => {
+  it.each(["2024-01-15T12:34:56.500000Z", "2024-01-15T14:34:56+02:00"])(
+    "an untouched stored %s is saved unchanged",
+    async (datetime) => {
+      const item = makeItem([VERSION], { version: "1", datetime });
+      await open(item);
+      expect((await save()).properties.datetime).toBe(datetime);
+    },
+  );
+
+  it("a new item defaults to the current UTC minute", async () => {
+    const before = new Date().toISOString().slice(0, 16);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <ItemFormPage collectionId="col" />
+      </QueryClientProvider>,
+    );
+    const value = (screen.getByLabelText(/Datetime \(UTC\)/) as HTMLInputElement).value;
+    const after = new Date().toISOString().slice(0, 16);
+    expect([before, after]).toContain(value);
+  });
+});

@@ -21,14 +21,14 @@ import {
   extensionPrefix,
   isExtensionProperty,
   reconcileExtensions,
-  localInputToUtc,
   claimSchemaKeys,
   mergeItemEdit,
   panelProperties,
   type PanelSchema,
   type RegistryEntry,
-  utcToLocalInput,
 } from "@/lib/stac-api/itemEdit";
+import { datetimeLocalToRfc3339, rfc3339ToDatetimeLocal } from "@/lib/datetime-local";
+import { LocalTimeHint } from "@/components/shared/LocalTimeHint";
 import { AppShell } from "@/components/layout/AppShell";
 import { ItemGeometryEditor } from "./ItemGeometryEditor";
 import { AssetUpload } from "./AssetUpload";
@@ -107,7 +107,7 @@ export function formToStacItem(
     geometry: data.geometry,
     bbox: bbox ?? undefined,
     properties: {
-      datetime: data.datetime ? localInputToUtc(data.datetime) : null,
+      datetime: data.datetime ? datetimeLocalToRfc3339(data.datetime) : null,
       ...additionalProps,
       ...extProps,
     },
@@ -136,12 +136,12 @@ export function loadedAsForm(item: StacItem, collectionId: string): StacItem {
 export function stacItemToForm(item: StacItem): ItemFormData {
   const { datetime, start_datetime, end_datetime: _end, ...rest } = item.properties;
 
-  // Stored UTC -> the input's local wall-clock value. The form has no inputs
+  // Stored instant -> the input's UTC value. The form has no inputs
   // for start/end_datetime: they are not listed below and the edit merge keeps
   // them as stored. An item with no `datetime` shows its start so the required
   // field is filled; saving without touching it keeps `datetime` null.
   const stored = datetime ?? start_datetime;
-  const dtValue = stored ? utcToLocalInput(String(stored)) : "";
+  const dtValue = stored ? rfc3339ToDatetimeLocal(String(stored)) : "";
 
   const extensions = item.stac_extensions ?? [];
   // Properties an extension claims live in its panel, not the generic list, so
@@ -200,7 +200,7 @@ function ItemFormInner({ collectionId, existingItem }: ItemFormInnerProps) {
       ? stacItemToForm(existingItem)
       : {
           id: "",
-          datetime: utcToLocalInput(new Date().toISOString()).slice(0, 16),
+          datetime: rfc3339ToDatetimeLocal(new Date().toISOString()).slice(0, 16),
           geometry: null,
           properties: [],
           assets: [],
@@ -414,12 +414,13 @@ function ItemFormInner({ collectionId, existingItem }: ItemFormInnerProps) {
                   )}
                 </div>
                 <div className="space-y-2">
-                  <Label htmlFor="item-datetime">Datetime</Label>
+                  <Label htmlFor="item-datetime">Datetime (UTC)</Label>
                   <Input
                     id="item-datetime"
                     type="datetime-local"
                     {...register("datetime")}
                   />
+                  <LocalTimeHint value={watch("datetime")} />
                   {errors.datetime && (
                     <p className="text-xs text-destructive">
                       {errors.datetime.message}

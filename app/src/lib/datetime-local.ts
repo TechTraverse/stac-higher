@@ -4,7 +4,9 @@
  *
  * The input is defined to hold UTC, not the browser's local time: catalog
  * extents are UTC, and a silent local conversion would shift stored dates.
- * Forms using these helpers must label the field "UTC".
+ * Forms using these helpers must label the field "UTC" and show
+ * {@link formatLocalReading} beneath it (the `LocalTimeHint` component), so
+ * both the collection and item edit forms present times the same way (#263).
  *
  * Seconds and fractions are kept when present (the input shows them when
  * non-zero), so load then save with no edit returns the same instant.
@@ -43,7 +45,62 @@ export function datetimeLocalToRfc3339(value: string | null | undefined): string
   if (!value) return null;
   const m = INPUT_RE.exec(value.trim());
   if (!m) return null;
-  const [, date, hm, sec, frac] = m;
-  const out = `${date}T${hm}:${sec ?? "00"}${frac ?? ""}Z`;
-  return Number.isNaN(Date.parse(out)) ? null : out;
+  const [, date, hm, sec, rawFrac] = m;
+  // `.000` and no fraction are the same value (some browsers serialise `:56.000`).
+  const frac = rawFrac && /^\.0+$/.test(rawFrac) ? "" : rawFrac;
+  // V8 accepts Feb 30 and 24:00 and rolls them over; require the parsed
+  // instant to round-trip to the typed components.
+  const [y, mo, d] = date.split("-").map(Number);
+  const [h, mi] = hm.split(":").map(Number);
+  const s2 = Number(sec ?? 0);
+  // Not Date.UTC(y, ...): it maps years 0-99 to 1900-1999, which would
+  // reject a stored open-start sentinel such as 0001-01-01.
+  const back = new Date(0);
+  back.setUTCFullYear(y, mo - 1, d);
+  back.setUTCHours(h, mi, s2, 0);
+  const t = back.getTime();
+  if (
+    Number.isNaN(t) ||
+    back.getUTCFullYear() !== y ||
+    back.getUTCMonth() !== mo - 1 ||
+    back.getUTCDate() !== d ||
+    h > 23 ||
+    mi > 59 ||
+    s2 > 59
+  ) {
+    return null;
+  }
+  return `${date}T${hm}:${sec ?? "00"}${frac ?? ""}Z`;
+}
+
+/**
+ * The same instant as a datetime-local value (taken as UTC), read in the
+ * browser's local time zone, e.g. `5 Mar 2024, 05:34:56 MST`. `null` when the
+ * value is empty or unparseable. Display only. `timeZone` is injectable for
+ * tests (default: the browser's).
+ */
+export function formatLocalReading(
+  value: string | null | undefined,
+  timeZone?: string,
+): string | null {
+  const rfc = datetimeLocalToRfc3339(value);
+  if (!rfc) return null;
+  const date = new Date(rfc);
+  // Fractions are dropped so the reading matches what the input shows.
+  const parts = new Intl.DateTimeFormat("en-US", {
+    day: "numeric",
+    month: "short",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hourCycle: "h23",
+    timeZoneName: "short",
+    timeZone,
+  }).formatToParts(date);
+  const get = (type: string) => parts.find((p) => p.type === type)?.value ?? "";
+  return (
+    `${get("day")} ${get("month")} ${get("year")}, ` +
+    `${get("hour")}:${get("minute")}:${get("second")} ${get("timeZoneName")}`
+  );
 }
