@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import logging
 
 import pytest
 
@@ -253,12 +254,17 @@ async def test_a_lost_run_is_discarded_before_its_requeue_and_reaped_after():
     assert executor.discarded == executor.reaped == [run.handle]
 
 
-async def test_a_lost_run_the_backend_cannot_discard_is_left_for_the_next_pass():
+async def test_a_lost_run_the_backend_cannot_discard_is_left_for_the_next_pass(caplog):
     executor = MemoryExecutor(default_states=[RunState("lost", detail="no node")],
                               discard_error=ExecutorUnavailable("api down"))
     h = Harness(executor)
     run = await h.submitted()
-    assert await h.reconciler().reconcile(run) == "unavailable"
+    with caplog.at_level(logging.WARNING, logger="pipeline.process.reconcile"):
+        assert await h.reconciler().reconcile(run) == "unavailable"
+    [record] = [r for r in caplog.records if r.name == "pipeline.process.reconcile"]
+    assert record.levelno == logging.WARNING
+    assert (record.run_id, record.error) == (run.id, "api down")
+    assert "api down" not in record.getMessage() and run.id not in record.getMessage()
     row = h.row(run.id)
     assert (row["status"], row.get("error")) == ("running", None)
     assert executor.reaped == []

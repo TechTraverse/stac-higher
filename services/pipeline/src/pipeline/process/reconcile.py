@@ -283,7 +283,13 @@ class Reconciler:
         cannot, nothing is written and the next pass retries."""
         try:
             await asyncio.to_thread(self.executor.discard_lost, handle)
-        except ExecutorUnavailable:
+        except ExecutorUnavailable as err:
+            logger.warning(
+                "lost process run not requeued: the backend could not discard it; retried "
+                "on the next pass",
+                extra={"run_id": run.id, "process_id": run.process_id, "run": handle.id,
+                       "error": str(err)},
+            )
             return "unavailable"
         now = self.clock()
         error = state.detail or LOST_ERROR
