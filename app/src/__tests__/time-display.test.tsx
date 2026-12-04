@@ -19,7 +19,7 @@ vi.mock("@/lib/query/items", () => ({
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
 
 import { render, screen } from "@testing-library/react";
-import { formatLocalReading } from "@/lib/datetime-local";
+import { datetimeLocalToRfc3339, formatLocalReading } from "@/lib/datetime-local";
 import { LocalTimeHint } from "@/components/shared/LocalTimeHint";
 import { formToStacItem, loadedAsForm, stacItemToForm } from "@/components/items/ItemForm";
 import { mergeItemEdit } from "@/lib/stac-api/itemEdit";
@@ -28,7 +28,8 @@ import type { StacItem } from "@/lib/stac-api/types";
 
 const originalTz = process.env.TZ;
 afterEach(() => {
-  process.env.TZ = originalTz;
+  if (originalTz === undefined) delete process.env.TZ;
+  else process.env.TZ = originalTz;
 });
 
 const item = (datetime: string): StacItem =>
@@ -77,6 +78,32 @@ describe("formatLocalReading", () => {
     expect(formatLocalReading("2024-01-01T00:00")).toMatch(/^1 Jan 2024, 05:30:00 /);
     process.env.TZ = "America/Los_Angeles";
     expect(formatLocalReading("2024-01-01T00:00")).toBe("31 Dec 2023, 16:00:00 PST");
+  });
+});
+
+describe("datetimeLocalToRfc3339 strictness and zero fractions", () => {
+  it("rejects values Date.parse would roll over", () => {
+    for (const v of ["2024-13-01T00:00", "2024-02-30T10:00", "2023-02-29T00:00", "2024-01-15T25:00", "2024-01-15T24:00", "2024-01-15T10:60", "2024-01-15T10:00:60"]) {
+      expect(datetimeLocalToRfc3339(v), v).toBeNull();
+    }
+    expect(datetimeLocalToRfc3339("2024-02-29T23:59:59")).toBe("2024-02-29T23:59:59Z");
+  });
+  it("treats an all-zero fraction as none", () => {
+    expect(datetimeLocalToRfc3339("2024-01-15T12:34:56.000")).toBe("2024-01-15T12:34:56Z");
+    expect(datetimeLocalToRfc3339("2024-01-15T12:34:56.500")).toBe("2024-01-15T12:34:56.500Z");
+  });
+  it("the item schema rejects an unparseable datetime", () => {
+    const base = stacItemToForm(item("2024-01-15T12:34:56Z"));
+    expect(itemFormSchema.safeParse({ ...base, datetime: "2024-13-01T00:00" }).success).toBe(false);
+    expect(itemFormSchema.safeParse({ ...base, datetime: "2024-02-30T00:00" }).success).toBe(false);
+  });
+  it("a changed then restored time keeps a stored fraction (.000 form)", () => {
+    const stored = "2024-01-15T12:34:56.500000Z";
+    const it = item(stored);
+    const form = stacItemToForm(it);
+    expect(form.datetime).toBe("2024-01-15T12:34:56");
+    const saved = save(it, (f) => (f.datetime = "2024-01-15T12:34:56.000"));
+    expect(saved.properties.datetime).toBe(stored);
   });
 });
 

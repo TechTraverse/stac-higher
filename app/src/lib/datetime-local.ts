@@ -45,9 +45,28 @@ export function datetimeLocalToRfc3339(value: string | null | undefined): string
   if (!value) return null;
   const m = INPUT_RE.exec(value.trim());
   if (!m) return null;
-  const [, date, hm, sec, frac] = m;
-  const out = `${date}T${hm}:${sec ?? "00"}${frac ?? ""}Z`;
-  return Number.isNaN(Date.parse(out)) ? null : out;
+  const [, date, hm, sec, rawFrac] = m;
+  // `.000` and no fraction are the same value (some browsers serialise `:56.000`).
+  const frac = rawFrac && /^\.0+$/.test(rawFrac) ? "" : rawFrac;
+  // V8 accepts Feb 30 and 24:00 and rolls them over; require the parsed
+  // instant to round-trip to the typed components.
+  const [y, mo, d] = date.split("-").map(Number);
+  const [h, mi] = hm.split(":").map(Number);
+  const s2 = Number(sec ?? 0);
+  const t = Date.UTC(y, mo - 1, d, h, mi, s2);
+  const back = new Date(t);
+  if (
+    Number.isNaN(t) ||
+    back.getUTCFullYear() !== y ||
+    back.getUTCMonth() !== mo - 1 ||
+    back.getUTCDate() !== d ||
+    h > 23 ||
+    mi > 59 ||
+    s2 > 59
+  ) {
+    return null;
+  }
+  return `${date}T${hm}:${sec ?? "00"}${frac ?? ""}Z`;
 }
 
 /**

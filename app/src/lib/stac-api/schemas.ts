@@ -98,7 +98,10 @@ export const itemFormSchema = z.object({
     .regex(
       /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,9})?)?$/,
       "Enter a valid date and time",
-    ),
+    )
+    .refine((v) => datetimeLocalToRfc3339(v) !== null, {
+      message: "Enter a valid date and time (UTC)",
+    }),
   geometry: z.any().nullable() as z.ZodType<GeoJSON.Geometry | null>,
   properties: z.array(
     z.object({

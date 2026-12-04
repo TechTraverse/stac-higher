@@ -110,7 +110,7 @@ describe("item edit round trip", () => {
     expect(saved.properties.end_datetime).toBe("2024-01-31T00:00:00Z");
   });
 
-  it("converts an edited local time to UTC", () => {
+  it("reads an edited time as UTC (no zone shift)", () => {
     const saved = submit(original(), (f) => (f.datetime = "2024-01-15T09:00:00"));
     expect(saved.properties.datetime).toBe("2024-01-15T09:00:00Z");
   });
