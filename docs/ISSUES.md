@@ -2847,6 +2847,11 @@ than they look:
   names a run needs.
 - Tracked in: `infra/helm/stac-higher/templates/runs-networkpolicies.yaml`.
 
+### I-199 · A missing outbox trigger is created only when its lock is free 🟡
+`runMigrations()` creates `item_events_capture_trg` on `pgstac.items` only when it is missing, and waits at most 10 s for the lock (#219, ADR 0007 amendment). While pgstac exists but the trigger does not (pgstac created after the app's first migration, or the trigger dropped by hand) **item changes are not recorded in `item_events`, and those changes are lost to delivery, not deferred**. Before #219 the same window existed, but the reconcile queued for its lock instead, stalling every read and write on the items table. Now it gives up after 10 s, logs `[migrate] item_events_capture_trg is missing …`, and a running app retries every 60 s (any app request on a migrating route triggers the attempt); the migrate CLI leaves it to the next app start.
+- Mitigated by: the bounded wait, the retry, and the warning in the app log. On a steady deployment the trigger exists and this path never runs.
+- Tracked in: `app/src/lib/db/migrate.ts` (`RECONCILE_OUTBOX_TRIGGER_SQL`, `OUTBOX_TRIGGER_RETRY_MS`); `outbox-trigger-reconcile.test.ts`.
+
 ## Resolved — archived
 
 Fully-closed entries live in [`ISSUES-ARCHIVE.md`](ISSUES-ARCHIVE.md); stubs here keep inbound references landing.
