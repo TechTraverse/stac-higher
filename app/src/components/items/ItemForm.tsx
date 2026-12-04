@@ -1,3 +1,4 @@
+import { useEffect, useRef, useState } from "react";
 import { useForm, useFieldArray, Controller } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { useStore } from "@nanostores/react";
@@ -7,9 +8,13 @@ import { itemFormSchema, type ItemFormData } from "@/lib/stac-api/schemas";
 import type { StacItem } from "@/lib/stac-api/types";
 import { geometryToBbox } from "@/lib/map/bbox";
 import { getItem } from "@/lib/stac-api/items";
+import { useExtensions } from "@/lib/extensions/queries";
 import {
+  encodePropertyValue,
   extensionOwnedProperties,
+  extensionPrefix,
   isExtensionProperty,
+  reconcileExtensions,
   localInputToUtc,
   mergeItemEdit,
   utcToLocalInput,
@@ -120,7 +125,7 @@ export function stacItemToForm(item: StacItem): ItemFormData {
     .filter(([key]) => !key.startsWith("_") && !isExtensionProperty(extensions, key))
     .map(([key, value]) => ({
       key,
-      value: typeof value === "string" ? value : JSON.stringify(value),
+      value: encodePropertyValue(value),
     }));
 
   return {
@@ -135,8 +140,12 @@ export function stacItemToForm(item: StacItem): ItemFormData {
     stac_extensions: item.stac_extensions ?? [],
     // Seed each extension panel with only that extension's own properties
     // (RJSF renders the keys its schema defines and passes the rest through).
+    // A URL whose prefix is not known yet (a registered extension, until the
+    // registry loads) gets no panel here; `reconcileExtensions` seeds it later.
     extension_properties: Object.fromEntries(
-      extensions.map((url) => [url, extensionOwnedProperties(url, item.properties)]),
+      extensions
+        .filter((url) => extensionPrefix(url) !== null)
+        .map((url) => [url, extensionOwnedProperties(url, item.properties)]),
     ),
   };
 }
@@ -153,6 +162,12 @@ function ItemFormInner({ collectionId, existingItem }: ItemFormInnerProps) {
 
   const createMutation = useCreateItem(endpointUrl, collectionId);
   const updateMutation = useUpdateItem(endpointUrl, collectionId);
+
+  // The baseline of the save merge, fixed when the form opens: a background
+  // refetch of the item must not change it under the user's edits.
+  const [loaded] = useState(() =>
+    existingItem ? loadedAsForm(existingItem, collectionId) : null,
+  );
 
   const form = useForm<ItemFormData>({
     resolver: zodResolver(itemFormSchema) as any,
@@ -172,12 +187,42 @@ function ItemFormInner({ collectionId, existingItem }: ItemFormInnerProps) {
     handleSubmit,
     watch,
     setValue,
+    getValues,
     control,
     formState: { errors, isSubmitting },
   } = form;
 
   const properties = useFieldArray({ control, name: "properties" });
   const assets = useFieldArray({ control, name: "assets" });
+
+  const { data: registry } = useExtensions();
+  const registryRef = useRef(registry);
+  registryRef.current = registry;
+
+  /** Re-home properties for a new extension list (see `reconcileExtensions`). */
+  const applyExtensions = (urls: string[], previous: string[]) => {
+    const next = reconcileExtensions({
+      urls,
+      previous,
+      properties: getValues("properties") ?? [],
+      extensionProperties: getValues("extension_properties") ?? {},
+      registry: registryRef.current,
+    });
+    setValue("stac_extensions", urls);
+    properties.replace(next.properties);
+    setValue("extension_properties", next.extensionProperties);
+  };
+  const changeExtensions = (urls: string[]) =>
+    applyExtensions(urls, getValues("stac_extensions") ?? []);
+
+  // Registered extensions have no known prefix until the registry loads; seed
+  // their panels then (panels that already exist are left alone).
+  useEffect(() => {
+    if (!registry) return;
+    const urls = getValues("stac_extensions") ?? [];
+    if (urls.length) applyExtensions(urls, urls);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [registry]);
 
   const watchAll = watch();
   const previewItem = formToStacItem(
@@ -200,7 +245,7 @@ function ItemFormInner({ collectionId, existingItem }: ItemFormInnerProps) {
         return;
       }
       const merged = mergeItemEdit({
-        loaded: loadedAsForm(existingItem, collectionId),
+        loaded: loaded!,
         edited: item,
         latest,
       });
@@ -257,7 +302,7 @@ function ItemFormInner({ collectionId, existingItem }: ItemFormInnerProps) {
         </h1>
 
         <div className="grid gap-6 lg:grid-cols-[1fr_400px]">
-          <form onSubmit={handleSubmit(onSubmit)} className="space-y-6">
+          <form noValidate onSubmit={handleSubmit(onSubmit)} className="space-y-6">
             <Card>
               <CardHeader>
                 <CardTitle className="text-base">Basic Information</CardTitle>
@@ -465,7 +510,7 @@ function ItemFormInner({ collectionId, existingItem }: ItemFormInnerProps) {
               <CardContent className="space-y-3">
                 <ExtensionPicker
                   value={watchAll.stac_extensions ?? []}
-                  onChange={(urls) => setValue("stac_extensions", urls)}
+                  onChange={changeExtensions}
                 />
                 {(watchAll.stac_extensions ?? []).length > 0 && (
                   <div className="flex flex-wrap gap-2">
@@ -479,8 +524,7 @@ function ItemFormInner({ collectionId, existingItem }: ItemFormInnerProps) {
                         <button
                           type="button"
                           onClick={() =>
-                            setValue(
-                              "stac_extensions",
+                            changeExtensions(
                               (watchAll.stac_extensions ?? []).filter(
                                 (u) => u !== url,
                               ),

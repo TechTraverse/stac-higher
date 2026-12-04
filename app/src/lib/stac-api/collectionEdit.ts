@@ -96,7 +96,7 @@ export function mergeAssets(
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
-function mergeExtensions(
+export function mergeExtensions(
   loaded: string[] | undefined,
   edited: string[] | undefined,
   latest: string[] | undefined,

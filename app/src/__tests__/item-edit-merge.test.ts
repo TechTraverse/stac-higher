@@ -24,6 +24,7 @@ import { formToStacItem, loadedAsForm, stacItemToForm } from "@/components/items
 import {
   extensionPrefix,
   localInputToUtc,
+  reconcileExtensions,
   mergeItemEdit,
   utcToLocalInput,
 } from "@/lib/stac-api/itemEdit";
@@ -85,8 +86,9 @@ describe("datetime-local conversion", () => {
     expect(utcToLocalInput("2024-07-01T12:00:00Z")).toBe("2024-07-01T07:00:00");
   });
 
-  it("keeps milliseconds and rejects junk", () => {
-    expect(utcToLocalInput("2024-01-15T12:00:00.250Z")).toBe("2024-01-15T06:00:00.250");
+  it("shows whole seconds only, and rejects junk", () => {
+    expect(utcToLocalInput("2024-01-15T12:00:00.250Z")).toBe("2024-01-15T06:00:00");
+    expect(localInputToUtc("2024-01-15T06:00:00.250")).toBe("2024-01-15T12:00:00.250Z");
     expect(localInputToUtc("")).toBeNull();
     expect(localInputToUtc("nope")).toBeNull();
   });
@@ -95,7 +97,7 @@ describe("datetime-local conversion", () => {
 describe("extensionPrefix", () => {
   it("reads the prefix from the conventional URL layout", () => {
     expect(extensionPrefix(EO)).toBe("eo");
-    expect(extensionPrefix("https://x.org/projection/v2.0.0-beta.1/schema.json")).toBe("projection");
+    expect(extensionPrefix("https://x.org/projection/v2.0.0-beta.1/schema.json")).toBe("proj");
     expect(extensionPrefix("https://example.com/custom.json")).toBeNull();
   });
 });
@@ -210,5 +212,115 @@ describe("new item", () => {
     expect(item.properties.datetime).toBe("2024-01-15T12:34:56.000Z");
     expect(item.links).toEqual([]);
     expect(item.assets.d).toEqual({ href: "https://x/y" });
+  });
+});
+
+describe("datetime precision", () => {
+  it.each([
+    "2024-01-15T12:34:56.789Z",
+    "2024-01-15T12:34:56.123456789Z",
+    "2024-01-15T12:34:56.5+00:00",
+  ])("an untouched %s is saved byte-for-byte", (stored) => {
+    const item = original();
+    item.properties.datetime = stored;
+    const form = stacItemToForm(item);
+    expect(form.datetime).toBe("2024-01-15T06:34:56");
+    expect(submit(item).properties.datetime).toBe(stored);
+  });
+
+  it("the form schema accepts minutes, seconds and fractions", () => {
+    const ok = (datetime: string) => itemFormSchema.safeParse({ ...stacItemToForm(original()), datetime }).success;
+    expect(ok("2024-01-15T06:34")).toBe(true);
+    expect(ok("2024-01-15T06:34:56")).toBe(true);
+    expect(ok("2024-01-15T06:34:56.123456789")).toBe(true);
+    expect(ok("garbage")).toBe(false);
+  });
+});
+
+describe("extension prefix lookup", () => {
+  it("uses the well-known table, the registry, then the URL", () => {
+    expect(extensionPrefix("https://stac-extensions.github.io/projection/v1.1.0/schema.json")).toBe("proj");
+    expect(extensionPrefix("https://stac-extensions.github.io/scientific/v1.0.0/schema.json")).toBe("sci");
+    const url = "http://localhost:4321/api/extensions/abc-1/schema";
+    expect(extensionPrefix(url)).toBeNull();
+    expect(extensionPrefix(url, [{ id: "abc-1", prefix: "acme" }])).toBe("acme");
+  });
+
+  it("seeds a registered extension's panel once the registry is known", () => {
+    const url = "http://localhost:4321/api/extensions/abc-1/schema";
+    const item = original();
+    item.stac_extensions = [url];
+    item.properties["acme:level"] = 3;
+    const form = stacItemToForm(item);
+    expect(form.properties!.some((p) => p.key === "acme:level")).toBe(true);
+    const next = reconcileExtensions({
+      urls: [url],
+      previous: [url],
+      properties: form.properties!,
+      extensionProperties: form.extension_properties!,
+      registry: [{ id: "abc-1", prefix: "acme" }],
+    });
+    expect(next.extensionProperties[url]).toEqual({ "acme:level": 3 });
+    expect(next.properties.some((p) => p.key === "acme:level")).toBe(false);
+  });
+});
+
+describe("extension list changes", () => {
+  const EO11 = "https://stac-extensions.github.io/eo/v1.1.0/schema.json";
+  const apply = (item: StacItem, urls: string[]) => {
+    const form = stacItemToForm(item);
+    const next = reconcileExtensions({
+      urls,
+      previous: form.stac_extensions!,
+      properties: form.properties!,
+      extensionProperties: form.extension_properties!,
+    });
+    return { ...form, ...next, extension_properties: next.extensionProperties, stac_extensions: urls };
+  };
+  const save = (item: StacItem, form: ItemFormData) =>
+    mergeItemEdit({
+      loaded: loadedAsForm(item, "col"),
+      edited: formToStacItem(itemFormSchema.parse(form), "col", "1.0.0"),
+      latest: item,
+    });
+
+  it("swapping an extension version keeps its properties in the new panel", () => {
+    const item = original();
+    const form = apply(item, [EO11, VIEW]);
+    expect(form.extension_properties[EO11]).toEqual({ "eo:cloud_cover": 20, "eo:gsd": 10 });
+    const saved = save(item, form);
+    expect(saved.stac_extensions).toEqual([EO11, VIEW]);
+    expect(saved.properties["eo:cloud_cover"]).toBe(20);
+  });
+
+  it("removing an extension never deletes its properties (incl. ones outside its schema)", () => {
+    const item = original();
+    item.properties["eo:custom"] = "x";
+    const form = apply(item, [VIEW]);
+    expect(form.properties.map((p) => p.key)).toContain("eo:custom");
+    const saved = save(item, form);
+    expect(saved.stac_extensions).toEqual([VIEW]);
+    expect(saved.properties["eo:custom"]).toBe("x");
+    expect(saved.properties["eo:gsd"]).toBe(10);
+  });
+
+  it("a string value that looks like JSON survives moving to the generic list", () => {
+    const item = original();
+    item.properties["eo:code"] = "123";
+    const saved = save(item, apply(item, [VIEW]));
+    expect(saved.properties["eo:code"]).toBe("123");
+  });
+
+  it("keeps an extension another writer added meanwhile", () => {
+    const item = original();
+    const latest = original();
+    latest.stac_extensions = [EO, VIEW, "https://stac-extensions.github.io/sat/v1.0.0/schema.json"];
+    const form = apply(item, [EO]);
+    const saved = mergeItemEdit({
+      loaded: loadedAsForm(item, "col"),
+      edited: formToStacItem(itemFormSchema.parse(form), "col", "1.0.0"),
+      latest,
+    });
+    expect(saved.stac_extensions).toEqual([EO, "https://stac-extensions.github.io/sat/v1.0.0/schema.json"]);
   });
 });

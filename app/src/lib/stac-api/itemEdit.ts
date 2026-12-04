@@ -1,4 +1,4 @@
-import { mergeAssets, sameJson } from "./collectionEdit";
+import { mergeAssets, mergeExtensions, sameJson } from "./collectionEdit";
 import type { StacItem } from "./types";
 
 /**
@@ -14,7 +14,9 @@ const pad = (n: number, width = 2) => String(n).padStart(width, "0");
 
 /**
  * The `datetime-local` value (local wall-clock time, no zone) for a stored
- * RFC 3339 instant. Seconds are kept (and milliseconds when non-zero).
+ * RFC 3339 instant, at whole-second precision: seconds are shown, any
+ * fraction is not. The input cannot hold a fraction, so an untouched field is
+ * kept byte-for-byte by the edit merge rather than by round-tripping it.
  * `offsetMinutes` has `Date.getTimezoneOffset()` semantics (UTC minus local);
  * it defaults to the browser's offset at that instant and is injectable so the
  * conversion can be tested under any zone.
@@ -24,24 +26,22 @@ export function utcToLocalInput(iso: string, offsetMinutes?: number): string {
   if (Number.isNaN(date.getTime())) return "";
   const offset = offsetMinutes ?? date.getTimezoneOffset();
   const local = new Date(date.getTime() - offset * 60_000);
-  const ms = local.getUTCMilliseconds();
   return (
     `${pad(local.getUTCFullYear(), 4)}-${pad(local.getUTCMonth() + 1)}-${pad(local.getUTCDate())}` +
-    `T${pad(local.getUTCHours())}:${pad(local.getUTCMinutes())}:${pad(local.getUTCSeconds())}` +
-    (ms ? `.${pad(ms, 3)}` : "")
+    `T${pad(local.getUTCHours())}:${pad(local.getUTCMinutes())}:${pad(local.getUTCSeconds())}`
   );
 }
 
 /**
  * The RFC 3339 UTC instant for a `datetime-local` value (`YYYY-MM-DDTHH:mm`,
- * optionally `:ss` and `.SSS`) read as local wall-clock time. `null` when the
+ * optionally `:ss` and a fraction) read as local wall-clock time. `null` when the
  * value is empty or unparseable. The inverse of {@link utcToLocalInput}.
  */
 export function localInputToUtc(value: string, offsetMinutes?: number): string | null {
-  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?$/.exec(value);
+  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?$/.exec(value);
   if (!m) return null;
   const [y, mo, d, h, mi, s = "0", frac = "0"] = m.slice(1);
-  const ms = Number(frac.padEnd(3, "0"));
+  const ms = Number(frac.padEnd(3, "0").slice(0, 3));
   const asUtc = Date.UTC(+y, +mo - 1, +d, +h, +mi, +s, ms);
   if (Number.isNaN(asUtc)) return null;
   const offset =
@@ -51,24 +51,53 @@ export function localInputToUtc(value: string, offsetMinutes?: number): string |
 
 // Extensions: which properties belong to an extension panel
 
+/** The registry fields the prefix lookup needs (`useExtensions()` rows). */
+export interface RegistryEntry {
+  id: string;
+  prefix: string;
+}
+
+/** URL path segments whose field prefix differs from the segment. */
+const WELL_KNOWN_PREFIXES: Record<string, string> = {
+  projection: "proj",
+  scientific: "sci",
+  datacube: "cube",
+  pointcloud: "pc",
+  authentication: "auth",
+  "tiled-assets": "tiles",
+};
+
 /**
- * The field-name prefix an extension schema URL conventionally defines
- * (`.../eo/v1.0.0/schema.json` -> `eo`, giving `eo:cloud_cover`), or `null`
- * when the URL does not follow the `<prefix>/<version>/schema.json` layout.
- * The schema's own keys load asynchronously inside the panel, so they cannot
- * seed it; this is the signal available when the form opens.
+ * The field-name prefix an extension defines (`eo` -> `eo:cloud_cover`), or
+ * `null` when it cannot be told. In order: the registry's `prefix` for the
+ * app's own `/api/extensions/<id>/schema` URLs; a small table of well-known
+ * extensions whose prefix differs from their URL segment; then the
+ * `<prefix>/<version>/schema.json` URL layout. The schema's own keys load
+ * asynchronously inside the panel, so they cannot seed it.
  */
-export function extensionPrefix(url: string): string | null {
+export function extensionPrefix(url: string, registry: RegistryEntry[] = []): string | null {
+  const own = /\/api\/extensions\/([^/]+)\/schema\/?$/.exec(url);
+  if (own) {
+    let id = own[1];
+    try {
+      id = decodeURIComponent(id);
+    } catch {
+      /* keep the raw segment */
+    }
+    return registry.find((e) => e.id === id)?.prefix || null;
+  }
   const m = /\/([^/]+)\/v?\d+(?:\.\d+)*(?:-[^/]+)?\/schema(?:\.json)?$/i.exec(url);
-  return m ? m[1] : null;
+  if (!m) return null;
+  return WELL_KNOWN_PREFIXES[m[1].toLowerCase()] ?? m[1];
 }
 
 /** The item's properties claimed by one extension: its `<prefix>:*` keys. */
 export function extensionOwnedProperties(
   url: string,
   properties: Record<string, unknown>,
+  registry: RegistryEntry[] = [],
 ): Record<string, unknown> {
-  const prefix = extensionPrefix(url);
+  const prefix = extensionPrefix(url, registry);
   if (!prefix) return {};
   return Object.fromEntries(
     Object.entries(properties).filter(([key]) => key.startsWith(`${prefix}:`)),
@@ -76,11 +105,97 @@ export function extensionOwnedProperties(
 }
 
 /** Whether any of the item's extensions claims this property key. */
-export function isExtensionProperty(urls: string[], key: string): boolean {
+export function isExtensionProperty(
+  urls: string[],
+  key: string,
+  registry: RegistryEntry[] = [],
+): boolean {
   return urls.some((url) => {
-    const prefix = extensionPrefix(url);
+    const prefix = extensionPrefix(url, registry);
     return prefix !== null && key.startsWith(`${prefix}:`);
   });
+}
+
+/** A property value as the generic list shows it (strings stay readable). */
+export function encodePropertyValue(value: unknown): string {
+  if (typeof value === "string") {
+    try {
+      JSON.parse(value);
+    } catch {
+      return value;
+    }
+  }
+  // JSON text, or a string that would otherwise be read back as JSON ("123").
+  return JSON.stringify(value);
+}
+
+function decodePropertyValue(value: string): unknown {
+  try {
+    return JSON.parse(value);
+  } catch {
+    return value;
+  }
+}
+
+interface ListEntry {
+  key: string;
+  value: string;
+}
+
+/**
+ * Re-home properties when the item's extension list changes (and when the
+ * registry arrives late), without ever deleting one:
+ *
+ * - a removed extension's panel values move to the generic list (the panel's
+ *   schema keys are not known here, so "when in doubt, preserve");
+ * - an extension with no panel yet claims the `<prefix>:*` entries from the
+ *   generic list, so swapping `eo/v1.0.0` for `eo/v1.1.0` keeps the values and
+ *   a registered extension seeds once the registry has loaded.
+ *
+ * A panel that already exists is never touched, so user edits are not clobbered.
+ */
+export function reconcileExtensions({
+  urls,
+  previous,
+  properties,
+  extensionProperties,
+  registry = [],
+}: {
+  urls: string[];
+  previous: string[];
+  properties: ListEntry[];
+  extensionProperties: Record<string, Record<string, unknown>>;
+  registry?: RegistryEntry[];
+}): { properties: ListEntry[]; extensionProperties: Record<string, Record<string, unknown>> } {
+  let list = [...properties];
+  const ext = { ...extensionProperties };
+
+  for (const url of previous) {
+    if (urls.includes(url)) continue;
+    const panel = ext[url] ?? {};
+    delete ext[url];
+    const held = new Set([
+      ...list.map((e) => e.key),
+      ...Object.values(ext).flatMap((p) => Object.keys(p ?? {})),
+    ]);
+    for (const [key, value] of Object.entries(panel)) {
+      if (!held.has(key)) list.push({ key, value: encodePropertyValue(value) });
+    }
+  }
+
+  for (const url of urls) {
+    if (url in ext) continue;
+    const prefix = extensionPrefix(url, registry);
+    if (!prefix) continue;
+    const claimed: Record<string, unknown> = {};
+    list = list.filter((entry) => {
+      if (!entry.key.startsWith(`${prefix}:`)) return true;
+      claimed[entry.key] = decodePropertyValue(entry.value);
+      return false;
+    });
+    ext[url] = claimed;
+  }
+  return { properties: list, extensionProperties: ext };
 }
 
 // Save
@@ -128,9 +243,11 @@ export function mergeItemEdit({
   out.properties = properties;
 
   setOrDelete(out, "assets", mergeAssets(loaded.assets, edited.assets, latest.assets) ?? {});
-  if (!sameJson(edited.stac_extensions, loaded.stac_extensions)) {
-    setOrDelete(out, "stac_extensions", edited.stac_extensions);
-  }
+  setOrDelete(
+    out,
+    "stac_extensions",
+    mergeExtensions(loaded.stac_extensions, edited.stac_extensions, latest.stac_extensions),
+  );
   return out as unknown as StacItem;
 }
 

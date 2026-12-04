@@ -72,7 +72,14 @@ export const geojsonGeometrySchema = z.any().refine(
 
 export const itemFormSchema = z.object({
   id: z.string().min(1, "ID is required"),
-  datetime: z.string().min(1, "Datetime is required"),
+  // A `datetime-local` value: minutes, optional seconds and fraction.
+  datetime: z
+    .string()
+    .min(1, "Datetime is required")
+    .regex(
+      /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,9})?)?$/,
+      "Enter a valid date and time",
+    ),
   geometry: z.any().nullable() as z.ZodType<GeoJSON.Geometry | null>,
   properties: z.array(
     z.object({
