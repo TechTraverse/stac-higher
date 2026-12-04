@@ -70,7 +70,11 @@ in `postgres-admission/` take the place of their Kueue-mode counterparts:
 
 So in this mode: apply `namespace.yaml`, this directory's top-level files,
 then `postgres-admission/` (which overwrites the Role). Nothing from
-`infra/kueue/` is needed.
+`infra/kueue/` is needed. The chart renders both with
+`processRuns.admission: postgres` (the policy from a byte-identical copy in
+`files/kubernetes/postgres-admission/`, the Role as a template) under a
+drift test against these files
+(`app/src/__tests__/helm/postgres-admission.test.ts`); edit both.
 
 ## What R-8 (#144) renders
 

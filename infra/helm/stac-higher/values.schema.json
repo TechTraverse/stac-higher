@@ -439,6 +439,13 @@
           "type": "integer",
           "minimum": 1
         },
+        "admission": {
+          "type": "string",
+          "enum": [
+            "kueue",
+            "postgres"
+          ]
+        },
         "clusterObjects": {
           "type": "boolean"
         },
@@ -507,6 +514,10 @@
                 "type": "string",
                 "pattern": "^$|^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$",
                 "maxLength": 253
+              },
+              "capacity": {
+                "type": "integer",
+                "minimum": 1
               },
               "quota": {
                 "type": "object",

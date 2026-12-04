@@ -1,7 +1,10 @@
 {{/*
 R-8 (#144): the process-runs plane. One values block, processRuns.families, is the single source of every
 ResourceFlavor, the ClusterQueue's quota, every runs NodePool and the backend.kubernetes block of every hardware
-profile (plan docs/superpowers/plans/2026-11-26-r8-chart-process-runs.md, R8-R5).
+profile (plan docs/superpowers/plans/2026-11-26-r8-chart-process-runs.md, R8-R5). K-10 (#270): with
+processRuns.admission: postgres, Postgres (the pipeline's claim) admits runs instead of Kueue: no Kueue object is
+rendered, the admission policies and the Role are K-10's variants, and every profile carries a capacity (plan
+docs/superpowers/plans/2026-12-04-k10-postgres-admission.md, D1-D6).
 */}}
 
 {{/* The runs taint and node label (fixed names, R-8 plan Global Constraints). */}}
@@ -235,7 +238,23 @@ refused unless .privateMin is set, and then needs a prefix of at least .privateM
 {{- if or (hasPrefix "kube-" $pr.namespace) (has $pr.namespace (list "default" "kueue-system")) -}}
 {{- fail (printf "processRuns.namespace %q is a system namespace; the runs namespace gets a default-deny NetworkPolicy for every pod in it and holds nothing but runs" $pr.namespace) -}}
 {{- end -}}
+{{- /* K-10: the chart owns the pipeline's admission settings; a pipeline in one mode against policies rendered for
+the other has every run refused at create. */ -}}
+{{- $penv := $v.pipeline.env | default dict -}}
+{{- if and (hasKey $penv "PROCESS_K8S_ADMISSION") (ne (toString (get $penv "PROCESS_K8S_ADMISSION")) $pr.admission) -}}
+{{- fail (printf "pipeline.env.PROCESS_K8S_ADMISSION %q differs from processRuns.admission %q: the chart sets it from processRuns.admission and renders the cluster's admission policies for that mode, so a pipeline in the other mode has every run refused; remove it" (toString (get $penv "PROCESS_K8S_ADMISSION")) $pr.admission) -}}
+{{- end -}}
+{{- if hasKey $penv "PROCESS_K8S_SCAN_PLACEMENT" -}}
+{{- fail "pipeline.env.PROCESS_K8S_SCAN_PLACEMENT is set by the chart (processRuns.admission: postgres, from processRuns.defaultFamily's placement); remove it" -}}
+{{- end -}}
 {{- $all := include "stac-higher.runsAllFamilies" . | fromJson -}}
+{{- if ne $pr.admission "postgres" -}}
+{{- range $name := keys $all | sortAlpha -}}
+{{- if hasKey (get $all $name) "capacity" -}}
+{{- fail (printf "processRuns.families.%s.capacity applies only with processRuns.admission: postgres (it is %q): with Kueue the ClusterQueue's quota admits runs, so it would be ignored; remove it" $name $pr.admission) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 {{- $fams := include "stac-higher.runsFamilies" . | fromJson -}}
 {{- include "stac-higher.runsCheckDefaultFamily" . -}}
 {{- $nodes := and $pr.clusterObjects $pr.nodes.enabled -}}
@@ -393,9 +412,46 @@ whose profile is not in the document.
 {{- end -}}
 
 {{/*
+K-10 (plan D1): how many runs of one profile the pipeline's claim admits at once in postgres admission mode. The
+family's explicit capacity, else floor(min(quota.cpu / cpu.max, quota.memoryGi * 1024 / memory_mb.max, and for a
+GPU profile quota.gpus / gpu_count.max)): that many runs of the profile at their maximum size fit the family's
+quota. Each profile of a family gets its own count, so their sum can exceed the quota (the excess waits for a
+node, bounded by the NodePool limits). A derivation of 0 fails, never a capacity of 0.
+(dict "name" <family> "family" <normalised family> "profile" <profile>) -> an integer as text
+*/}}
+{{- define "stac-higher.runsProfileCapacity" -}}
+{{- $f := .family -}}
+{{- $p := .profile -}}
+{{- $key := printf "processRuns.families.%s" .name -}}
+{{- if hasKey $f "capacity" -}}
+{{- int $f.capacity -}}
+{{- else -}}
+{{- if not (and (hasKey $f "quota") (hasKey $f.quota "cpu") (hasKey $f.quota "memoryGi")) -}}
+{{- fail (printf "%s.quota is required: {cpu, memoryGi, gpus} (integers), the family's quota" $key) -}}
+{{- end -}}
+{{- $q := $f.quota -}}
+{{- $ratios := list (divf (float64 $q.cpu) (float64 $p.cpu.max)) (divf (mulf (float64 $q.memoryGi) 1024) (float64 $p.memory_mb.max)) -}}
+{{- $what := printf "quota.cpu %v / cpu.max %v, quota.memoryGi %v Gi / memory_mb.max %v MiB" $q.cpu $p.cpu.max $q.memoryGi $p.memory_mb.max -}}
+{{- if not (kindIs "invalid" $p.gpu_count) -}}
+{{- $ratios = append $ratios (divf (float64 $q.gpus) (float64 $p.gpu_count.max)) -}}
+{{- $what = printf "%s, quota.gpus %v / gpu_count.max %v" $what $q.gpus $p.gpu_count.max -}}
+{{- end -}}
+{{- $n := index $ratios 0 -}}
+{{- range $r := $ratios -}}
+{{- $n = minf $n $r -}}
+{{- end -}}
+{{- $c := int (floor $n) -}}
+{{- if lt $c 1 -}}
+{{- fail (printf "%s.capacity: profile %q derives 0 runs from the family's quota (%s): not one run of it at its maximum size fits; raise %s.quota" $key $p.id $what $key) -}}
+{{- end -}}
+{{- $c -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
 The profile document with every profile's backend.kubernetes derived from its family (JSON). A document that
 already carries backend.kubernetes must equal the derived block (compared as JSON), so nothing is overwritten
-silently; other backend keys are kept.
+silently; other backend keys are kept. In postgres admission mode the block also carries capacity (K-10, D1).
 */}}
 {{- define "stac-higher.runsProfileDoc" -}}
 {{- $doc := include "stac-higher.runsProfileSource" . | fromJson -}}
@@ -405,6 +461,9 @@ silently; other backend keys are kept.
 {{- range $p := $doc.profiles -}}
 {{- $name := get $of $p.id -}}
 {{- $block := include "stac-higher.runsBackendBlock" (dict "root" $ "name" $name "family" (get $fams $name)) | fromJson -}}
+{{- if eq $.Values.processRuns.admission "postgres" -}}
+{{- $_ := set $block "capacity" (include "stac-higher.runsProfileCapacity" (dict "name" $name "family" (get $fams $name) "profile" $p) | atoi) -}}
+{{- end -}}
 {{- $backend := $p.backend | default dict -}}
 {{- if and (hasKey $backend "kubernetes") (ne (toJson $backend.kubernetes) (toJson $block)) -}}
 {{- fail (printf "config.hardwareProfiles: profile %q has backend.kubernetes %s, but processRuns.families.%s derives %s; remove the block (the chart derives it) or make them equal" $p.id (toJson $backend.kubernetes) $name (toJson $block)) -}}
@@ -429,6 +488,9 @@ forever), and an image scan (1 CPU, the image policy's scan_limits.memory_mb) fi
 {{- $name := get $of $p.id -}}
 {{- $q := (get $fams $name).quota -}}
 {{- $key := printf "processRuns.families.%s.quota" $name -}}
+{{- if eq $.Values.processRuns.admission "postgres" -}}
+{{- $_ := include "stac-higher.runsProfileCapacity" (dict "name" $name "family" (get $fams $name) "profile" $p) -}}
+{{- end -}}
 {{- if gt (float64 $p.cpu.max) (float64 $q.cpu) -}}
 {{- fail (printf "%s.cpu (%d) is below profile %q's cpu.max (%v): its largest run could never be admitted" $key (int $q.cpu) $p.id $p.cpu.max) -}}
 {{- end -}}
@@ -448,25 +510,28 @@ forever), and an image scan (1 CPU, the image policy's scan_limits.memory_mb) fi
 {{- end -}}
 
 {{/*
-One of K-6's infra/kueue/common files, from the chart's byte-identical copy (files/kueue/common/, addendum A-R2;
-kueue.test.ts pins the bytes and the rendered objects), never retyped: the CEL text never passes through the
-template parser. Each document gets the chart's labels and its parameters: the runs namespace (LocalQueue
-metadata.namespace, every binding's namespaceSelector) and the pipeline identity (the one literal in the
-pod-update policy's match condition, replaced exactly once or the render fails). (dict "root" $ "file" <name>)
+One of K-6's infra/kueue/common files, or (dir "kubernetes/postgres-admission") K-10's postgres-mode admission
+policy, from the chart's byte-identical copy under files/<dir>/ (addendum A-R2; kueue.test.ts and
+postgres-admission.test.ts pin the bytes and the rendered objects), never retyped: the CEL text never passes
+through the template parser. Each document gets the chart's labels and its parameters: the runs namespace
+(LocalQueue metadata.namespace, every binding's namespaceSelector) and the pipeline identity (the one literal in
+the pod-update policy's match condition, replaced exactly once or the render fails).
+(dict "root" $ "file" <name> ["dir" <dir under files/ and infra/, default kueue/common>])
 */}}
 {{- define "stac-higher.runsCommonFile" -}}
 {{- $r := .root -}}
 {{- $v := $r.Values -}}
-{{- $path := printf "files/kueue/common/%s" .file -}}
+{{- $dir := .dir | default "kueue/common" -}}
+{{- $path := printf "files/%s/%s" $dir .file -}}
 {{- $text := $r.Files.Get $path -}}
 {{- if not $text -}}
-{{- fail (printf "%s is missing from the chart (a copy of infra/kueue/common/%s)" $path .file) -}}
+{{- fail (printf "%s is missing from the chart (a copy of infra/%s/%s)" $path $dir .file) -}}
 {{- end -}}
 {{- $literal := "system:serviceaccount:stac-higher:stac-higher-pipeline" -}}
 {{- if eq .file "admission-policy.yaml" -}}
 {{- $n := sub (len (splitList $literal $text)) 1 -}}
 {{- if ne (int $n) 1 -}}
-{{- fail (printf "%s: the pipeline identity %q occurs %d times, expected once (K-6 changed the policy; update templates/_runs.tpl)" $path $literal (int $n)) -}}
+{{- fail (printf "%s: the pipeline identity %q occurs %d times, expected once (the policy changed; update templates/_runs.tpl)" $path $literal (int $n)) -}}
 {{- end -}}
 {{- $text = replace $literal (printf "system:serviceaccount:%s:%s" $v.identity.namespace $v.identity.serviceAccounts.pipeline) $text -}}
 {{- end -}}
@@ -494,7 +559,7 @@ pod-update policy's match condition, replaced exactly once or the render fails).
 The placements a process run's pod template may carry (addendum A-R3): exactly one enabled family's derived
 nodeSelector + tolerations + runtimeClassName. Tolerations spelt in full, absent fields as the API reads them
 (operator Equal, value and effect ""). A list of objects, deduplicated, the default family first (JSON array).
-An image scan may also carry no placement at all (stac-higher.runsPlacementCel).
+In kueue admission mode an image scan may also carry no placement at all (stac-higher.runsPlacementCel).
 */}}
 {{- define "stac-higher.runsPlacements" -}}
 {{- $fams := include "stac-higher.runsFamilies" . | fromJson -}}
@@ -537,14 +602,18 @@ object.spec.template.metadata.labels['stac-higher.run-kind'] == 'image_scan'
 {{- end -}}
 
 {{/*
-The placement rule's CEL (one validation): an image scan may carry no placement at all; any run Job may carry
-exactly one family's placement. `a` is one allowed placement; `t`/`e` a pod / allowed toleration.
+The placement rule's CEL (one validation): any run Job may carry exactly one family's placement; in kueue
+admission mode an image scan may also carry none (Kueue's flavor injects it). In postgres mode (K-10, plan D5)
+the scan carries the default family's placement itself (PROCESS_K8S_SCAN_PLACEMENT), so that branch is absent.
+`a` is one allowed placement; `t`/`e` a pod / allowed toleration.
 */}}
 {{- define "stac-higher.runsPlacementCel" -}}
+{{- if ne .Values.processRuns.admission "postgres" -}}
 (variables.isScan &&
   (!has(variables.pod.nodeSelector) || size(variables.pod.nodeSelector) == 0) &&
   (!has(variables.pod.tolerations) || size(variables.pod.tolerations) == 0) &&
   (!has(variables.pod.runtimeClassName) || variables.pod.runtimeClassName == '')) ||
+{{ end -}}
 variables.allowed.exists(a,
   (has(variables.pod.nodeSelector) ? size(variables.pod.nodeSelector) : 0) == size(a.nodeSelector) &&
   a.nodeSelector.all(k, has(variables.pod.nodeSelector) && k in variables.pod.nodeSelector &&

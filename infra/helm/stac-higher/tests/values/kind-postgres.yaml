@@ -1,0 +1,35 @@
+# K-10: kind-kueue.yaml's values with processRuns.admission: postgres, for the kind leg that runs without Kueue
+# (scripts/kind-up.sh renders the placement policy from it). The profile set is infra/hardware-profiles/kind.json
+# in full: in postgres mode the chart derives backend.kubernetes.capacity (plan D1; 1 for the kind quota), so the
+# file's capacity must equal it. postgres-admission.test.ts checks this file equals kind-kueue.yaml plus the mode
+# and the capacity, and that the render reproduces kind.json; keep the three in step.
+processRuns:
+  admission: postgres
+  families:
+    cpu-default:
+      dedicatedNodes: false
+      quota: { cpu: 1, memoryGi: 4, gpus: 0 }
+  nodes:
+    enabled: false
+config:
+  hardwareProfiles:
+    version: 1
+    profiles:
+      - id: standard
+        label: Standard
+        description: "kind CI: one CPU of quota in total, so a second run waits for capacity."
+        tier: cpu
+        accelerator: null
+        cpu: { min: 0.25, max: 1, default: 1 }
+        memory_mb: { min: 128, max: 1024, default: 512 }
+        gpu_count: null
+        max_queue_wait_seconds: 600
+        image: null
+        backend:
+          kubernetes:
+            queue: process-runs
+            node_selector: {}
+            tolerations: []
+            runtime_class: null
+            extended_resources: {}
+            capacity: 1
