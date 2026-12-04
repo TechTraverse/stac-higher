@@ -1,11 +1,22 @@
-# R-8: values equivalent to K-6's kind cluster. The rendered ResourceFlavor and ClusterQueue equal
+# R-8: values equivalent to K-6's kind cluster. The rendered ResourceFlavors and ClusterQueue equal
 # infra/kueue/kind/ (kueue.test.ts), and the profile set mirrors infra/hardware-profiles/kind.json minus its
 # backend.kubernetes.capacity, which only postgres admission mode carries (K-10; the render test
 # reads the file itself; keep this copy in step).
+# K-11 (#271, plan D8): a second family, existing-pool, placed explicitly as on a node pool the chart does not own:
+# the kind node's own label and two tolerations of taints no node has, keys outside stac-higher.io. No profile maps
+# to it, so kind.json and the profiles stay on cpu-default; the kind tests (tests/_kind.py) read its placement from
+# this file and run a Job on it, and its flavor's nodeTaints keep every kind.json run off it (test_kueue_manifests.py).
 processRuns:
   families:
     cpu-default:
       dedicatedNodes: false
+      quota: { cpu: 1, memoryGi: 4, gpus: 0 }
+    existing-pool:
+      placement:
+        nodeSelector: { kubernetes.io/os: linux }
+        tolerations:
+          - { key: example.com/shared-pool, operator: Exists, effect: NoSchedule }
+          - { key: example.com/capacity, operator: Equal, value: spot, effect: NoExecute }
       quota: { cpu: 1, memoryGi: 4, gpus: 0 }
   nodes:
     enabled: false

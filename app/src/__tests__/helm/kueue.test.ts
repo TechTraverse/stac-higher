@@ -4,9 +4,11 @@
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { parse } from "yaml";
 import {
   CHART_DIR,
   REPO_DIR,
+  VALUES_DIR,
   helmReady,
   loadYamlDir,
   renderChart,
@@ -164,10 +166,9 @@ const PLACEMENT = "stac-higher-runs-placement";
 /** The objects reproduced from infra/kueue/common (the chart-only placement policy aside). */
 const commonObjects = (docs: Doc[]) =>
   docs.filter((d) => ["LocalQueue", "WorkloadPriorityClass", ...VAP_KINDS].includes(d.kind) && d.metadata.name !== PLACEMENT);
-const KIND_VALUES = {
-  config: { hardwareProfiles: KIND_JSON_KUEUE },
-  processRuns: { families: { "cpu-default": { dedicatedNodes: false, quota: { cpu: 1, memoryGi: 4, gpus: 0 } } }, nodes: { enabled: false } },
-};
+/** kind-kueue.yaml's processRuns (K-11: a second family, existing-pool, on an explicit placement no profile maps to). */
+const KIND_RUNS = parse(readFileSync(join(VALUES_DIR, "kind-kueue.yaml"), "utf8")).processRuns;
+const KIND_VALUES = { config: { hardwareProfiles: KIND_JSON_KUEUE }, processRuns: KIND_RUNS };
 /** Every string anywhere in a value. */
 const strings = (v: unknown): string[] =>
   typeof v === "string" ? [v] : Array.isArray(v) ? v.flatMap(strings) : v && typeof v === "object" ? Object.values(v).flatMap(strings) : [];
@@ -329,8 +330,15 @@ describe.skipIf(!helmReady())("the placement policy (addendum A-R3)", () => {
       expect(placementList(docs)).toEqual([...new Set(blocks)].map((x) => JSON.parse(x)));
       expect(placementList(docs)).not.toContainEqual(none);
     }
-    // kind: the one family is not dedicated, so its placement is none (process runs there carry none).
-    expect(placementList(render(KIND_VALUES))).toEqual([none]);
+    // kind: the default family is not dedicated, so its placement is none (process runs there carry none); K-11's
+    // existing-pool family adds its explicit placement, an Exists toleration's value read as "".
+    const pool = KIND_RUNS.families["existing-pool"].placement;
+    const existingPool = {
+      nodeSelector: pool.nodeSelector,
+      tolerations: pool.tolerations.map((t: any) => ({ key: t.key, operator: t.operator, value: t.value ?? "", effect: t.effect })),
+      runtimeClassName: "",
+    };
+    expect(placementList(render(KIND_VALUES))).toEqual([none, existingPool]);
     const rule = placementVap(render()).spec.validations[0].expression;
     expect(rule.startsWith("(variables.isScan &&")).toBe(true);
     expect(placementVar(render(), "isScan")).toContain("object.spec.template.metadata.labels['stac-higher.run-kind'] == 'image_scan'");

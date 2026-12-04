@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 
 import _admission_rules as rules
 from pipeline.config import Settings
@@ -63,6 +64,14 @@ DEFAULT_DENY_FILE = REPO / "infra" / "kubernetes" / "runs-default-deny.yaml"
 #: infra/kueue/common's policy; ``postgres`` installs no Kueue and applies
 #: infra/kubernetes/postgres-admission/. The executor under test runs in it.
 ADMISSION = os.environ.get("PROCESS_K8S_ADMISSION") or "kueue"
+#: The chart values scripts/kind-up.sh renders this mode's placement policy
+#: (and, in postgres mode, the pipeline environment and ResourceQuota) from.
+KIND_VALUES = (REPO / "infra" / "helm" / "stac-higher" / "tests" / "values"
+               / f"kind-{ADMISSION}.yaml")
+#: K-11 (#271, plan D8): the kind values' second family, placed explicitly as
+#: on a node pool the chart does not own (the kind node's label, tolerations of
+#: taints no node has). No kind.json profile maps to it.
+EXISTING_POOL = "existing-pool"
 
 skip_unless_kind = pytest.mark.skipif(
     not ENABLED, reason="KIND_INTEGRATION is not set (the kind CI leg sets it)"
@@ -220,6 +229,23 @@ def profile_with(**kubernetes: Any) -> HardwareProfile:
     return dataclasses.replace(
         base, kubernetes=dataclasses.replace(base.kubernetes, **kubernetes)
     )
+
+
+def existing_pool_placement() -> dict[str, Any]:
+    """The ``existing-pool`` family's placement as this mode's kind values
+    state it, in ``backend.kubernetes`` keys (tolerations as given)."""
+    values = yaml.safe_load(KIND_VALUES.read_text())
+    placement = values["processRuns"]["families"][EXISTING_POOL]["placement"]
+    return {"node_selector": dict(placement["nodeSelector"]),
+            "tolerations": [dict(t) for t in placement.get("tolerations") or []]}
+
+
+def existing_pool_profile() -> HardwareProfile:
+    """``standard`` placed on the ``existing-pool`` family, as a profile the
+    chart mapped to that family would be."""
+    placement = existing_pool_placement()
+    return profile_with(node_selector=placement["node_selector"],
+                        tolerations=tuple(placement["tolerations"]))
 
 
 def code_spec(code: str, *, run_id: str | None = None, timeout_seconds: int = 120,
@@ -409,9 +435,10 @@ DRY_RUN_JOBS = f"{JOBS}?dryRun=All"
 PODS = f"/api/v1/namespaces/{NAMESPACE}/pods"
 DRY_RUN_SECRETS = f"/api/v1/namespaces/{NAMESPACE}/secrets?dryRun=All"
 #: R-8 (#144, plan addendum A-R3): the Helm chart's own admission policy, which
-#: scripts/kind-up.sh renders with kind-equivalent values (one family, not
-#: dedicated: a process run's placement there is none) and applies. It binds a
-#: run Job's nodeSelector, tolerations and runtimeClassName to one family's.
+#: scripts/kind-up.sh renders with kind-equivalent values (:data:`KIND_VALUES`:
+#: the default family, not dedicated, whose placement is none; K-11's
+#: ``existing-pool`` family, placed explicitly) and applies. It binds a run
+#: Job's nodeSelector, tolerations and runtimeClassName to one family's.
 PLACEMENT_POLICY = "stac-higher-runs-placement"
 PLACEMENT_RULE = "[placement-profile]"
 
@@ -454,13 +481,15 @@ def _private_user_run() -> RunSpec:
 
 def job_variants() -> list[tuple[str, dict]]:
     """Every shape ``build_job`` makes: a process run, an interactive one, a
-    private user image, an image scan (no profile)."""
+    private user image, an image scan (no profile), and (K-11) a run on the
+    ``existing-pool`` family's explicit placement."""
     scan = dataclasses.replace(code_spec("pass"), kind="image_scan", profile=None)
     return [
         ("process", built_job()),
         ("interactive", built_job(code_spec("pass", priority="interactive"))),
         ("user-image", built_job(_private_user_run())),
         ("image-scan", built_job(scan)),
+        ("existing-pool", built_job(code_spec("pass", profile=existing_pool_profile()))),
     ]
 
 
@@ -503,9 +532,26 @@ def _unknown_runtime_class(pod: dict) -> None:
     pod["runtimeClassName"] = "stac-higher-nowhere"
 
 
-#: Pod-template placements no processRuns family has (the kind family has none).
+def _existing_pool_selector_only(pod: dict) -> None:
+    """K-11: the existing pool's node selector without its tolerations."""
+    pod["nodeSelector"] = existing_pool_placement()["node_selector"]
+    pod.pop("tolerations", None)
+
+
+def _existing_pool_plus_a_foreign_toleration(pod: dict) -> None:
+    """K-11: the existing pool's placement and one toleration more."""
+    placement = existing_pool_placement()
+    pod["nodeSelector"] = placement["node_selector"]
+    pod["tolerations"] = [*placement["tolerations"],
+                          {"key": "example.com/elsewhere", "operator": "Exists",
+                           "effect": "NoSchedule"}]
+
+
+#: Pod-template placements no processRuns family has (the kind families: the
+#: default's none, and K-11's existing pool's exactly).
 FOREIGN_PLACEMENTS = (_foreign_selector, _tolerate_everything, _duplicated_toleration,
-                      _unknown_runtime_class)
+                      _unknown_runtime_class, _existing_pool_selector_only,
+                      _existing_pool_plus_a_foreign_toleration)
 
 
 def check_every_built_job_admitted() -> None:

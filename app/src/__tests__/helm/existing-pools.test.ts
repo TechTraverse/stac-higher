@@ -6,7 +6,16 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { parse } from "yaml";
-import { CHART_DIR, VALUES_DIR, helmReady, renderChart, scenario } from "../../../../infra/helm/stac-higher/tests/render.mjs";
+import {
+  CHART_DIR,
+  REPO_DIR,
+  VALUES_DIR,
+  helmReady,
+  loadYamlDir,
+  renderChart,
+  scenario,
+  stripChartMetadata,
+} from "../../../../infra/helm/stac-higher/tests/render.mjs";
 import { hardwareProfileSetSchema } from "@/lib/processes/hardware";
 import { GPU_FAMILY, GPU_PROFILE, POOL, shared } from "./runs-fixtures";
 
@@ -300,5 +309,40 @@ describe.skipIf(!helmReady())("explicit placement: one source, both modes", () =
     expect(pipelineEnv(docs).PROCESS_K8S_ADMISSION).toBe("postgres");
     expect(docs.filter((d) => String(d.apiVersion).startsWith("kueue.x-k8s.io/")).map((d) => d.kind)).toEqual([]);
     for (const p of profilesOf(docs).profiles) expect(p.backend.kubernetes.node_selector, p.id).toEqual({ "example.com/pool": "shared" });
+  });
+});
+
+describe.skipIf(!helmReady())("explicit placement: the kind legs (plan D8)", () => {
+  it("the kind values' existing pool agrees with infra/kueue/kind", () => {
+    const kueueRuns = parse(readFileSync(join(VALUES_DIR, "kind-kueue.yaml"), "utf8")).processRuns;
+    const pgRuns = parse(readFileSync(join(VALUES_DIR, "kind-postgres.yaml"), "utf8")).processRuns;
+    const placement = kueueRuns.families["existing-pool"].placement;
+    expect(pgRuns.families["existing-pool"].placement).toEqual(placement);
+    expect(placement).toEqual({
+      nodeSelector: { "kubernetes.io/os": "linux" },
+      tolerations: [
+        { key: "example.com/shared-pool", operator: "Exists", effect: "NoSchedule" },
+        { key: "example.com/capacity", operator: "Equal", value: "spot", effect: "NoExecute" },
+      ],
+    });
+    const docs = render({}, "kind-kueue");
+    const want = loadYamlDir(join(REPO_DIR, "infra/kueue/kind"));
+    const pick = (all: Doc[], kind: string, name: string) => all.find((d) => d.kind === kind && d.metadata.name === name);
+    // Not the default family: its tolerations are nodeTaints (plan D5), so no kind.json run and no scan is assigned it.
+    expect(stripChartMetadata(flavor(docs, "existing-pool"))).toEqual(pick(want, "ResourceFlavor", "existing-pool"));
+    expect(flavor(docs, "existing-pool").spec).toEqual({
+      nodeLabels: { "kubernetes.io/os": "linux" },
+      nodeTaints: [
+        { key: "example.com/shared-pool", effect: "NoSchedule" },
+        { key: "example.com/capacity", value: "spot", effect: "NoExecute" },
+      ],
+    });
+    const cq = (all: Doc[]) => pick(all, "ClusterQueue", "process-runs").spec.resourceGroups[0].flavors;
+    expect(cq(docs).map((f: any) => f.name)).toEqual(["cpu-default", "existing-pool"]);
+    expect(cq(docs)[1]).toEqual(cq(want)[1]);
+    // No profile maps to it, so every kind.json profile stays on cpu-default (no placement).
+    for (const scen of ["kind-kueue", "kind-postgres"]) {
+      for (const p of profilesOf(render({}, scen)).profiles) expect(p.backend.kubernetes.node_selector, `${scen} ${p.id}`).toEqual({});
+    }
   });
 });

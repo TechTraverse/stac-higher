@@ -9,7 +9,8 @@ as the pipeline's ServiceAccount; the admin kubeconfig is the harness's
 This module: identity and transport (plan Task 5), the run lifecycle (Task 6)
 and the K-5 hand-off items about stopping a run, its log and the Job's
 deletion (infra/kubernetes/README.md, "What a real cluster must prove",
-items 3, 4, 7, 8, 9). K-10: both legs of the kind workflow run it, the
+items 3, 4, 7, 8, 9), and (K-11) a run on a family placed on a node pool
+the chart does not own. K-10: both legs of the kind workflow run it, the
 ``kueue`` leg with Kueue and the ``postgres`` leg on a cluster without it
 (``_kind.ADMISSION``), so nothing here may need Kueue: what does is in
 ``test_integration_kind_kueue.py`` (with admission and network isolation),
@@ -33,10 +34,12 @@ from _kind import MARKER, NAMESPACE, code_spec, kget, kubectl, observe, printing
 from pipeline.process import kubernetes_executor as kx
 from pipeline.process.executor import (
     RESYNC,
+    RUN_ID_LABEL,
     ExecutorUnavailable,
     ExitStatus,
     RunEvent,
     RunHandle,
+    RunRejected,
     oom_error,
 )
 from pipeline.process.kube_api import KubeApiError
@@ -470,6 +473,49 @@ async def test_watch_resumes_after_the_server_closes_it(monkeypatch):
     resourceVersion without raising (K5-R21) and still delivers."""
     monkeypatch.setattr(kx, "WATCH_TIMEOUT_SECONDS", 3)
     await _watch_then_submit(_kind.executor(), pause=8)
+
+
+# -- K-11: a family on a node pool the chart does not own --------------------------
+
+
+def test_a_run_on_an_existing_pool_family_runs():
+    """K-11 (#271, plan D8): a run whose profile carries the kind values'
+    existing-pool family's explicit placement (the node's own label, two
+    tolerations with keys outside stac-higher.io, one Exists without a value)
+    is admitted by the chart's placement policy and runs; its pod carries the
+    placement as given."""
+    placement = _kind.existing_pool_placement()
+    ex = _kind.executor()
+    handle = ex.submit(code_spec("pass", profile=_kind.existing_pool_profile()))
+    with _kind.reaping(ex, handle):
+        seen: list[tuple[str, str | None]] = []
+        state = _kind.wait_state(ex, handle, {"exited", "lost"}, seen=seen)
+        pod_spec = (_kind.pod_of(handle) or {}).get("spec") or {}
+        selector = pod_spec.get("nodeSelector") or {}
+        tolerations = pod_spec.get("tolerations") or []
+        observe("existing-pool-run", seen=seen, node_selector=selector, tolerations=tolerations)
+        assert state.phase == "exited" and state.exit == ExitStatus(0), (state, seen)
+        assert {k: selector.get(k) for k in placement["node_selector"]} == (
+            placement["node_selector"]), selector
+        for want in placement["tolerations"]:
+            assert any(all(t.get(k) == v for k, v in want.items()) for t in tolerations), (
+                want, tolerations)
+
+
+def test_a_run_placed_on_no_family_is_refused_at_submit():
+    """K-11: the existing pool's node selector without its tolerations is no
+    family's placement: the chart's placement policy refuses the Job at
+    create and the run dies naming the rule; nothing is left on the cluster."""
+    placement = _kind.existing_pool_placement()
+    spec = code_spec("pass", profile=_kind.profile_with(
+        node_selector=placement["node_selector"], tolerations=()))
+    ex = _kind.executor()
+    with pytest.raises(RunRejected) as err:
+        ex.submit(spec)
+    observe("existing-pool-selector-only", error=str(err.value))
+    assert _kind.PLACEMENT_RULE in str(err.value), err.value
+    jobs = (kget("jobs", selector=f"{RUN_ID_LABEL}={spec.run_id}") or {}).get("items") or []
+    assert jobs == [], [j["metadata"]["name"] for j in jobs]
 
 
 # -- Pod Security --------------------------------------------------------------
