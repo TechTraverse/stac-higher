@@ -8,47 +8,6 @@ import type { StacItem } from "./types";
  * form never showed, a time range) passes through from the stored item.
  */
 
-// Time: stored RFC 3339 UTC <-> `datetime-local` input value
-
-const pad = (n: number, width = 2) => String(n).padStart(width, "0");
-
-/**
- * The `datetime-local` value (local wall-clock time, no zone) for a stored
- * RFC 3339 instant, at whole-second precision: seconds are shown, any
- * fraction is not. The input cannot hold a fraction, so an untouched field is
- * kept byte-for-byte by the edit merge rather than by round-tripping it.
- * `offsetMinutes` has `Date.getTimezoneOffset()` semantics (UTC minus local);
- * it defaults to the browser's offset at that instant and is injectable so the
- * conversion can be tested under any zone.
- */
-export function utcToLocalInput(iso: string, offsetMinutes?: number): string {
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return "";
-  const offset = offsetMinutes ?? date.getTimezoneOffset();
-  const local = new Date(date.getTime() - offset * 60_000);
-  return (
-    `${pad(local.getUTCFullYear(), 4)}-${pad(local.getUTCMonth() + 1)}-${pad(local.getUTCDate())}` +
-    `T${pad(local.getUTCHours())}:${pad(local.getUTCMinutes())}:${pad(local.getUTCSeconds())}`
-  );
-}
-
-/**
- * The RFC 3339 UTC instant for a `datetime-local` value (`YYYY-MM-DDTHH:mm`,
- * optionally `:ss` and a fraction) read as local wall-clock time. `null` when the
- * value is empty or unparseable. The inverse of {@link utcToLocalInput}.
- */
-export function localInputToUtc(value: string, offsetMinutes?: number): string | null {
-  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?$/.exec(value);
-  if (!m) return null;
-  const [y, mo, d, h, mi, s = "0", frac = "0"] = m.slice(1);
-  const ms = Number(frac.padEnd(3, "0").slice(0, 3));
-  const asUtc = Date.UTC(+y, +mo - 1, +d, +h, +mi, +s, ms);
-  if (Number.isNaN(asUtc)) return null;
-  const offset =
-    offsetMinutes ?? new Date(+y, +mo - 1, +d, +h, +mi, +s, ms).getTimezoneOffset();
-  return new Date(asUtc + offset * 60_000).toISOString();
-}
-
 // Extensions: which properties belong to an extension panel
 
 /** The registry fields the prefix lookup needs (`useExtensions()` rows). */

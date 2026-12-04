@@ -4,7 +4,9 @@
  *
  * The input is defined to hold UTC, not the browser's local time: catalog
  * extents are UTC, and a silent local conversion would shift stored dates.
- * Forms using these helpers must label the field "UTC".
+ * Forms using these helpers must label the field "UTC" and show
+ * {@link formatLocalReading} beneath it (the `LocalTimeHint` component), so
+ * both the collection and item edit forms present times the same way (#263).
  *
  * Seconds and fractions are kept when present (the input shows them when
  * non-zero), so load then save with no edit returns the same instant.
@@ -46,4 +48,36 @@ export function datetimeLocalToRfc3339(value: string | null | undefined): string
   const [, date, hm, sec, frac] = m;
   const out = `${date}T${hm}:${sec ?? "00"}${frac ?? ""}Z`;
   return Number.isNaN(Date.parse(out)) ? null : out;
+}
+
+/**
+ * The same instant as a datetime-local value (taken as UTC), read in the
+ * browser's local time zone, e.g. `5 Mar 2024, 05:34:56 MST`. `null` when the
+ * value is empty or unparseable. Display only. `timeZone` is injectable for
+ * tests (default: the browser's).
+ */
+export function formatLocalReading(
+  value: string | null | undefined,
+  timeZone?: string,
+): string | null {
+  const rfc = datetimeLocalToRfc3339(value);
+  if (!rfc) return null;
+  const date = new Date(rfc);
+  // Fractions are dropped so the reading matches what the input shows.
+  const parts = new Intl.DateTimeFormat("en-US", {
+    day: "numeric",
+    month: "short",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hourCycle: "h23",
+    timeZoneName: "short",
+    timeZone,
+  }).formatToParts(date);
+  const get = (type: string) => parts.find((p) => p.type === type)?.value ?? "";
+  return (
+    `${get("day")} ${get("month")} ${get("year")}, ` +
+    `${get("hour")}:${get("minute")}:${get("second")} ${get("timeZoneName")}`
+  );
 }

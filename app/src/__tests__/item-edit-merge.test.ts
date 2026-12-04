@@ -23,10 +23,8 @@ vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
 import { formToStacItem, loadedAsForm, stacItemToForm } from "@/components/items/ItemForm";
 import {
   extensionPrefix,
-  localInputToUtc,
   reconcileExtensions,
   mergeItemEdit,
-  utcToLocalInput,
 } from "@/lib/stac-api/itemEdit";
 import { itemFormSchema, type ItemFormData } from "@/lib/stac-api/schemas";
 import type { StacItem } from "@/lib/stac-api/types";
@@ -68,32 +66,6 @@ function submit(item: StacItem, edit: (form: ItemFormData) => void = () => {}): 
   return mergeItemEdit({ loaded: loadedAsForm(item, "col"), edited, latest: item });
 }
 
-describe("datetime-local conversion", () => {
-  it("runs in a non-UTC zone", () => {
-    expect(new Date("2024-01-15T12:00:00Z").getTimezoneOffset()).toBe(360);
-  });
-
-  it("is symmetric and keeps seconds", () => {
-    const local = utcToLocalInput("2024-01-15T12:34:56Z");
-    expect(local).toBe("2024-01-15T06:34:56");
-    expect(localInputToUtc(local)).toBe("2024-01-15T12:34:56.000Z");
-  });
-
-  it("honours an injected offset, across a DST boundary", () => {
-    expect(utcToLocalInput("2024-07-01T12:00:00Z", 300)).toBe("2024-07-01T07:00:00");
-    expect(localInputToUtc("2024-07-01T07:00", 300)).toBe("2024-07-01T12:00:00.000Z");
-    // Chicago: CDT (-5) in July, CST (-6) in January
-    expect(utcToLocalInput("2024-07-01T12:00:00Z")).toBe("2024-07-01T07:00:00");
-  });
-
-  it("shows whole seconds only, and rejects junk", () => {
-    expect(utcToLocalInput("2024-01-15T12:00:00.250Z")).toBe("2024-01-15T06:00:00");
-    expect(localInputToUtc("2024-01-15T06:00:00.250")).toBe("2024-01-15T12:00:00.250Z");
-    expect(localInputToUtc("")).toBeNull();
-    expect(localInputToUtc("nope")).toBeNull();
-  });
-});
-
 describe("extensionPrefix", () => {
   it("reads the prefix from the conventional URL layout", () => {
     expect(extensionPrefix(EO)).toBe("eo");
@@ -133,14 +105,14 @@ describe("item edit round trip", () => {
     const item = original();
     item.properties = { datetime: null, start_datetime: "2024-01-01T00:00:00Z", end_datetime: "2024-01-31T00:00:00Z" };
     const saved = submit(item, (f) => (f.datetime = "2024-01-10T08:00:00"));
-    expect(saved.properties.datetime).toBe("2024-01-10T14:00:00.000Z");
+    expect(saved.properties.datetime).toBe("2024-01-10T08:00:00Z");
     expect(saved.properties.start_datetime).toBe("2024-01-01T00:00:00Z");
     expect(saved.properties.end_datetime).toBe("2024-01-31T00:00:00Z");
   });
 
   it("converts an edited local time to UTC", () => {
     const saved = submit(original(), (f) => (f.datetime = "2024-01-15T09:00:00"));
-    expect(saved.properties.datetime).toBe("2024-01-15T15:00:00.000Z");
+    expect(saved.properties.datetime).toBe("2024-01-15T09:00:00Z");
   });
 
   it("seeds panels with their own properties only", () => {
@@ -200,16 +172,16 @@ describe("item edit round trip", () => {
 });
 
 describe("new item", () => {
-  it("builds a UTC datetime from the local input and empty links", () => {
+  it("builds a UTC datetime from the (UTC) input and empty links", () => {
     const form: ItemFormData = {
       id: "n",
-      datetime: "2024-01-15T06:34:56",
+      datetime: "2024-01-15T12:34:56",
       geometry: null,
       properties: [],
       assets: [{ key: "d", asset: { href: "https://x/y", title: "", type: "" } }],
     };
     const item = formToStacItem(form, "col");
-    expect(item.properties.datetime).toBe("2024-01-15T12:34:56.000Z");
+    expect(item.properties.datetime).toBe("2024-01-15T12:34:56Z");
     expect(item.links).toEqual([]);
     expect(item.assets.d).toEqual({ href: "https://x/y" });
   });
@@ -224,7 +196,7 @@ describe("datetime precision", () => {
     const item = original();
     item.properties.datetime = stored;
     const form = stacItemToForm(item);
-    expect(form.datetime).toBe("2024-01-15T06:34:56");
+    expect(form.datetime).toBe("2024-01-15T12:34:56");
     expect(submit(item).properties.datetime).toBe(stored);
   });
 
@@ -444,7 +416,7 @@ describe("generic rows and create mode", () => {
     const built = formToStacItem(
       {
         id: "n",
-        datetime: "2024-01-15T06:34",
+        datetime: "2024-01-15T12:34",
         geometry: null,
         properties: [],
         stac_extensions: [EO],
@@ -452,6 +424,6 @@ describe("generic rows and create mode", () => {
       },
       "col",
     );
-    expect(built.properties).toEqual({ datetime: "2024-01-15T12:34:00.000Z", "eo:cloud_cover": 3 });
+    expect(built.properties).toEqual({ datetime: "2024-01-15T12:34:00Z", "eo:cloud_cover": 3 });
   });
 });
