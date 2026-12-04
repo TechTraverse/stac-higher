@@ -20,7 +20,9 @@ Kueue is one per cluster (R-12): with several kueue-mode releases in it, give
 default); several write `matchExpressions: [{key: kubernetes.io/metadata.name,
 operator: In, values: <sorted, deduplicated>}]`. A kueue-mode release left out
 has every run Job refused at create by its `[suspended]` rule (Kueue never
-suspends it): fail closed. Postgres-mode releases need no entry. Adding a
+suspends it): fail closed. Without `--namespace` it narrows to
+`stac-higher-runs` (the release in namespace `stac-higher`) and says so on
+stderr. Postgres-mode releases need no entry. Adding a
 release means re-running this and re-applying Kueue's manifests.
 
 Webhooks without a namespaceSelector are left alone; each must be on Kueue's
@@ -128,6 +130,10 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--expect")
     args = parser.parse_args(argv[1:])
     namespaces = args.namespaces or [DEFAULT_NAMESPACE]
+    if not args.namespaces:
+        print(f"kueue-narrow-webhooks: no --namespace given, narrowing to the default "
+              f"{DEFAULT_NAMESPACE}; give --namespace once per kueue-mode release's runs "
+              f"namespace for others", file=sys.stderr)
     with open(args.manifests) as handle:
         text, seen = narrow(handle.read(), namespaces)
     if not seen:

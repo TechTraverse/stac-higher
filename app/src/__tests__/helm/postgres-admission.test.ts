@@ -150,13 +150,13 @@ describe.skipIf(!helmReady())("postgres admission: objects", () => {
   });
 
   it("the policies and the Role follow the namespace and the pipeline identity", () => {
-    const docs = render(pg({ processRuns: { namespace: "other-runs" }, identity: { serviceAccounts: { pipeline: "p2" } } }));
+    const docs = render(pg({ processRuns: { namespace: "other-jobs" }, identity: { serviceAccounts: { pipeline: "p2" } } }));
     for (const b of docs.filter((d) => d.kind === "ValidatingAdmissionPolicyBinding")) {
-      expect(b.spec.matchResources.namespaceSelector.matchLabels, b.metadata.name).toEqual({ "kubernetes.io/metadata.name": "other-runs" });
+      expect(b.spec.matchResources.namespaceSelector.matchLabels, b.metadata.name).toEqual({ "kubernetes.io/metadata.name": "other-jobs" });
     }
     const upd = docs.find((d) => d.kind === "ValidatingAdmissionPolicy" && d.metadata.name === "stac-higher-runs-pod-updates");
     expect(upd.spec.matchConditions[0].expression).toBe("request.userInfo.username == 'system:serviceaccount:stac-higher:p2'");
-    expect(docs.find((d) => d.kind === "Role").metadata.namespace).toBe("other-runs");
+    expect(docs.find((d) => d.kind === "Role").metadata.namespace).toBe("other-jobs");
   });
 
   it("names follow the fixture: the same policies as kueue mode", () => {

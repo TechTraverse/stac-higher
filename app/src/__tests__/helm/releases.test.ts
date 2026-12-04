@@ -91,16 +91,35 @@ describe.skipIf(!helmReady())("R-12: names derived from the release namespace", 
   });
 
   it("explicit names still win", () => {
-    const docs = renders(release("second", { processRuns: { namespace: "elsewhere-runs", nodes: { nodeClass: { name: "shared-class" } } } }));
-    expect(names(docs, "Namespace")).toEqual(["elsewhere-runs"]);
-    expect(pipelineEnv(docs).PROCESS_K8S_NAMESPACE).toBe("elsewhere-runs");
+    const docs = renders(release("second", { processRuns: { namespace: "jobs-elsewhere", nodes: { nodeClass: { name: "shared-class" } } } }));
+    expect(names(docs, "Namespace")).toEqual(["jobs-elsewhere"]);
+    expect(pipelineEnv(docs).PROCESS_K8S_NAMESPACE).toBe("jobs-elsewhere");
     expect(names(docs, "NodeClass")).toEqual(["shared-class"]);
     for (const p of ofKind(docs, "NodePool")) expect(p.spec.template.spec.nodeClassRef.name).toBe("shared-class");
     expect(names(docs, "NodePool")).toEqual(["second-runs-cpu-default"]);
     expect(names(docs, "ValidatingAdmissionPolicy")).toEqual(policyNames("second-runs"));
     for (const b of ofKind(docs, "ValidatingAdmissionPolicyBinding")) {
-      expect(b.spec.matchResources.namespaceSelector.matchLabels["kubernetes.io/metadata.name"]).toBe("elsewhere-runs");
+      expect(b.spec.matchResources.namespaceSelector.matchLabels["kubernetes.io/metadata.name"]).toBe("jobs-elsewhere");
     }
+  });
+
+  it("an explicit runs namespace that is another release's is refused", () => {
+    for (const mode of MODES) {
+      fails(
+        release("alpha", withMode({ processRuns: { namespace: "beta-runs" } }, mode)),
+        `processRuns.namespace "beta-runs"`,
+        `"alpha-runs"`,
+        `"stac-higher-runs"`,
+        "another release's derived runs namespace",
+      );
+      for (const ns of ["alpha-runs", "stac-higher-runs", "jobs-alpha"]) {
+        const docs = renders(release("alpha", withMode({ processRuns: { namespace: ns } }, mode)), `${ns} ${mode}`);
+        expect(names(docs, "Namespace")).toEqual([ns]);
+        expect(pipelineEnv(docs).PROCESS_K8S_NAMESPACE).toBe(ns);
+      }
+    }
+    // The legacy release: its own derived runs namespace is stac-higher-runs; another release's is refused.
+    fails(release("stac-higher", { processRuns: { namespace: "second-runs" } }), `processRuns.namespace "second-runs"`);
   });
 
   it("a release namespace that could collide is refused", () => {

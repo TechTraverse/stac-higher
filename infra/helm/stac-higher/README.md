@@ -176,7 +176,7 @@ Rendering fails with a message starting with the offending key path.
 | `demoDestination` | | The demo's destination bucket (R-5's `demo-destination` module); read only by the demo seed Job with `demoSeed.deliver`. |
 | `demoDestination.bucket`, `demoDestination.region`, `demoDestination.credentialsSecretArn` | `""` | Bucket, its region (blank: `aws.region`), and the Secrets Manager entry holding the write-only user's key (JSON `access_key_id`/`secret_access_key`). |
 | `processRuns` | | The process-runs plane (see Process runs). |
-| `processRuns.namespace` | `""` | The runs namespace: the pipeline's `PROCESS_K8S_NAMESPACE`, where the Kubernetes executor creates every run Job and Secret. `""`: `<release namespace>-runs` (`stac-higher-runs` in namespace `stac-higher`). Must differ from the release namespace. |
+| `processRuns.namespace` | `""` | The runs namespace: the pipeline's `PROCESS_K8S_NAMESPACE`, where the Kubernetes executor creates every run Job and Secret. `""`: `<release namespace>-runs` (`stac-higher-runs` in namespace `stac-higher`). Must differ from the release namespace; a value ending in `-runs` must be `<release namespace>-runs` or `stac-higher-runs`. |
 | `processRuns.createNamespace` | `true` | Render the Namespace with Pod Security `restricted`. `false`: the cluster team creates it with K-5's two labels (`pod-security.kubernetes.io/enforce: restricted`, `enforce-version: latest`). |
 | `processRuns.networkMax` | `isolated` | `PROCESS_NETWORK_MAX` (app and pipeline). |
 | `processRuns.credentialGraceSeconds` | `300` | `PROCESS_CREDENTIAL_GRACE_SECONDS` (app and pipeline). |
@@ -522,6 +522,16 @@ spec:
 
 `infra/examples/aws-eks/values.yaml` shows a values file for the placeholder
 AWS deployment.
+
+### Upgrading
+
+A release installed outside namespace `stac-higher` by an earlier chart gets
+its runs namespace and its cluster-scoped objects renamed on upgrade. Drain
+runs first; in kueue mode with the runs namespace kept
+(`processRuns.namespace: stac-higher-runs`), also delete the LocalQueue
+`process-runs` before the upgrade: see "A release installed outside `stac-higher` by an earlier chart" in
+[Several releases in one cluster](#several-releases-in-one-cluster). The
+release in namespace `stac-higher` keeps its names.
 
 ## Images
 
@@ -950,7 +960,10 @@ namespace's objects (LocalQueue `process-runs`, ServiceAccount
 NetworkPolicies, ResourceQuota `stac-higher-runs`) keep their names in every
 release: they never meet another release's. An explicit
 `processRuns.namespace` or `nodes.nodeClass.name` wins, and is the
-operator's to keep unique: the chart cannot see other releases. Because the
+operator's to keep unique: the chart cannot see other releases. The one
+exception it can check: an explicit `processRuns.namespace` ending in
+`-runs` must be the release's own `<N>-runs` or `stac-higher-runs` (Guards).
+Because the
 flavor label's value is the flavor's name, one release's runs never land on
 another release's nodes, though both tolerate the shared runs taint.
 
@@ -963,8 +976,12 @@ namespace and, for a kueue-mode release outside namespace `stac-higher`,
 
 **Guards.** The render refuses a release namespace that contains `-runs-` or
 ends in `-runs` (it could derive another release's names, or be another
-release's runs namespace), and a family name that contains `-runs-` (it could
-equal another release's prefixed name). Every derived name that is a DNS
+release's runs namespace), a family name that contains `-runs-` (it could
+equal another release's prefixed name), and an explicit
+`processRuns.namespace` that ends in `-runs` but is neither `<N>-runs` nor
+`stac-higher-runs` (it would be another release's derived runs namespace;
+`stac-higher-runs` stays allowed so an upgrade can keep an earlier chart's
+name). Every derived name that is a DNS
 label or a label value (the runs namespace, the NodeClass, each NodePool and,
 in kueue mode, the ClusterQueue, the priority classes and each ResourceFlavor)
 must be at most 63 characters, or the render fails naming the object and what

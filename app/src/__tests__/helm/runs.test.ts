@@ -272,10 +272,10 @@ describe.skipIf(!helmReady())("runs plane: namespace and RBAC", () => {
   });
 
   it("names follow the fixture and the values", () => {
-    const docs = render({ processRuns: { namespace: "other-runs" }, identity: { serviceAccounts: { pipeline: "p2" } } });
-    expect(docs.find((d) => d.kind === "Namespace")!.metadata.name).toBe("other-runs");
+    const docs = render({ processRuns: { namespace: "other-jobs" }, identity: { serviceAccounts: { pipeline: "p2" } } });
+    expect(docs.find((d) => d.kind === "Namespace")!.metadata.name).toBe("other-jobs");
     for (const kind of ["ServiceAccount", "Role", "RoleBinding"]) {
-      const runs = docs.filter((d) => d.kind === kind && d.metadata.namespace === "other-runs");
+      const runs = docs.filter((d) => d.kind === kind && d.metadata.namespace === "other-jobs");
       expect(runs.length, kind).toBeGreaterThan(0);
     }
     expect(docs.some((d) => d.metadata.namespace === FIXTURE.namespace)).toBe(false);
