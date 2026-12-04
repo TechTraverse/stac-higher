@@ -203,7 +203,7 @@ tag, `appVersion` = the same.
 | demo seed | Job, **off by default** | `pipeline.demo seed / goes-seed / images-seed` against the deployed stack (§8, R-9) |
 | ingress | Ingress per public host | className, annotations and hosts from values; nothing AWS-specific in templates |
 | runs namespace | Namespace `stac-higher-runs`, default-deny NetworkPolicies, LocalQueue | §6.5 |
-| cluster objects | toggle `processRuns.clusterObjects` | ResourceFlavor `cpu-default`, ClusterQueue `process-runs`, WorkloadPriorityClasses, Auto Mode NodePool for runs, ValidatingAdmissionPolicy (label-less Jobs) — reuse #14 (K-6) manifests, do not re-author (R-8 adds the Auto Mode NodeClass and derives flavors, quotas, NodePools and the profiles' `backend.kubernetes` from one `processRuns.families` block: `docs/superpowers/plans/2026-11-26-r8-chart-process-runs.md`) |
+| cluster objects | toggle `processRuns.clusterObjects` | ResourceFlavor `cpu-default`, ClusterQueue `process-runs`, WorkloadPriorityClasses, Auto Mode NodePool for runs, ValidatingAdmissionPolicy (label-less Jobs) — reuse #14 (K-6) manifests, do not re-author (R-8 adds the Auto Mode NodeClass and derives flavors, quotas, NodePools and the profiles' `backend.kubernetes` from one `processRuns.families` block: `docs/superpowers/plans/2026-11-26-r8-chart-process-runs.md`). A family may instead name an existing node pool the chart does not own (`processRuns.families.<name>.placement`: a node selector and tolerations used verbatim, K-11), in which case the chart renders no NodePool (`docs/superpowers/plans/2026-12-04-k11-existing-node-pools.md`) |
 | observability | `ServiceMonitor`s, toggle | pipeline `/metrics`, eoapi's |
 
 **Delivery mechanics must work under both `helm upgrade --install` from CI

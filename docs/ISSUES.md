@@ -1136,7 +1136,8 @@ Kubernetes. What Kueue gives and this mode does not:
   together admit runs asking for 32 CPUs. A family's explicit `capacity`
   applies to each of its profiles, so it cannot express a shared bound
   either; it is the operator's statement of what the family's node pool
-  can hold, and the chart checks it against nothing (on nodes the chart
+  can hold (required for a family with `placement`, on a node pool the
+  chart does not own, I-198), and the chart checks it against nothing (on nodes the chart
   does not render, not even one run's fit to the family quota). What runs
   past the family quota is bounded by the nodes: such pods read *waiting
   for a node* until the node pool grows, or the bounded wait below.
@@ -1185,6 +1186,44 @@ Kubernetes. What Kueue gives and this mode does not:
 - Tracked in: spec §7.5; the chart README "Process runs";
   `services/pipeline/src/pipeline/process/kubernetes_executor.py`.
 - Found in: K-10 (2026-12-04).
+
+### I-198 · Runs on a node pool the chart does not own 🟡
+A `processRuns` family may name a node pool the chart does not own
+(`families.<name>.placement`: a node selector and tolerations used
+verbatim, K-11; chart README "Two ways to place a family"). What then rests
+with the pool's owner, not the chart:
+- **Nothing about the pool is checked.** The chart cannot see the cluster:
+  not that any node carries the selector's labels, not that the taints match
+  the tolerations, not how many runs the pool holds. A placement that matches
+  no node (a typo, a label the pool lacks) leaves every run of the family
+  pending. In postgres mode each such run reads *waiting for a node*, is
+  `lost` 300 s after its Job's creation and requeued, every pass (I-175,
+  I-197); in kueue mode `waitForPodsReady` evicts it after 10 minutes and
+  Kueue deactivates it after three requeues (I-92).
+- **Node settings are the owner's.** The pool's kubelet `podPidsLimit`
+  (I-180) and its NetworkPolicy enforcement mode, which decides the start
+  window (I-188), are set by whoever owns its node class or launch template.
+- **Sharing nodes with the app and the pipeline.** When the pool also runs
+  the platform's own pods, nothing separates untrusted run code from them
+  but the container boundary: a container escape from a run reaches what
+  those pods hold on that node, the pipeline's identity among them (I-184).
+  Dedicated runs nodes (the derived placement, with the runs taint no
+  platform pod tolerates) keep that boundary.
+- **Spot interruption.** On a Spot pool an interruption under a run gives
+  its pod the `DisruptionTarget` condition; the Job's `podFailurePolicy`
+  fails it as a disruption, the executor reads `lost` ("the run's pod was
+  disrupted"), and the run is requeued without spending an attempt and
+  restarts from the beginning (the kueue leg's
+  `test_an_evicted_pod_is_lost_not_failed` pins the mapping). Repeated
+  interruptions loop the run (I-175). The pipeline itself, on the same Spot
+  pool, is restarted by its Deployment; runs in flight continue as Jobs and
+  are reconciled when it returns.
+- **The ResourceQuota is the only cluster-side bound in postgres mode.**
+  The chart renders no NodePool, so no NodePool limit applies; the family's
+  `capacity` (required with `placement` in this mode) sizes the runs
+  namespace's ResourceQuota (I-197).
+- Tracked in: the chart README "Process runs"; spec §7.3.
+- Found in: K-11 (2026-12-04).
 
 ## Ingest window + retention cap (W queue, 2026-09-02)
 
@@ -2619,7 +2658,12 @@ addresses are in `scannerEgressExcept`, I-193); the CNI closes the start window 
 the flavor's label and toleration injected (I-195); the NodePool headroom is
 enough when the quota is full; the placement policy admits every Job the
 executor builds and refuses one with another family's or a hand-made
-placement. The R-11 issue carries the ordered list.
+placement. The R-11 issue carries the ordered list. For a family with an
+explicit `placement` (K-11, I-198), both kind legs run a run of a
+non-default such family (the kind values' `existing-pool`) on a real API
+server and, in kueue mode, Kueue assigns it that family's flavor; the
+default family's explicit placement on a tainted pool, scans included, is
+proven only on the first deployment (GitHub #275).
 
 Tracked in: GitHub #147.
 
@@ -2695,7 +2739,13 @@ exists: the scan Job carries `PROCESS_K8S_SCAN_PLACEMENT` itself, which the
 chart renders from `processRuns.defaultFamily`, and the placement policy
 refuses a scan without one family's placement. A hand-set placement that
 names no family's nodes is refused at create; one that names a family whose
-nodes cannot run scans leaves them waiting for a node.
+nodes cannot run scans leaves them waiting for a node. A family with an
+explicit `placement` (K-11, I-198) follows the same rule: the default
+family's flavor carries its tolerations and Kueue injects them into a scan;
+any other such family's tolerations are its flavor's `nodeTaints`, so a scan
+never spills onto it, unless none of its tolerations has the effect
+`NoSchedule` or `NoExecute` (Kueue ignores `PreferNoSchedule` taints when it
+assigns a flavor).
 
 ### I-196 · What the `isolated` level still allows 🟡
 

@@ -469,6 +469,24 @@ respect:
 
 Tracked as I-92.
 
+**Node pools the chart does not own (K-11).** A family may name an
+existing pool instead of the chart's own: `processRuns.families.<name>.placement`,
+a node selector and tolerations copied verbatim into every mapped profile's
+`backend.kubernetes` in place of the derived `stac-higher.io/flavor` label
+and `stac-higher.io/runs` taint. The chart then renders no NodePool (an
+explicit family requires `processRuns.nodes.enabled: false` or
+`clusterObjects: false`), so the family's quota and the pool's size are
+linked only by the operator: in kueue mode the quota is still the flavor's
+nominal quota and should not exceed what the pool can hold; in postgres
+mode (§7.5) the family states `capacity`, how many runs of each of its
+profiles the pool holds, and the quota is not read. The same family block
+still yields the flavor (its `nodeLabels` are the selector), the placement
+policy's entry, the scan placement and the ResourceQuota. A family is
+placed one way or the other, never both, and the families' placements must
+differ. What rests with the pool's owner (labels and taints actually
+present, size, `podPidsLimit`, NetworkPolicy enforcement, sharing nodes
+with the platform's pods, Spot interruptions) is I-198.
+
 ### 7.4 Per-group quotas (deferred, designed for)
 
 Processes are group-owned; Kueue's natural mapping is one ClusterQueue per
@@ -537,7 +555,11 @@ Kubernetes too. Any value other than `kueue` or `postgres` fails startup.
   admission (I-195). Here it carries `PROCESS_K8S_SCAN_PLACEMENT`, a JSON
   object with `backend.kubernetes`' `node_selector`, `tolerations` and
   `runtime_class`, which the chart renders from the default family. Setting
-  it in kueue mode fails startup.
+  it in kueue mode fails startup. With an explicit default family (K-11,
+  §7.3) it is that family's placement as given; in kueue mode the default
+  flavor carries the family's tolerations so Kueue injects them, and any
+  other explicit family's tolerations are its flavor's `nodeTaints`, so a
+  scan is never assigned it.
 - **Admission policies.** `infra/kubernetes/postgres-admission/admission-policy.yaml`
   holds the same three policies and bindings as
   `infra/kueue/common/admission-policy.yaml`, without the four rules that
@@ -612,6 +634,13 @@ drain first (wait until no run is `running`).
   the node has (waiting for a node, then `lost` with the scheduler's words,
   then its Job deleted by `discard_lost`), a run past the ResourceQuota (no
   pod, `lost`), and a cancel of a run that never started (its Job deleted).
+  **K-11:** both legs' values carry a second family, `existing-pool`, with
+  an explicit placement (the kind node's `kubernetes.io/os` label and
+  tolerations of two `example.com` taints no node has) that no profile maps
+  to. Both legs run a run of it and refuse its selector without its
+  tolerations at submit; in the kueue leg Kueue assigns that run the
+  family's own flavor (`infra/kueue/kind/`), whose `nodeTaints` keep every
+  `kind.json` run off it.
 - **Linux dev with a GPU**: NVIDIA's `nvkind` (kind + CDI) works;
   `k3d` needs a custom CUDA-enabled K3s image and `runtimeClassName:
   nvidia` (the profile's `runtime_class` field exists for this). Neither
