@@ -152,11 +152,15 @@ class GcRepo(abc.ABC):
         """Stamp ``collected_at`` (and clear any prior error)."""
 
     @abc.abstractmethod
-    async def supersede_mark(self, mark_id: str, note: str) -> None:
+    async def supersede_mark(
+        self, mark_id: str, note: str, collection_id: str, item_id: str
+    ) -> bool:
         """Close an open mark WITHOUT deleting any bytes (``collected_at =
-        now()``, ``error = note``): its catalog item exists again, so the
-        mark no longer describes bytes that are meant to go (#223). A later
-        delete of the item writes a fresh mark with a full grace period."""
+        now()``, ``error = note``) — but ONLY if the catalog item still exists,
+        decided in the same statement as the close. Returns False (mark left
+        open, to be collected normally) when the item is gone, which closes
+        the race with a concurrent retention delete (#223). A later delete of
+        the item writes a fresh mark with a full grace period."""
 
     @abc.abstractmethod
     async def record_collect_error(self, mark_id: str, error: str) -> None:
@@ -330,11 +334,17 @@ class PgGcRepo(GcRepo):
             )
             await conn.commit()
 
-    async def supersede_mark(self, mark_id: str, note: str) -> None:  # pragma: no cover
+    async def supersede_mark(  # pragma: no cover
+        self, mark_id: str, note: str, collection_id: str, item_id: str
+    ) -> bool:
         async with await self._connect() as conn:
-            await conn.execute(
+            cur = await conn.execute(
                 "UPDATE stac_higher.asset_gc SET collected_at = now(), error = %s"
-                " WHERE id = %s AND collected_at IS NULL",
-                (note, mark_id),
+                " WHERE id = %s AND collected_at IS NULL"
+                "   AND EXISTS (SELECT 1 FROM pgstac.items"
+                "                WHERE id = %s AND collection = %s)",
+                (note, mark_id, item_id, collection_id),
             )
+            closed = (cur.rowcount or 0) > 0
             await conn.commit()
+            return closed

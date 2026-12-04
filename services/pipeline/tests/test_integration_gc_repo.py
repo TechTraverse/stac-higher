@@ -113,7 +113,9 @@ async def test_supersede_closes_the_mark_without_blocking_a_fresh_one(repo, seed
     finalize = PgFinalizeRepo(DATABASE_URL)
     assert await finalize.has_open_gc_mark(prefix) is True  # blocks push finalize
 
-    await repo.supersede_mark(mark.id, "superseded: catalog item still exists")
+    await repo.supersede_mark(
+        mark.id, "superseded: catalog item still exists", coll, item
+    )
     cur = await conn.execute(
         "SELECT collected_at IS NOT NULL, error FROM stac_higher.asset_gc WHERE id = %s",
         (mark.id,),
@@ -123,3 +125,23 @@ async def test_supersede_closes_the_mark_without_blocking_a_fresh_one(repo, seed
     assert all(m.id != mark.id for m in await repo.list_due_marks(500))
     # the open-key index only covers OPEN rows: a later delete gets a fresh mark
     assert await repo.mark_asset_prefix(prefix, coll, item, "retention", 7) is True
+
+
+async def test_supersede_refuses_to_close_when_the_item_is_gone(repo, seeded):
+    conn, coll, item = seeded
+    prefix = f"assets/{coll}/{item}/"
+    assert await repo.mark_asset_prefix(prefix, coll, item, "retention", 0) is True
+    mark = next(m for m in await repo.list_due_marks(500) if m.object_key == prefix)
+
+    # item present -> closed
+    assert await repo.supersede_mark(mark.id, "superseded: test", coll, item) is True
+
+    # a fresh mark, then the item goes: the atomic close must refuse
+    assert await repo.mark_asset_prefix(prefix, coll, item, "retention", 0) is True
+    mark2 = next(m for m in await repo.list_due_marks(500) if m.object_key == prefix)
+    assert await repo.delete_item(item, coll) is True
+    assert await repo.supersede_mark(mark2.id, "superseded: test", coll, item) is False
+    cur = await conn.execute(
+        "SELECT collected_at IS NULL FROM stac_higher.asset_gc WHERE id = %s", (mark2.id,)
+    )
+    assert (await cur.fetchone())[0] is True  # still open, collected normally

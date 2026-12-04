@@ -131,7 +131,8 @@ the `retention_gc` job then raises so the run shows as failed. The collector
 never deletes bytes from under a live catalog item: a due mark whose item
 exists is **superseded** (closed with `error = 'superseded: catalog item still
 exists'`, no bytes deleted, warning log, `pipeline_gc_marks_superseded_total`;
-only once it is ten minutes overdue). This is expected, not a failure, and
+only once it is ten minutes overdue, and only if the item still exists at
+the moment of the close). This is expected, not a failure, and
 `asset_collect` does not raise for it; the retention sweep re-marks before
 every delete attempt, so the item's eventual delete gets a fresh mark and a
 full grace period. A failed catalog check is an error (error log,

@@ -90,8 +90,18 @@ mark is involved.
   protected and the stale mark stops blocking push finalize. Because the
   open-key unique index covers only open rows, a later delete of the item
   writes a fresh mark with a full grace period; the retention sweep also
-  re-marks before every delete attempt, so a delete that failed and later
-  succeeds ends with a mark too. Still imperfect: a failed-then-successful
-  delete whose old mark is still open (not yet ten minutes overdue) reuses
-  that mark and so loses part of its grace; the ten-minute floor is also the
-  only protection against the mark-to-delete race for grace 0.
+  re-marks before every delete attempt AND again after a successful delete,
+  and the close itself is one atomic statement that only succeeds while the
+  item still exists in `pgstac.items` (an item deleted meanwhile leaves the
+  mark open to be collected normally). Together these close the race with a
+  concurrent retention delete: a mark closed in the window is replaced by the
+  post-delete re-mark. Still imperfect: (1) a failed-then-successful delete
+  whose old mark is still open reuses that mark and so loses part of its
+  grace; (2) the ten-minute floor is the protection against the mark-to-delete
+  race for grace 0; (3) a collector UPDATE whose snapshot predates a delete
+  commit and that closes the mark only after the post-delete re-mark was
+  deduplicated into it is theoretically possible within one statement's
+  window; (4) with grace 0 and a persistently failing delete, a superseded
+  row and a warning are created every 10-15 minutes (the failing delete itself
+  errors every tick); (5) the app's post-delete mark has no re-mark and is
+  swallowed by a still-open mark in the same narrow window.

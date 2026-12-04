@@ -72,10 +72,7 @@ async def retention_tick(repo: GcRepo, *, batch_limit: int) -> RetentionTickResu
         except Exception:  # one collection's failure must not stop the others
             failures += 1
             GC_FAILURES.labels(stage="list_expired").inc()
-            logger.exception(
-                "retention sweep could not list expired items; collection skipped",
-                extra={"collection_id": c.collection_id},
-            )
+            # Already logged once, with identifiers, by the repo.
             continue
         for item_id in items:
             # Mark BEFORE delete — see module docstring. (The repository's
@@ -96,13 +93,22 @@ async def retention_tick(repo: GcRepo, *, batch_limit: int) -> RetentionTickResu
                 # the next tick retries this delete.
                 failures += 1
                 GC_FAILURES.labels(stage="delete_item").inc()
-                logger.exception(
-                    "retention sweep could not delete a catalog item",
-                    extra={"collection_id": c.collection_id, "item_id": item_id},
-                )
+                # Already logged once, with identifiers, by the repo.
                 continue
             if deleted:
                 expired += 1
+                # A collector running concurrently may have superseded this
+                # item's mark between our mark and this delete (it saw the
+                # item still present). Re-mark now that the delete has
+                # committed; idempotent when the mark is still open (#223).
+                if await repo.mark_asset_prefix(
+                    item_prefix(c.collection_id, item_id),
+                    c.collection_id,
+                    item_id,
+                    reason,
+                    c.gc_grace_days,
+                ):
+                    marks += 1
     return RetentionTickResult(
         collections=collections,
         expired_items=expired,
@@ -148,7 +154,12 @@ async def collect_tick(
                 GC_FAILURES.labels(stage="collect").inc()
                 logger.exception(
                     "asset collect could not check the catalog; mark stays open",
-                    extra={"mark_id": mark.id, "object_key": mark.object_key},
+                    extra={
+                        "mark_id": mark.id,
+                        "object_key": mark.object_key,
+                        "collection_id": mark.collection_id,
+                        "item_id": mark.item_id,
+                    },
                 )
                 try:
                     await repo.record_collect_error(mark.id, f"item check failed: {exc}")
@@ -161,6 +172,14 @@ async def collect_tick(
             if present:
                 if mark.overdue_seconds < GC_SUPERSEDE_MIN_OVERDUE_SECONDS:
                     continue
+                closed = await repo.supersede_mark(
+                    mark.id, SUPERSEDED_NOTE, mark.collection_id, mark.item_id
+                )
+                if not closed:
+                    # The item vanished between the check and the close (a
+                    # concurrent retention delete): the mark stays open and is
+                    # collected normally on the next tick.
+                    continue
                 superseded += 1
                 GC_MARKS_SUPERSEDED.inc()
                 logger.warning(
@@ -172,7 +191,6 @@ async def collect_tick(
                         "item_id": mark.item_id,
                     },
                 )
-                await repo.supersede_mark(mark.id, SUPERSEDED_NOTE)
                 continue
         try:
             deleted += await asyncio.to_thread(delete_under_prefix, mark.object_key)

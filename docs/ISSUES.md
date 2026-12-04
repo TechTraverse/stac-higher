@@ -370,7 +370,12 @@ Accepted M2-F simplifications (ADR 0011 "Consequences"):
   absorbs the new mark via the open-key index, so that delete gets only the
   remainder of the old grace; and an id re-created and re-deleted entirely
   between collector ticks is handled the same way. Supersedes are counted in
-  `pipeline_gc_marks_superseded_total`.
+  `pipeline_gc_marks_superseded_total`. The supersede is one atomic statement
+  guarded by item existence, and the sweep re-marks after a successful delete;
+  residual: the app's BFF delete mark has no such re-mark, so in a one-statement
+  window it can be swallowed by an open mark that is then superseded, and a
+  persistently failing delete with grace 0 produces a closed row + warning
+  every 10-15 minutes.
 - **Retention keys on `pgstac.items.datetime`** (observation time). Items
   without a usable datetime never age out; ingest-time-based retention would
   need a per-item ingest timestamp the catalog does not carry today.
