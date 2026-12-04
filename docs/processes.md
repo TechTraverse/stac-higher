@@ -56,7 +56,10 @@ code:
 - ***Waiting for capacity*** means the deployment's quota (or, without
   Kueue, the profile's limit) is full **or** a node is being started for
   your run (minutes for a GPU node). The tooltip carries the cluster's own
-  words.
+  words. Without Kueue the wait for a node is bounded: a run whose pod has
+  not started five minutes after it was submitted goes back to the queue,
+  spends no attempt, and is submitted again (a slow GPU node usually takes
+  it on that second try).
 - **Preemption** (with Kueue only; without it there is none and test runs
   wait their turn). A test run (*interactive*) may preempt a triggered run when
   the quota is full. The preempted run goes back to waiting, spends no

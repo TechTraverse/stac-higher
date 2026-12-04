@@ -165,7 +165,7 @@ Rendering fails with a message starting with the offending key path.
 | `processRuns.networkMax` | `isolated` | `PROCESS_NETWORK_MAX` (app and pipeline). |
 | `processRuns.credentialGraceSeconds` | `300` | `PROCESS_CREDENTIAL_GRACE_SECONDS` (app and pipeline). |
 | `processRuns.extractMaxRunning` | `4` | Integer >= 1; `PROCESS_EXTRACT_MAX_RUNNING` (pipeline): how many extractor runs on the default profile, which are exempt from its capacity, may run at once (K-4). |
-| `processRuns.admission` | `kueue` | Who admits process runs: `kueue` (Kueue's ClusterQueue quota) or `postgres` (the pipeline's claim, against each profile's `backend.kubernetes.capacity`; no Kueue object is rendered). The pipeline's `PROCESS_K8S_ADMISSION`; see Process runs, "Admission mode". |
+| `processRuns.admission` | `kueue` | Who admits process runs: `kueue` (Kueue's ClusterQueue quota) or `postgres` (the pipeline's claim, against each profile's `backend.kubernetes.capacity`; no Kueue object is rendered, and a ResourceQuota on the runs namespace is). The pipeline's `PROCESS_K8S_ADMISSION`; see Process runs, "Admission mode". |
 | `processRuns.clusterObjects` | `true` | Render the cluster-scoped objects: WorkloadPriorityClasses, the four admission policies and bindings, ResourceFlavors, the ClusterQueue and (with `nodes.enabled`) the NodeClass and NodePools; in postgres admission mode no Kueue kind among them. `false`: a cluster team owns them. |
 | `processRuns.defaultFamily` | `cpu-default` | The family of every CPU profile not in `profileFamilies`, and of image scans. Must be an enabled CPU family. |
 | `processRuns.profileFamilies` | `{}` | Hardware-profile id to family name. Required for every GPU profile. |
@@ -575,12 +575,18 @@ chart sets the pipeline's `PROCESS_K8S_ADMISSION` from it (a
   renders no `kueue.x-k8s.io` object: no LocalQueue, priority classes,
   ResourceFlavors or ClusterQueue. The admission policies are K-10's variant
   (no `[queue-label]`, `[priority-class]`, `[kueue-keys]` or `[suspended]`;
-  `[no-kueue-keys]` refuses any label or annotation in Kueue's domains), and
-  the Role has no Kueue grant. There are **no priorities and no
+  `[no-kueue-keys]` refuses any label or annotation in Kueue's domains and
+  `[not-suspended]` any Job that arrives suspended, such as one a Kueue
+  with `manageJobsWithoutQueueName: true` suspends), and the Role has no
+  Kueue grant. Both modes' policies carry `[single-pod]` (one pod, run
+  once). There are **no priorities and no
   preemption**: runs are admitted oldest first within each profile's
   capacity, so an interactive run waits behind older triggered ones. A pipeline in one mode
   against policies rendered for the other has its first run refused at
-  create, naming the rule (`[queue-label]` or `[no-kueue-keys]`).
+  create, naming the rule (`[queue-label]` or `[no-kueue-keys]`). A run
+  whose pod has not started 300 s after its Job was created (no node for
+  it, or no pod at all) is requeued without spending an attempt and its Job
+  deleted (spec §7.5; `docs/ISSUES.md` I-175, I-197).
 
 **Capacity (postgres mode).** The chart writes each profile's
 `backend.kubernetes.capacity`, the number of runs of that profile the claim
@@ -591,12 +597,37 @@ quota.gpus / gpu_count.max))`, the GPU term only for a GPU profile: that
 many runs at the profile's maximum size fit the quota. The default
 `cpu-default` quota (16 CPU, 64 Gi) gives `standard` (4 CPU, 16 GiB) 4 and
 `cpu-large` (8 CPU, 32 GiB) 2. Each profile of a family gets its own count,
-so their sum can exceed the quota; the excess waits for a node, bounded by
-the NodePool limits. A derivation of 0 fails the render naming the family,
-the profile and `capacity`. In kueue mode no `capacity` is written and an
+so their sum can exceed the quota; the runs namespace's ResourceQuota
+(below) refuses the pods past it. A derivation of 0 fails the render naming
+the family, the profile and `capacity`. A family with an explicit
+`capacity` still needs a `quota` that holds that many runs at its
+profiles' maximum size, since the ResourceQuota is built from it. In kueue
+mode no `capacity` is written and an
 explicit one is refused (Kueue's quota admits runs, so it would be
 ignored). A profile document that carries `backend.kubernetes` must include
-the derived `capacity` in postgres mode, as the equality rule below says.
+the derived `capacity`, and no `queue`, in postgres mode, as the equality
+rule below says (the derived block has no `queue` in this mode: run Jobs
+name no LocalQueue). The pipeline parses `backend.kubernetes.capacity` with
+the rest of the profile file in either mode: a malformed value (0, a
+fraction, a string) makes the whole file unusable, as a malformed
+`backend.docker.capacity` does, and runs requeue as infrastructure until it
+is fixed.
+
+**ResourceQuota (postgres mode).** The chart renders a ResourceQuota
+`stac-higher-runs` in `processRuns.namespace` (namespaced, so also with
+`clusterObjects: false`): `requests.cpu` = `limits.cpu` and
+`requests.memory` = `limits.memory` = the enabled families' `quota` summed,
+plus the image scans' headroom (`IMAGE_SCAN_CONCURRENCY` from `pipeline.env`,
+else the pipeline's default 1, × 1 CPU and the image policy's
+`scan_limits.memory_mb`), plus the exempt extractors' headroom
+(`processRuns.extractMaxRunning` × the `standard` profile's `cpu.max` and
+`memory_mb.max`); and one `requests.<gpuResource>` per GPU resource, the sum
+of its families' `quota.gpus`. On the defaults: 33 CPUs and 135 168 Mi
+(16 + 1 + 4 × 4 CPUs; 64 Gi + 4 096 Mi + 4 × 16 384 Mi). It is the
+cluster-side bound on what the pipeline identity can have running in the
+namespace (`docs/ISSUES.md` I-184, I-197); a run pod past it is refused, and
+the run is requeued after the 300 s wait above. None is rendered in kueue
+mode.
 
 **Cluster-scoped objects in postgres mode.** Without Kueue, the runs
 namespace still depends on cluster-scoped objects: the three admission

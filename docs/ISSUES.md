@@ -1135,20 +1135,46 @@ Kubernetes. What Kueue gives and this mode does not:
   default 16-CPU `cpu-default` quota, `standard` (4) and `cpu-large` (2)
   together admit runs asking for 32 CPUs. A family's explicit `capacity`
   applies to each of its profiles, so it cannot express a shared bound
-  either. The excess pods read *Waiting for capacity* ("waiting for a node")
-  and are bounded by the NodePool limits (spec §7.3).
-- **Nothing on the cluster bounds the number of run Jobs.** Kueue's
-  ClusterQueue quota held every queue-labelled Job; here the capacity is
-  enforced by the pipeline alone, and the chart renders no ResourceQuota on
-  the runs namespace. A compromised pipeline identity (I-184), or a second
-  pipeline on another database, can create run Jobs until the NodePool
-  limits stop their pods from scheduling.
-- **No `waitForPodsReady`.** A pod that never schedules (no node for its
-  selector, an instance shortage) holds its profile's slot and reads
-  *Waiting for capacity* until the credential requeue (spec §5.4) resubmits
-  it, once per promised wait, or for good where runs carry no expiring
-  credentials; Kueue evicts such a run after 10 minutes and deactivates it
-  after three requeues (I-92).
+  either, and the family's `quota` still feeds the ResourceQuota below, so
+  it must hold `capacity` runs at the profile's maximum size. The excess
+  is bounded by the ResourceQuota, not by the nodes: a pod past it is
+  refused, its run is `lost` after 300 s and requeued (next bullet).
+- **Exempt runs sit outside per-profile capacity.** Extractor runs on the
+  default profile are admitted against `PROCESS_EXTRACT_MAX_RUNNING`
+  (`processRuns.extractMaxRunning`, default 4), not `standard`'s capacity,
+  and image scans against `IMAGE_SCAN_CONCURRENCY` (default 1), with the
+  default family's placement. So what the pipeline admits on the default
+  family at once is at most each of its profiles' capacity × that
+  profile's maxima, plus `extractMaxRunning` × `standard`'s maxima, plus
+  the scan concurrency × (1 CPU, `scan_limits.memory_mb`): on the chart's
+  defaults 4 × 4 + 2 × 8 + 4 × 4 + 1 = 49 CPUs against a 16-CPU family
+  quota. The ResourceQuota holds the family's quota plus exactly the scan
+  and extractor headroom (33 CPUs there) and refuses the pods past that;
+  it reserves nothing, so profile runs past the family quota (previous
+  bullet) can take the headroom first.
+- **The cluster-side bound is a ResourceQuota, not the nodes.** Kueue's
+  ClusterQueue quota held every queue-labelled Job; here the chart renders
+  a ResourceQuota `stac-higher-runs` on the runs namespace (every enabled
+  family's quota plus the scan and extractor headroom, spec §7.5), which
+  bounds the requests of the pods the pipeline identity (I-184), or a
+  second pipeline on another database, can have there at once. With
+  `processRuns.nodes.enabled: false` the chart renders no NodePool, so no
+  chart NodePool limit applies; the ResourceQuota is the bound. It does not
+  count Jobs: a Job whose pod it refuses stays without a pod.
+- **A bounded wait for a node, instead of `waitForPodsReady`.** A Job with
+  no started pod 300 s after its creation (no node for its selector, an
+  instance shortage, a pod refused by the ResourceQuota) is `lost` with the
+  reason, deleted, and its run requeued without spending an attempt (spec
+  §7.5). A run that never gets a node therefore loops, resubmitted every
+  pass with a WARNING, as I-175 describes; Kueue evicts such a run after 10
+  minutes and deactivates it after three requeues (I-92). A GPU node whose
+  cold start takes longer than 300 s requeues the run once; the
+  resubmission usually lands on the node the first attempt caused to be
+  provisioned.
+- **A Job suspended by something else** (Kueue installed with
+  `manageJobsWithoutQueueName: true`, or another controller) is refused at
+  create by `[not-suspended]`; one suspended later is a dead run naming the
+  likely cause.
 - **A hand-written profile file** whose `backend.kubernetes` has no
   `capacity` admits that profile unbounded in this mode, as
   `docker.capacity: null` does on Docker; the chart always writes one.
@@ -1584,7 +1610,12 @@ K-5's evicted pod), every time. Something that keeps deleting run
 containers therefore loops the run at 60 s spacing with a WARNING each time
 (`process run lost by the executor`) instead of exhausting its budget.
 On Kubernetes the same holds for a node that keeps refusing the run's pod
-(a pod `Failed` with a `status.reason` and no terminated container).
+(a pod `Failed` with a `status.reason` and no terminated container), and,
+with `PROCESS_K8S_ADMISSION=postgres` (K-10), for a run that never gets a
+node or a pod: its Job is `lost` 300 s after creation with no started pod
+(spec §7.5), deleted, and the run is resubmitted, every time, for a profile
+whose placement no node matches, a pod larger than any node, or a pod past
+the runs namespace's ResourceQuota.
 - Tracked in: `services/pipeline/src/pipeline/process/reconcile.py` (`_requeue_lost`).
 - Found in: K-4 (2026-11-25).
 
@@ -1705,15 +1736,19 @@ Two pipelines with different `PROCESS_EXECUTOR` values on one database are
 not supported either: each reaper removes the other backend's runs, whose
 recorded handle never matches what it launched.
 Switching `PROCESS_K8S_ADMISSION` (K-10) on Kubernetes strands runs the
-same way, though the backend stays `kubernetes`: a run submitted in kueue
+same way, though the backend stays `kubernetes`. A run submitted in kueue
 mode and still suspended when the pipeline restarts in postgres mode has a
-Job only Kueue would unsuspend, and the executor, which no longer reads
-Workloads, reports it as waiting for capacity until the credential requeue
-(spec §5.4) cancels and resubmits it, or for good where the run carries no
-expiring credentials; a cluster switched to the postgres
-admission policy refuses the old mode's Jobs at create (`[no-kueue-keys]`),
-and the reverse (`[queue-label]`). Drain first, and switch the cluster's
-objects and the pipeline together.
+Job only Kueue would unsuspend; its row is still `status = 'running'` with
+`executor_backend` set, which is what the postgres-mode claim counts as
+admitted, so until the Reconciler reads it (a dead run: the executor reads
+a suspended Job in this mode as suspended by something else, an attempt
+spent) it holds its profile's slot, and enough of them hold a whole
+profile. A cluster switched to the postgres admission policy refuses the
+old mode's Jobs at create (`[no-kueue-keys]`), and the reverse
+(`[queue-label]`). Drain first: stop triggers, wait until no run is
+`running` (`SELECT count(*) FROM stac_higher.process_runs WHERE status =
+'running' AND executor_backend IS NOT NULL` returns 0), then switch the
+cluster's objects and the pipeline together.
 - Tracked in: `services/pipeline/src/pipeline/process/reconcile.py`, `docs/processes.md`, the chart README.
 - Found in: K-5 (2026-11-26).
 
@@ -1782,7 +1817,9 @@ requests differ from their limits (Kueue counts requests), a Job or pod
 without `activeDeadlineSeconds` or beyond the platform's maximum timeout (pod
 86 400 s, Job 87 000 s), a termination grace above 30 s, a volume that is not
 a memory-backed, sized `emptyDir` (node disk), probes and lifecycle hooks (a
-kubelet request from the node, outside NetworkPolicy), and any Job with an
+kubelet request from the node, outside NetworkPolicy), any Job that is not
+one pod run once (`[single-pod]`: `parallelism` 1, `completions` 1,
+`backoffLimit` 0), and any Job with an
 owner reference or that is not suspended on arrival (a Job controlled by a
 Kueue-managed Job is not suspended by Kueue and runs outside the quota), and
 any label or annotation in Kueue's domains (`kueue.x-k8s.io/`, its
@@ -1809,10 +1846,16 @@ a namespace of their own with their own identity; not built.
 **Postgres admission mode (K-10):** the cluster applies
 `infra/kubernetes/postgres-admission/admission-policy.yaml` instead, the same
 rules without the four that assume Kueue and with `[no-kueue-keys]` (no key
-in Kueue's domains at all), and the placement policy requires every run Job,
-scans included, to carry one family's placement. With no ClusterQueue there
-is no quota for a Job to bypass, and nothing bounds how many Jobs the
-identity can create (I-197).
+in Kueue's domains at all) and `[not-suspended]`, and the placement policy
+requires every run Job, scans included, to carry one family's placement.
+With no ClusterQueue there is no quota for a Job to bypass; what bounds the
+identity instead is the chart's ResourceQuota `stac-higher-runs` on the runs
+namespace (the families' quotas plus the scans' and exempt extractors'
+headroom, spec §7.5) together with `[single-pod]`: each Job is one pod, and
+the pods' summed requests and limits stay within the quota, whatever the
+pipeline's claim admits. The identity can still create Jobs past it (Jobs
+are not counted); their pods are refused. Without the chart, or with a
+hand-applied setup, the quota must be applied as well (I-197).
 - Tracked in: `infra/kubernetes/pipeline-role.yaml`, `infra/kueue/common/admission-policy.yaml`, `infra/kubernetes/postgres-admission/`; GitHub #14.
 - Found in: K-5 review (2026-11-26).
 

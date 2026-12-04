@@ -197,7 +197,11 @@ the profile lists them). Verified against the Kueue ResourceFlavor docs.
 `kubernetes.capacity` (K-10) is read only when Postgres admits Kubernetes
 runs (§7.5): a positive integer, or absent/null for unbounded, exactly as
 `docker.capacity`. With Kueue its quota bounds a profile and the field is
-never read; the chart writes it only in postgres mode.
+never read; the chart writes it only in postgres mode. It is parsed with the
+document in either mode, so a malformed value makes the whole profile file
+unusable (runs requeue as infrastructure), as a malformed `docker.capacity`
+does. In postgres mode the chart's derived block carries no `queue`, which
+the pipeline reads as null.
 
 ## 4. Runtime contract change
 
@@ -488,25 +492,46 @@ Kubernetes too. Any value other than `kueue` or `postgres` fails startup.
   as *Waiting for capacity* (`pending_capacity`, `next_attempt_at` 15 s out,
   no attempt spent) and is woken when a run on the same profile leaves
   `running`. Null is unbounded. The extractor pool
-  (`PROCESS_EXTRACT_MAX_RUNNING`) applies unchanged. The chart derives each
+  (`PROCESS_EXTRACT_MAX_RUNNING`) applies unchanged: extractor runs on the
+  default profile and image scans sit outside every profile's capacity
+  (I-197). The chart derives each
   profile's capacity from its family's quota as `floor(min(quota.cpu /
   cpu.max, quota.memoryGi × 1024 / memory_mb.max, quota.gpus /
   gpu_count.max))` (the GPU term only for a GPU profile), so that many runs
   at the profile's maximum size fit the quota; a family may state its own
   `capacity` instead (a family on node pools the chart does not own, K-11),
   and a derivation of 0 fails the render. Each profile of a family gets its
-  own count, so together they can exceed the quota; the excess waits for a
-  node (§7.3's Karpenter path), bounded by the NodePool limits (I-197).
+  own count, so together they can exceed the quota; the runs namespace's
+  ResourceQuota (below) refuses the pods past it (I-197).
 - **The executor.** Its claim capacities come from the executor itself
   (`Executor.claim_capacities`: Docker's `docker.capacity`; Kubernetes none
   with Kueue, `kubernetes.capacity` without). A claimed run's Job carries no
   label or annotation in Kueue's domains and is never suspended, so the
-  scheduler places its pod at once; no Workload is read or watched. A pod
-  that cannot be placed reads *Waiting for capacity* with the scheduler's
-  words ("waiting for a node"), as in kueue mode. There is no
-  `waitForPodsReady`: such a run holds its profile's slot until the
-  credential requeue (§5.4) resubmits it, if its credentials expire at all
-  (I-197).
+  scheduler places its pod at once; no Workload is read or watched, and a
+  just-submitted run is `starting` (the claim admitted it), not
+  `pending_capacity`. A pod that cannot be placed reads *Waiting for
+  capacity* with the scheduler's words ("waiting for a node"), as in kueue
+  mode, but only for a bounded time: there is no `waitForPodsReady`, so the
+  executor bounds it itself. A Job whose pod has not started
+  (`KubernetesExecutor.node_wait_seconds`, `NODE_WAIT_SECONDS` = 300 s, after
+  the Job's creation: no pod at all, or a pod without `status.startTime` or
+  `PodScheduled` True) is `lost` with the reason ("no node for the run
+  within 300 s: <the scheduler's words>", or "no pod was created within
+  300 s" when a ResourceQuota or the Job controller refused the pod), and so
+  is a Job failed for its deadline whose pod never started. A lost run is
+  requeued without spending an attempt (§5.3 row 5); before the requeue the
+  Reconciler has the executor delete the old Job (`discard_lost`; on an API
+  error nothing is written and the next pass retries), so it cannot get a
+  node later and run beside its resubmission. Why 300 s: the Job's deadline
+  is `timeout + 600` s from its creation while the pod's own deadline counts
+  from the pod's start, so a pod that starts within 300 s still gets its
+  whole timeout. A run that never gets a node therefore loops, requeued
+  every pass with a WARNING and no attempt spent, as I-175 describes. A GPU
+  node whose cold start takes longer than 300 s requeues the run once; the
+  resubmission usually lands on the node the first attempt caused to be
+  provisioned. A Job something else suspended (Kueue installed with
+  `manageJobsWithoutQueueName: true`, or another controller) is a dead run
+  naming that cause: nothing in this mode would unsuspend it.
 - **Image scans.** A scan has no profile; with Kueue the flavor places it at
   admission (I-195). Here it carries `PROCESS_K8S_SCAN_PLACEMENT`, a JSON
   object with `backend.kubernetes`' `node_selector`, `tolerations` and
@@ -516,10 +541,14 @@ Kubernetes too. Any value other than `kueue` or `postgres` fails startup.
   holds the same three policies and bindings as
   `infra/kueue/common/admission-policy.yaml`, without the four rules that
   assume Kueue (`[queue-label]`, `[priority-class]`, `[kueue-keys]`,
-  `[suspended]`) and with `[no-kueue-keys]`: no label or annotation in the
-  `kueue.x-k8s.io` domain or a subdomain, on the Job or its pod template. A
-  pipeline and a cluster in different modes therefore fail the first Job at
-  create, either way round, with the rule's id. The chart's placement
+  `[suspended]`) and with `[no-kueue-keys]` (no label or annotation in the
+  `kueue.x-k8s.io` domain or a subdomain, on the Job or its pod template)
+  and `[not-suspended]` (no Job arrives suspended: a Kueue managing
+  queue-less Jobs, whose webhook would suspend it at create, is refused
+  there, naming the rule). Both files carry `[single-pod]`: `parallelism`
+  1, `completions` 1 and `backoffLimit` 0, each present. A pipeline and a
+  cluster in different modes therefore fail the first Job at create,
+  either way round, with the rule's id. The chart's placement
   policy has no "a scan may carry no placement" branch in this mode: every
   run Job, scans included, carries exactly one family's placement.
 - **RBAC.** The pipeline's Role has no `kueue.x-k8s.io` grant
@@ -527,15 +556,27 @@ Kubernetes too. Any value other than `kueue` or `postgres` fails startup.
   minus those rules).
 - **No priorities, no preemption.** Runs are admitted oldest first within
   each profile's capacity; an `interactive` test run waits behind older
-  `triggered` runs and never preempts one. Nothing on the cluster bounds the
-  number of Jobs the pipeline creates except the NodePool limits (I-197).
+  `triggered` runs and never preempts one.
+- **The cluster-side bound.** The chart renders a ResourceQuota
+  `stac-higher-runs` on the runs namespace: `requests` and `limits` of cpu
+  and memory equal to the enabled families' quotas plus the image scans'
+  headroom (`IMAGE_SCAN_CONCURRENCY`, from `pipeline.env` or the pipeline's
+  default 1, × 1 CPU and the image policy's `scan_limits.memory_mb`) plus the
+  exempt extractors' headroom (`processRuns.extractMaxRunning` × the
+  `standard` profile's `cpu.max` and `memory_mb.max`), and one
+  `requests.<gpuResource>` per GPU resource (the sum of its families'
+  `quota.gpus`). It bounds what the pipeline identity can have running in
+  the namespace, which `[single-pod]` makes one pod per Job (I-184). A pod
+  past it is refused by the API server, its Job has no pod, and the run is
+  `lost` after the wait above.
 - **The chart** renders no `kueue.x-k8s.io` object in this mode (no
-  LocalQueue, WorkloadPriorityClasses, ResourceFlavors or ClusterQueue) and
-  does not list Kueue as a prerequisite; it still needs the cluster-scoped
-  admission and placement policies (chart README, "Process runs").
+  LocalQueue, WorkloadPriorityClasses, ResourceFlavors or ClusterQueue), no
+  `queue` in the profiles' blocks, and does not list Kueue as a
+  prerequisite; it still needs the cluster-scoped admission and placement
+  policies (chart README, "Process runs").
 
 Switching a deployment between the modes strands the runs in flight (I-182):
-drain first.
+drain first (wait until no run is `running`).
 
 ## 8. Local and CI parity
 
@@ -561,7 +602,11 @@ drain first.
   policy's rules, a mode mismatch refused, and, against a pgstac service
   with the app's migrations, a second run on a one-slot profile that waits
   for capacity in the claim and starts when the first one's verdict frees
-  the slot.
+  the slot. It also applies the chart's ResourceQuota on the runs namespace
+  and runs, with a 20 s wait for a node, a run asking for more CPUs than
+  the node has (waiting for a node, then `lost` with the scheduler's words,
+  then its Job deleted by `discard_lost`), a run past the ResourceQuota (no
+  pod, `lost`), and a cancel of a run that never started (its Job deleted).
 - **Linux dev with a GPU**: NVIDIA's `nvkind` (kind + CDI) works;
   `k3d` needs a custom CUDA-enabled K3s image and `runtimeClassName:
   nvidia` (the profile's `runtime_class` field exists for this). Neither
