@@ -172,3 +172,8 @@
 ### Lead steps (not a subagent's)
 
 Push, open the PR (`Closes #272`; list D1–D9, the gates, and the open question on D9), let CI run (verify, pipeline, Storybook, Helm, kind in both legs, unchanged), run a whole-branch review, hand the PR to the reviewing session.
+
+## Amendments from plan review
+
+- **A1 (D9, README).** The first real deployment installs into a namespace other than `stac-higher`, so it takes derived names from its first install; R-12 lands before it. The README keeps the drain steps and states plainly which namespace keeps the legacy names (`stac-higher`) and why (byte-identical renders for the existing install and for kind).
+- **A2 (D2, docs and test).** The README and deployment spec §6 show one worked example: a release in an arbitrary namespace (for example `demo-dev`), postgres mode, `clusterObjects: false`. They list every object it renders with its name: the runs namespace, the run ServiceAccount, the pipeline Role and RoleBinding, the default-deny and allow NetworkPolicies, and the ResourceQuota. That is the footprint of a deployer without cluster-scoped rights. Task 3 adds the render test `the smallest footprint of a non-legacy release renders exactly these objects`: the rendered runs-plane objects for that combination equal the documented list, kind and name, with no cluster-scoped object.
