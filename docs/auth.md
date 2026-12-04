@@ -175,8 +175,35 @@ the write, so both postures share one code path. These routes are gated
 (operator+) and audited like every other mutation. `stacFetch` routes
 built-in-catalog writes here unconditionally; reads and external catalogs are
 untouched. Since Phase 7 the route also brokers **bearer-caller** writes
-(forwarding the caller's own token — the push path, `push-ingest.md`); the
-ADR 0008 session behavior above is unchanged.
+(forwarding the caller's own token — the push path, `push-ingest.md`).
+
+**Group ownership applies to session callers too** (issue #213). For every
+write that targets an existing collection (collection update/delete, item
+create/update/delete) the route applies the Settings route's rule
+(`canManageCollection`, ADR 0003): unowned collections (no settings row /
+`group_id` NULL) are writable by any operator; owned ones only by a member of
+the owning group or an admin. Others get `403`, nothing is forwarded and no GC
+mark is written. This is checked **fail closed**: unreadable settings give
+`503`. The `externally_writable` precondition and the no-collection-create rule
+remain bearer-only; the archived item-write check stays best-effort.
+
+The checked id is also the forwarded id: each id segment is taken from the raw
+(still-encoded) request path, decoded exactly once, and refused (400
+`invalid_id`) if empty, `.`/`..`, malformed, or containing `/ \ ? #` or control
+characters. Every other character, including `: @ & = + $ , ; %`, is accepted by the
+route as a literal id character (the default login proxy, per review and not
+verified here, refuses decoded paths containing `%` or `;`, so those two may
+still fail in front of the route). The permission guard classifies the same raw
+pathname with the same single decode, so what is forwarded is exactly what is
+gated and audited. Ownership, settings lookups, GC marks and body checks use
+the decoded id, the permission guard audits the same decoded id, and the
+upstream URL is rebuilt with `encodeURIComponent` per segment. Write bodies for
+an existing target must be strict UTF-8 JSON (400 `invalid_body` otherwise — the
+catalog's Python parser accepts forms JS rejects, e.g. UTF-16 or `NaN`). Body
+targets must match the URL (400 `target_mismatch`): collection PUT must carry
+`id` equal to the URL id (PATCH may omit it); item `collection`, and `id` on item
+PUT/PATCH, if present, must match; JSON Patch ops on `/id`, `/collection` or the
+whole document are refused. Applies to session and bearer callers alike.
 
 **Enforced-stack operator step (Phase 7, ADR 0015):** the auth-enforced
 overlay's proxy write policy exempts app-mediated writes via the

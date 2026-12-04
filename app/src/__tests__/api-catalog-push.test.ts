@@ -87,6 +87,11 @@ function authed(roles: CanonicalRole[], groups: string[] = ["g1"]): AuthContext 
   };
 }
 
+/** Session/bypass locals (no bearerToken): an operator in the owning group. */
+function sessionLocals(): Record<string, unknown> {
+  return { auth: authed(["operator"]) };
+}
+
 type RouteHandler = (ctx: never) => Promise<Response> | Response;
 
 function call(
@@ -284,17 +289,19 @@ describe("bearer-identity preconditions (§4.3 R1)", () => {
     );
     const res = await call(postRoute, "collections/c1/items", {
       body: { id: "i1" },
-      locals: {}, // no bearerToken — session/bypass caller
+      locals: sessionLocals(), // no bearerToken — session/bypass caller
     });
     expect(res.status).toBe(201);
-    // ...and settings failures stay best-effort for them (archived check).
+    // ...but since #213 the group rule is shared, so an unreadable settings
+    // row fails closed for session callers too (503, nothing forwarded).
     vi.mocked(getCollectionSettings).mockRejectedValue(new Error("db down"));
-    vi.mocked(safeFetch).mockResolvedValue(sfResult() as never);
+    vi.mocked(safeFetch).mockClear();
     const res2 = await call(postRoute, "collections/c1/items", {
       body: { id: "i2" },
-      locals: {},
+      locals: sessionLocals(),
     });
-    expect(res2.status).toBe(201);
+    expect(res2.status).toBe(503);
+    expect(safeFetch).not.toHaveBeenCalled();
   });
 });
 
@@ -321,7 +328,7 @@ describe("bearer forwarding and X-BFF-Auth (§4.3 / ADR 0015)", () => {
       idToken: null,
       expiresAt: 9999999999,
     });
-    await call(postRoute, "collections/c1/items", { body: { id: "i1" }, locals: {} });
+    await call(postRoute, "collections/c1/items", { body: { id: "i1" }, locals: sessionLocals() });
     expect(forwardedHeaders().authorization).toBe("Bearer the-session-token");
   });
 
@@ -335,7 +342,7 @@ describe("bearer forwarding and X-BFF-Auth (§4.3 / ADR 0015)", () => {
   });
 
   it("omits X-BFF-Auth when no secret is configured (pass-through unchanged)", async () => {
-    await call(postRoute, "collections/c1/items", { body: { id: "i1" }, locals: {} });
+    await call(postRoute, "collections/c1/items", { body: { id: "i1" }, locals: sessionLocals() });
     const headers = forwardedHeaders();
     expect(headers["X-BFF-Auth"]).toBeUndefined();
     expect(headers["x-bff-auth"]).toBeUndefined();
@@ -508,7 +515,7 @@ describe("staged pre-validation", () => {
     vi.mocked(getStagedUpload).mockResolvedValue(null);
     const res = await call(postRoute, "collections/c1/items", {
       body: stagedItem(),
-      locals: {},
+      locals: sessionLocals(),
     });
     expect(res.status).toBe(400);
     expect((await res.json()).code).toBe("unknown_session");

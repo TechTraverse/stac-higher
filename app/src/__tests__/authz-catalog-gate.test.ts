@@ -52,3 +52,11 @@ describe("matchGatedRoute — /api/catalog (ADR 0008 BFF)", () => {
     expect(matchGatedRoute("POST", "/api/catalog/search")).toBeNull();
   });
 });
+
+describe("matchGatedRoute — encoded ids name the DECODED resource (#213)", () => {
+  it("audits 'a:b' (not 'a%3Ab'), matching what the BFF route checks", () => {
+    expect(matchGatedRoute("DELETE", "/api/catalog/collections/a%3Ab")?.resourceId).toBe("a:b");
+    expect(matchGatedRoute("PUT", "/api/catalog/collections/a%3Ab/items/i%2F1")?.resourceId).toBe("a:b/i/1");
+    expect(matchGatedRoute("DELETE", "/api/catalog/collections/%ZZ")?.resourceId).toBe("%ZZ");
+  });
+});
