@@ -21,15 +21,19 @@ Delete-event GC mark (spec §7.3): a claimed ``delete`` event marks the item's
 canonical asset prefix in ``asset_gc`` (via ``mark_delete_gc``) BEFORE
 draining, closing the I-51-shaped orphan an external proxy DELETE would
 otherwise leave. A mark failure is routed through the I-38 defer path
-(release with cool-off) rather than the I-39 poison-drain, so the event is
-not drained until the mark commits or the bounded retry budget is spent.
+(release with cool-off) rather than a drain, so the event is not drained
+until the mark commits or the bounded retry budget is spent. Since #220 every
+unexpected handling error takes the same defer path; only malformed data
+(``BAD_DATA_ERRORS``) drains at once.
 Delete events still never match delivery associations.
 
 Cube sinks (Z-3, virtual cube spec §5.2): an ``insert`` event on a source
 collection with enabled cube sinks writes one ``cube_appends`` row per sink
 (``ON CONFLICT DO NOTHING``; a PUT's delete + insert yields one row) and wakes
 each sink's single writer under its ``cube:{id}`` lock before the drain.
-Update and delete events never feed a cube.
+Update and delete events never feed a cube. A temporary cube failure defers
+the event like any other (#220); a permanent one (missing tables) skips only
+the cube part at once, so deliveries are never stalled by it.
 """
 
 from __future__ import annotations
@@ -43,6 +47,7 @@ from typing import Any
 from pipeline.cubes.repo import REASON_NO_DATETIME, CubeRepo, CubeSinkRef, LedgerEntry
 from pipeline.delivery.matcher import DeliverAssociation, Match, match_item
 from pipeline.dispatcher.repo import DispatchRepo
+from pipeline.metrics import DISPATCH_DROPPED_PARTS
 from pipeline.process.matcher import ProcessMatch, ProcessSource, match_process_sources
 from pipeline.storage.keys import InvalidKeySegment, is_staged_href, parse_staged_href
 
@@ -102,6 +107,19 @@ class DispatchResult:
     #: cube ledger rows offered this pass, and sinks woken (Z-3).
     cube_rows: int = 0
     cube_sinks: int = 0
+
+
+#: SQLSTATEs meaning the schema or object a query needs is not there or cannot
+#: be used: undefined_table, undefined_column, undefined_object,
+#: invalid_schema_name, insufficient_privilege. Retrying cannot help, so a cube
+#: part failing with one of these is skipped at once instead of deferred.
+#: Matched on the driver's ``sqlstate``, never on message text; everything not
+#: listed is treated as temporary.
+PERMANENT_SCHEMA_SQLSTATES = frozenset({"42P01", "42703", "42704", "3F000", "42501"})
+
+
+def _is_permanent_schema_error(exc: BaseException) -> bool:
+    return getattr(exc, "sqlstate", None) in PERMANENT_SCHEMA_SQLSTATES
 
 
 def _first_staged_href(item: dict[str, Any]) -> str | None:
@@ -310,6 +328,11 @@ async def dispatch_once(
             item_matches: list[Match] = []
             staged_cube: dict[tuple[str, str], LedgerEntry] = {}
             part_errors: dict[str, Exception] = {}
+            # Parts that computed fully (only those that applied to this
+            # event are listed), and a PERMANENT cube failure (skipped at
+            # once, never deferred; see _is_permanent_schema_error).
+            ran_parts: list[str] = []
+            cube_skipped: Exception | None = None
             # Phase 9 §6: the same landing item may also trigger processes.
             # This runs BEFORE delivery matching and independently of it — a
             # collection can have process sources and no delivery
@@ -323,6 +346,7 @@ async def dispatch_once(
                     staged_process = match_process_sources(
                         item, source_cache[event.collection_id]
                     )
+                    ran_parts.append("process runs")
                 except Exception as exc:
                     part_errors["process runs"] = exc
 
@@ -332,14 +356,21 @@ async def dispatch_once(
                         await repo.list_deliver_associations(event.collection_id)
                     )
                 item_matches = match_item(item, assoc_cache[event.collection_id])
+                ran_parts.append("deliveries")
             except Exception as exc:
                 part_errors["deliveries"] = exc
             occurred = event.occurred_at.isoformat() if event.occurred_at else None
             # Z-3 (spec §5.2): only an INSERT feeds a cube; update and delete
-            # never do (ADR 0022). A failed sink lookup is NOT cached (a
+            # never do (ADR 0022). A failed sink lookup is NEVER cached (a
             # cached empty list would silently skip the cube for every insert
-            # in this claim): it is recorded like any other part failure, so
-            # the event defers and retries the lookup.
+            # in this claim). A TEMPORARY failure (pool timeout, failover) is
+            # recorded like any other part failure, so the event defers and
+            # retries. A PERMANENT one (the cube tables or schema are missing
+            # or unusable: pipeline newer than the DB, plan decision 7) must
+            # not stall deliveries: the cube part is skipped at once and the
+            # event's other parts dispatch on this handling. That event's
+            # cube append is DROPPED (durable capture: #252); the next event
+            # checks again, so it heals when the tables appear.
             if cubes is not None and event.op == "insert":
                 try:
                     if event.collection_id not in sink_cache:
@@ -362,9 +393,13 @@ async def dispatch_once(
                                     reason=None if when is not None else REASON_NO_DATETIME,
                                 ),
                             )
+                    ran_parts.append("cube appends")
                 except Exception as exc:
                     staged_cube = {}
-                    part_errors["cube appends"] = exc
+                    if _is_permanent_schema_error(exc):
+                        cube_skipped = exc
+                    else:
+                        part_errors["cube appends"] = exc
             if part_errors:
                 ident = {
                     "event_id": event.id,
@@ -373,31 +408,59 @@ async def dispatch_once(
                     "event_op": event.op,
                     "dispatch_attempts": event.dispatch_attempts,
                 }
-                first_exc = next(iter(part_errors.values()))
                 if event.dispatch_attempts < MAX_VISIBILITY_ATTEMPTS:
                     # Defer the WHOLE event; none of its parts is merged, so
                     # the retry enqueues each exactly once.
                     deferred.add(event.id)
-                    logger.warning(
-                        "dispatch: error handling event, deferring for retry",
-                        exc_info=first_exc,
-                        extra={**ident, "failed_parts": sorted(part_errors)},
-                    )
+                    for part, exc in part_errors.items():
+                        logger.warning(
+                            "dispatch: error handling event, deferring for retry",
+                            exc_info=exc,
+                            extra={
+                                **ident,
+                                "failed_part": part,
+                                "failed_parts": sorted(part_errors),
+                            },
+                        )
                     continue
                 # Final handling (the cap allows MAX_VISIBILITY_ATTEMPTS
                 # retries, so this is handling number MAX + 1): drain, but
-                # still dispatch every part that was fully computed.
+                # still dispatch every part that was fully computed. One
+                # record per failed part so each traceback is kept.
+                for part, exc in part_errors.items():
+                    DISPATCH_DROPPED_PARTS.labels(
+                        part=part.replace(" ", "_"), reason="final_handling"
+                    ).inc()
+                    logger.error(
+                        "dispatch: error at the final handling of an event,"
+                        " draining it; the failed parts are dropped, the rest"
+                        " still dispatch",
+                        exc_info=exc,
+                        extra={
+                            **ident,
+                            "failed_part": part,
+                            "dropped_parts": sorted(part_errors),
+                            "dispatched_parts": sorted(ran_parts),
+                        },
+                    )
+            if cube_skipped is not None:
+                # Permanent: logged once per event that commits (not per
+                # deferred handling), counted, never cached.
+                DISPATCH_DROPPED_PARTS.labels(
+                    part="cube_appends", reason="permanent"
+                ).inc()
                 logger.error(
-                    "dispatch: error at the final handling of an event, draining"
-                    " it; the failed parts are dropped, the rest still dispatch",
-                    exc_info=first_exc,
+                    "dispatch: cube tables unusable; this event's cube append"
+                    " is dropped (not captured durably, #252) and its other"
+                    " parts dispatch",
+                    exc_info=cube_skipped,
                     extra={
-                        **ident,
-                        "dropped_parts": sorted(part_errors),
-                        "dispatched_parts": sorted(
-                            {"process runs", "deliveries", "cube appends"}
-                            - set(part_errors)
-                        ),
+                        "event_id": event.id,
+                        "collection_id": event.collection_id,
+                        "item_id": event.item_id,
+                        "event_op": event.op,
+                        "dropped_parts": ["cube appends"],
+                        "dispatched_parts": sorted(ran_parts),
                     },
                 )
             # Commit point: nothing below can raise. Merge this event's

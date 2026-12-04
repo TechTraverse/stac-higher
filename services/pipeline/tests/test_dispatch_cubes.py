@@ -204,8 +204,43 @@ async def test_a_staged_insert_does_not_match():
     assert h.cubes.ledger == {}
 
 
+async def test_a_missing_cube_table_does_not_stall_deliveries(caplog):
+    """Plan decision 7 (kept for PERMANENT errors): the cube tables are missing
+    (pipeline newer than the DB). The events' deliveries go out on this very
+    handling, nothing is deferred, the lookup is not cached ("no sinks") so
+    the next event checks again, and each dropped cube append is logged."""
+    from psycopg.errors import UndefinedTable
+
+    from pipeline.metrics import DISPATCH_DROPPED_PARTS
+
+    child = DISPATCH_DROPPED_PARTS.labels(part="cube_appends", reason="permanent")
+    before = child._value.get()
+    h = Harness()
+    h.cubes.lookup_error = UndefinedTable('relation "stac_higher.cube_sinks" does not exist')
+    h.deliver_to("d1")
+    h.add(_event(1, "a"), _item("a"))
+    h.add(_event(2, "b"), _item("b"))
+    with caplog.at_level("ERROR"):
+        await h.dispatch()
+    assert [i["item_id"] for i in h.deliveries[0][0]["items"]] == ["a", "b"]
+    assert h.repo.processed == [1, 2]
+    assert h.repo.released == []
+    assert h.cubes.ledger == {}
+    assert h.cubes.sink_calls == 2  # not cached: every event looks again
+    recs = [r for r in caplog.records if r.levelname == "ERROR"]
+    assert [r.event_id for r in recs] == [1, 2]
+    assert recs[0].dropped_parts == ["cube appends"]
+    assert recs[0].dispatched_parts == ["deliveries"]
+    assert child._value.get() - before == 2
+    # Heals when the tables appear: the next insert feeds the cube.
+    h.cubes.lookup_error = None
+    h.add(_event(3, "c"), _item("c"))
+    await h.dispatch()
+    assert [r.item_id for r in h.cubes.rows("s1")] == ["c"]
+
+
 async def test_a_sink_lookup_failure_defers_the_events_and_is_not_cached():
-    """#220: a temporary lookup failure must not be cached as "no sinks" (that
+    """#220: a TEMPORARY lookup failure must not be cached as "no sinks" (that
     silently drained every insert in the claim without a cube append). Each
     event defers whole — nothing enqueued — and the retry feeds the cube."""
     h = Harness()
@@ -265,7 +300,7 @@ async def test_deterministic_cube_error_defers_then_dispatches_the_rest_on_final
     assert h.cubes.ledger == {}
     rec = next(r for r in caplog.records if r.levelname == "ERROR")
     assert rec.dropped_parts == ["cube appends"]
-    assert rec.dispatched_parts == ["deliveries", "process runs"]
+    assert rec.dispatched_parts == ["deliveries"]  # process runs not wired here
     assert rec.event_id == 1
 
 

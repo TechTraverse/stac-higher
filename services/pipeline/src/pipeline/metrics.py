@@ -41,6 +41,7 @@ __all__ = [
     "DELIVERIES",
     "DELIVERY_BYTES",
     "DELIVERY_SECONDS",
+    "DISPATCH_DROPPED_PARTS",
     "FINALIZE_BYTES",
     "FINALIZE_ITEMS",
     "INGEST_BYTES",
@@ -82,6 +83,17 @@ JOBS_IN_FLIGHT = Gauge(
     registry=REGISTRY,
 )
 
+DISPATCH_DROPPED_PARTS = Counter(
+    "pipeline_dispatch_dropped_parts_total",
+    "Parts of an outbox event the dispatcher gave up on (#220): the event "
+    "drained without them. Alert on any increase; the cube appends dropped "
+    "here are not captured anywhere durable yet (#252).",
+    # part: process_runs | deliveries | cube_appends
+    # reason: permanent (schema/object missing, skipped at once) |
+    #         final_handling (still failing after the retry budget)
+    ["part", "reason"],
+    registry=REGISTRY,
+)
 INGEST_EVENTS = Counter(
     "pipeline_ingest_events_total",
     "Ingest stage events (files settled by DISCOVER, items itemized, terminal failures)",

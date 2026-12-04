@@ -691,3 +691,41 @@ async def test_bad_data_event_drains_with_error_log_and_no_release(caplog):
     assert rec.event_id == 1 and rec.item_id == "i1" and rec.collection_id == "c"
     assert "unusable data" in rec.getMessage()
     assert rec.event_op == "insert"
+
+
+async def test_every_failed_part_logs_its_own_traceback_at_final_handling(caplog):
+    from pipeline.process.matcher import ProcessSource  # noqa: F401
+
+    class _BothFail(FakeDispatchRepo):
+        async def list_process_sources(self, collection_id):
+            raise TimeoutError("sources timeout")
+
+        async def list_deliver_associations(self, collection_id):
+            raise TimeoutError("assoc timeout")
+
+    repo = _BothFail(
+        events=[
+            ItemEvent(
+                id=1,
+                collection_id="c",
+                item_id="i1",
+                op="insert",
+                dispatch_attempts=MAX_VISIBILITY_ATTEMPTS,
+            )
+        ],
+        items={("c", "i1"): _item("i1")},
+    )
+    enqueue, _captured = _collector()
+
+    async def _runs(_batches):
+        return None
+
+    with caplog.at_level("ERROR"):
+        await dispatch_once(
+            repo, enqueue, **_deps(), enqueue_process_runs=_runs
+        )
+    recs = [r for r in caplog.records if r.levelname == "ERROR"]
+    assert sorted(r.failed_part for r in recs) == ["deliveries", "process runs"]
+    assert all(r.exc_info for r in recs)
+    assert {str(r.exc_info[1]) for r in recs} == {"sources timeout", "assoc timeout"}
+    assert all(r.dispatched_parts == [] for r in recs)

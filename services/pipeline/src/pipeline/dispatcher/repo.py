@@ -31,8 +31,8 @@ class ItemEvent:
     item_id: str
     op: str
     occurred_at: dt.datetime | None = None
-    #: prior visibility deferrals (I-38): how many claims found the item not
-    #: yet visible and released this event for retry.
+    #: prior deferrals (I-38, #220): how many claims released this event for
+    #: retry — the item was not yet visible, or handling hit a temporary error.
     dispatch_attempts: int = 0
 
 
