@@ -10,9 +10,8 @@ import { Label } from "@stac-higher/shared";
 import { Trash2 } from "lucide-react";
 import { $theme } from "@/stores/uiStore";
 import "maplibre-gl/dist/maplibre-gl.css";
-// This editor builds its own <Map>, so it needs maplibre's worker URL set too.
+// This editor builds its own <Map>, so it passes maplibre's worker URL too.
 import { MAPLIBRE_WORKER_URL } from "@stac-higher/shared";
-void MAPLIBRE_WORKER_URL;
 
 const BASEMAP_DARK =
   "https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json";
@@ -214,6 +213,7 @@ export function ItemGeometryEditor({ value, onChange }: ItemGeometryEditorProps)
           )}
           <Map
             ref={mapRef}
+            workerUrl={MAPLIBRE_WORKER_URL}
             initialViewState={{ longitude: 0, latitude: 20, zoom: 1.5 }}
             style={{ width: "100%", height: "100%" }}
             mapStyle={theme === "dark" ? BASEMAP_DARK : BASEMAP_LIGHT}

@@ -427,7 +427,8 @@ function DashboardContent() {
         <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 px-5 pb-3 pt-4">
           <h2 className="text-sm font-bold">Products</h2>
           <span className="tech text-[11.5px] text-muted-foreground">
-            {catalog?.name ?? "no catalog"} · {products.length}{" "}
+            {catalog?.name ?? "no catalog"} · {products.length}
+            {collections?.truncated ? "+" : ""}{" "}
             {products.length === 1 ? "collection" : "collections"}
           </span>
           <a
