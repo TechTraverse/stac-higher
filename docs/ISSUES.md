@@ -361,16 +361,16 @@ Three accepted M2-C simplifications (ADR 0010):
 ### I-59 · GC residuals: grace-window item-id reuse; datetime-keyed retention; per-run collect counts 🟡
 Accepted M2-F simplifications (ADR 0011 "Consequences"):
 
-- **Item-id reuse inside the grace window leaves a stuck mark** (narrowed by
-  #223): the collector now holds an open `asset_gc` mark while its catalog item
-  exists, so re-creating an item under the same id no longer loses the new
-  bytes. Remaining imperfections: the old mark never closes on its own (it
-  re-checks hourly, one warning log each time, `collect_held` metric); and if
-  the item is deleted again, the second delete's mark is deduplicated against
-  the open one (partial unique index on `object_key`, `DO NOTHING`), so the
-  prefix is collected at the old mark's pushed-back `collect_after` (within
-  about an hour), not after a fresh grace period. Clearing the stale mark by
-  hand when re-using an id restores a full grace on the next delete.
+- **Item-id reuse inside the grace window** (narrowed by #223 / PR #255): the
+  collector supersedes a due mark whose catalog item exists (closes it, no
+  bytes deleted, ten-minute overdue floor), so re-creating an item under the
+  same id no longer loses the new bytes and no longer blocks push finalize.
+  Remaining: a mark that is still open when a delete finally succeeds after
+  failing (or when an id is re-deleted before the old mark is superseded)
+  absorbs the new mark via the open-key index, so that delete gets only the
+  remainder of the old grace; and an id re-created and re-deleted entirely
+  between collector ticks is handled the same way. Supersedes are counted in
+  `pipeline_gc_marks_superseded_total`.
 - **Retention keys on `pgstac.items.datetime`** (observation time). Items
   without a usable datetime never age out; ingest-time-based retention would
   need a per-item ingest timestamp the catalog does not carry today.

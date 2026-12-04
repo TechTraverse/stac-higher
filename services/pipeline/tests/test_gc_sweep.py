@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 import pytest
 
 from pipeline.gc.repo import DueMark, GcRepo, RetentionCollection
-from pipeline.gc.sweep import collect_tick, item_prefix, retention_tick
+from pipeline.gc.sweep import SUPERSEDED_NOTE, collect_tick, item_prefix, retention_tick
 from pipeline.storage.platform import delete_prefix
 
 
@@ -28,11 +28,8 @@ class FakeGcRepo(GcRepo):
     #: item ids (collection, id) still in the catalog; the collector's guard
     catalog: set[tuple[str, str]] = field(default_factory=set)
     item_exists_raises: bool = False
-    #: mark id -> seconds it was deferred by (fake clock: deferred marks drop
-    #: out of list_due_marks until ``now`` passes their new time)
-    deferred: dict[str, int] = field(default_factory=dict)
-    now: float = 0.0
-    not_before: dict[str, float] = field(default_factory=dict)
+    superseded: list[tuple[str, str]] = field(default_factory=list)
+    closed_prefixes: set[str] = field(default_factory=set)
 
     async def list_gc_collections(self) -> list[RetentionCollection]:
         return list(self.collections)
@@ -61,8 +58,8 @@ class FakeGcRepo(GcRepo):
         reason: str,
         grace_days: int,
     ) -> bool:
-        if any(m["prefix"] == prefix for m in self.marks):
-            return False  # open-key unique index
+        if any(m["prefix"] == prefix and prefix not in self.closed_prefixes for m in self.marks):
+            return False  # open-key unique index (closed marks do not count)
         self.marks.append(
             {
                 "prefix": prefix,
@@ -89,13 +86,12 @@ class FakeGcRepo(GcRepo):
         return (collection_id, item_id) in self.catalog
 
     async def list_due_marks(self, limit: int) -> list[DueMark]:
-        ready = [m for m in self.due if self.not_before.get(m.id, 0.0) <= self.now]
-        return ready[:limit]
+        return list(self.due)[:limit]
 
-    async def defer_mark(self, mark_id: str, delay_seconds: int, error: str) -> None:
-        self.deferred[mark_id] = delay_seconds
-        self.not_before[mark_id] = self.now + delay_seconds
-        self.errors.append((mark_id, error))
+    async def supersede_mark(self, mark_id: str, note: str) -> None:
+        self.superseded.append((mark_id, note))
+        self.closed_prefixes.update(m.object_key for m in self.due if m.id == mark_id)
+        self.due = [m for m in self.due if m.id != mark_id]
 
     async def record_collected(self, mark_id: str) -> None:
         self.collected.append(mark_id)
@@ -329,7 +325,6 @@ class TestFailuresAreVisible:
         assert GC_FAILURES.labels(stage="list_expired")._value.get() == before + 1
 
     async def test_failed_item_delete_never_leads_to_its_files_being_collected(self):
-        # Full sequence with grace already elapsed: mark, failed delete, collect.
         repo = FakeGcRepo(
             collections=[RetentionCollection("c", 14, 0)],
             expired={"c": ["i1"]},
@@ -338,7 +333,7 @@ class TestFailuresAreVisible:
         )
         await retention_tick(repo, batch_limit=100)
         assert len(repo.marks) == 1
-        repo.due = [DueMark("m1", repo.marks[0]["prefix"], "c", "i1")]
+        repo.due = [DueMark("m1", repo.marks[0]["prefix"], "c", "i1", overdue_seconds=3600)]
         swept: list[str] = []
 
         def deleter(prefix: str) -> int:
@@ -348,26 +343,83 @@ class TestFailuresAreVisible:
         result = await collect_tick(repo, deleter, batch_limit=10)
         assert swept == []
         assert repo.collected == []
-        assert result.held == 1
-        assert repo.errors[0][0] == "m1"
+        assert result.superseded == 1
+        assert repo.superseded == [("m1", SUPERSEDED_NOTE)]
+
+    async def test_a_later_delete_of_the_same_item_gets_a_fresh_mark(self):
+        repo = FakeGcRepo(
+            collections=[RetentionCollection("c", 14, 7)],
+            expired={"c": ["i1"]},
+            delete_raises={"i1"},
+            catalog={("c", "i1")},
+        )
+        await retention_tick(repo, batch_limit=100)  # mark #1, delete fails
+        repo.due = [DueMark("m1", repo.marks[0]["prefix"], "c", "i1", overdue_seconds=3600)]
+        await collect_tick(repo, lambda p: 1, batch_limit=10)  # supersedes mark #1
+        repo.delete_raises.clear()
+        result = await retention_tick(repo, batch_limit=100)  # re-mark, delete ok
+        assert result.marks_created == 1
+        assert result.expired_items == 1
+        assert len(repo.marks) == 2  # a fresh mark with the full grace
+        assert repo.marks[1]["grace_days"] == 7
+
+    async def test_young_mark_for_an_existing_item_is_left_alone(self):
+        # The sweep may be between its mark and its delete (grace 0).
+        repo = FakeGcRepo(
+            due=[DueMark("m1", "assets/c/i1/", "c", "i1", overdue_seconds=5)],
+            catalog={("c", "i1")},
+        )
+        swept: list[str] = []
+        result = await collect_tick(repo, lambda p: swept.append(p) or 1, batch_limit=10)
+        assert swept == [] and repo.superseded == [] and repo.collected == []
+        assert result.superseded == 0
+
+    async def test_superseded_marks_do_not_starve_the_batch(self):
+        old = [
+            DueMark(f"h{i}", f"assets/c/h{i}/", "c", f"h{i}", overdue_seconds=3600)
+            for i in range(3)
+        ]
+        good = [DueMark("g1", "assets/c/g1/", "c", "g1")]
+        repo = FakeGcRepo(due=old + good, catalog={("c", f"h{i}") for i in range(3)})
+        swept: list[str] = []
+        await collect_tick(repo, lambda p: swept.append(p) or 1, batch_limit=3)
+        assert len(repo.superseded) == 3 and swept == []
+        await collect_tick(repo, lambda p: swept.append(p) or 1, batch_limit=3)
+        assert swept == ["assets/c/g1/"]
 
     async def test_collects_once_the_item_is_really_gone(self):
         repo = FakeGcRepo(due=[DueMark("m1", "assets/c/i1/", "c", "i1")])  # not in catalog
         result = await collect_tick(repo, lambda p: 2, batch_limit=10)
         assert result.collected_marks == 1
-        assert result.held == 0
+        assert result.superseded == 0
 
-    async def test_catalog_check_failure_holds_the_mark(self):
+    async def test_catalog_check_failure_keeps_the_mark_and_the_bytes(self):
         repo = FakeGcRepo(
-            due=[DueMark("m1", "assets/c/i1/", "c", "i1")], item_exists_raises=True
+            due=[DueMark("m1", "assets/c/i1/", "c", "i1", overdue_seconds=3600)],
+            item_exists_raises=True,
         )
         swept: list[str] = []
-        result = await collect_tick(
-            repo, lambda p: swept.append(p) or 1, batch_limit=10
-        )
+        result = await collect_tick(repo, lambda p: swept.append(p) or 1, batch_limit=10)
         assert swept == []
         assert result.errors == 1
-        assert repo.collected == []
+        assert repo.collected == [] and repo.superseded == []
+
+    async def test_a_failing_error_recorder_cannot_escape_the_tick(self):
+        repo = FakeGcRepo(
+            due=[
+                DueMark("m1", "assets/c/i1/", "c", "i1", overdue_seconds=3600),
+                DueMark("m2", "assets/c/i2/"),
+            ],
+            item_exists_raises=True,
+        )
+
+        async def boom(mark_id: str, error: str) -> None:
+            raise RuntimeError("db gone")
+
+        repo.record_collect_error = boom  # type: ignore[method-assign]
+        result = await collect_tick(repo, lambda p: 1, batch_limit=10)
+        assert result.errors == 1
+        assert repo.collected == ["m2"]
 
     async def test_collection_scoped_marks_skip_the_item_check(self):
         repo = FakeGcRepo(due=[DueMark("m1", "assets/c/", "c", None)], item_exists_raises=True)
@@ -402,37 +454,11 @@ class TestJobsSurfaceFailure:
         assert ("ok", "x") in repo.deleted_items
 
 
-class TestHeldMarksDoNotStarve:
-    async def test_held_marks_at_the_front_do_not_block_the_rest(self):
-        held = [DueMark(f"h{i}", f"assets/c/h{i}/", "c", f"h{i}") for i in range(3)]
-        good = [DueMark("g1", "assets/c/g1/", "c", "g1")]
-        repo = FakeGcRepo(due=held + good, catalog={("c", f"h{i}") for i in range(3)})
-        swept: list[str] = []
-
-        def deleter(prefix: str) -> int:
-            swept.append(prefix)
-            return 1
-
-        first = await collect_tick(repo, deleter, batch_limit=3)
-        assert first.held == 3 and swept == []
-        assert set(repo.deferred) == {"h0", "h1", "h2"}
-
-        # next tick: the held marks are not re-examined, the good one goes
-        second = await collect_tick(repo, deleter, batch_limit=3)
-        assert second.held == 0
-        assert swept == ["assets/c/g1/"]
-
-        # after the back-off elapses they are looked at again
-        repo.now += 3601
-        third = await collect_tick(repo, deleter, batch_limit=3)
-        assert third.held == 3
-
-    async def test_collect_job_does_not_raise_for_held_marks(self, monkeypatch):
+class TestCollectJob:
+    def _register(self, monkeypatch, repo):
+        from pipeline.config import Settings
         from pipeline.jobs import gc as gc_job
 
-        repo = FakeGcRepo(
-            due=[DueMark("h", "assets/c/h/", "c", "h")], catalog={("c", "h")}
-        )
         monkeypatch.setattr(gc_job, "PgGcRepo", lambda url: repo)
         monkeypatch.setattr(gc_job, "build_platform_client", lambda s: object())
         found: dict = {}
@@ -441,8 +467,21 @@ class TestHeldMarksDoNotStarve:
             def register_periodic(self, fn, *, name, cron):
                 found[name] = fn
 
-        from pipeline.config import Settings
-
         gc_job.register(Q(), Settings())
-        await found["pipeline.asset_collect"](0)  # must not raise
-        assert repo.deferred == {"h": 3600}
+        return found["pipeline.asset_collect"]
+
+    async def test_superseded_marks_do_not_fail_the_job(self, monkeypatch):
+        repo = FakeGcRepo(
+            due=[DueMark("h", "assets/c/h/", "c", "h", overdue_seconds=3600)],
+            catalog={("c", "h")},
+        )
+        await self._register(monkeypatch, repo)(0)  # must not raise
+        assert repo.superseded == [("h", SUPERSEDED_NOTE)]
+
+    async def test_real_errors_fail_the_job(self, monkeypatch):
+        repo = FakeGcRepo(
+            due=[DueMark("h", "assets/c/h/", "c", "h", overdue_seconds=3600)],
+            item_exists_raises=True,
+        )
+        with pytest.raises(RuntimeError, match="1 error"):
+            await self._register(monkeypatch, repo)(0)

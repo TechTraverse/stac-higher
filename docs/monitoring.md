@@ -128,14 +128,16 @@ Failures are loud (#223): a failed expiry query or catalog delete is logged
 (`extra` carries `collection_id`/`item_id`), counted in
 `pipeline_gc_failures_total{stage}`, and does not stop the other collections;
 the `retention_gc` job then raises so the run shows as failed. The collector
-holds back any due mark whose catalog item still exists (a hold, not a
-failure: warning log, `stage="collect_held"`, mark error "catalog item still
-exists", `collect_after` pushed back one hour so held marks cannot starve the
-queue; `asset_collect` does not raise for it). A failed catalog check is an
-error (logged at error level, counted, job raises) and is deferred the same
-way. Bytes are never removed from under a live item; the next retention tick
-retries the delete. A re-created item id keeps its old mark held indefinitely
-(ISSUES I-59).
+never deletes bytes from under a live catalog item: a due mark whose item
+exists is **superseded** (closed with `error = 'superseded: catalog item still
+exists'`, no bytes deleted, warning log, `pipeline_gc_marks_superseded_total`;
+only once it is ten minutes overdue). This is expected, not a failure, and
+`asset_collect` does not raise for it; the retention sweep re-marks before
+every delete attempt, so the item's eventual delete gets a fresh mark and a
+full grace period. A failed catalog check is an error (error log,
+`pipeline_gc_failures_total{stage="collect"}`, the mark stays open, the job
+raises). Residuals (grace-window item-id reuse, datetime-keyed retention):
+I-59.
 
 ## Cube repositories (Z-6, ADR 0022)
 

@@ -23,9 +23,9 @@ import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from pipeline.config import GC_HOLD_BACKOFF_SECONDS
+from pipeline.config import GC_SUPERSEDE_MIN_OVERDUE_SECONDS
 from pipeline.gc.repo import GcRepo
-from pipeline.metrics import GC_FAILURES
+from pipeline.metrics import GC_FAILURES, GC_MARKS_SUPERSEDED
 from pipeline.storage.keys import CANONICAL_PREFIX
 
 logger = logging.getLogger(__name__)
@@ -33,6 +33,10 @@ logger = logging.getLogger(__name__)
 #: reason values (mirrors the migration-017 CHECK; the app writes the other two)
 REASON_RETENTION = "retention"
 REASON_ARCHIVE = "archive"
+
+
+#: ``asset_gc.error`` text on a mark closed by supersede (not a failure).
+SUPERSEDED_NOTE = "superseded: catalog item still exists"
 
 
 def item_prefix(collection_id: str, item_id: str) -> str:
@@ -112,8 +116,8 @@ class CollectTickResult:
     collected_marks: int
     deleted_objects: int
     errors: int
-    #: Due marks skipped because their catalog item is still present.
-    held: int = 0
+    #: Due marks closed without deleting bytes (their catalog item exists).
+    superseded: int = 0
 
 
 async def collect_tick(
@@ -126,31 +130,41 @@ async def collect_tick(
     collected = 0
     deleted = 0
     errors = 0
-    held = 0
+    superseded = 0
     for mark in await repo.list_due_marks(batch_limit):
-        # Never remove bytes from under a live catalog item (#223): the mark is
-        # written BEFORE the catalog delete, so a failed/crashed delete leaves
-        # a due mark whose item still exists. Leave the mark open; the
-        # retention sweep retries the delete and the mark is collected after.
+        # Never remove bytes from under a live catalog item (#223). The mark
+        # is written BEFORE the catalog delete, so a failed/crashed delete
+        # leaves a due mark whose item still exists. Close it as superseded
+        # (no bytes deleted): the retention sweep re-marks before every delete
+        # attempt, so the eventual successful delete gets a fresh mark and a
+        # full grace period, and a re-created id's mark stops blocking push
+        # finalize. Marks younger than the overdue floor are left untouched —
+        # the sweep may be between its mark and its delete.
         if mark.item_id is not None and mark.collection_id is not None:
             try:
                 present = await repo.item_exists(mark.item_id, mark.collection_id)
-            except Exception as exc:  # cannot prove the item is gone: hold
+            except Exception as exc:  # cannot prove the item is gone: keep bytes
                 errors += 1
                 GC_FAILURES.labels(stage="collect").inc()
                 logger.exception(
                     "asset collect could not check the catalog; mark stays open",
                     extra={"mark_id": mark.id, "object_key": mark.object_key},
                 )
-                await repo.defer_mark(
-                    mark.id, GC_HOLD_BACKOFF_SECONDS, f"item check failed: {exc}"
-                )
+                try:
+                    await repo.record_collect_error(mark.id, f"item check failed: {exc}")
+                except Exception:
+                    logger.exception(
+                        "could not record the catalog-check error on the mark",
+                        extra={"mark_id": mark.id},
+                    )
                 continue
             if present:
-                held += 1
-                GC_FAILURES.labels(stage="collect_held").inc()
+                if mark.overdue_seconds < GC_SUPERSEDE_MIN_OVERDUE_SECONDS:
+                    continue
+                superseded += 1
+                GC_MARKS_SUPERSEDED.inc()
                 logger.warning(
-                    "asset collect held back: catalog item still exists",
+                    "asset mark superseded: catalog item exists, no bytes deleted",
                     extra={
                         "mark_id": mark.id,
                         "object_key": mark.object_key,
@@ -158,9 +172,7 @@ async def collect_tick(
                         "item_id": mark.item_id,
                     },
                 )
-                await repo.defer_mark(
-                    mark.id, GC_HOLD_BACKOFF_SECONDS, "catalog item still exists"
-                )
+                await repo.supersede_mark(mark.id, SUPERSEDED_NOTE)
                 continue
         try:
             deleted += await asyncio.to_thread(delete_under_prefix, mark.object_key)
@@ -176,5 +188,5 @@ async def collect_tick(
         await repo.record_collected(mark.id)
         collected += 1
     return CollectTickResult(
-        collected_marks=collected, deleted_objects=deleted, errors=errors, held=held
+        collected_marks=collected, deleted_objects=deleted, errors=errors, superseded=superseded
     )

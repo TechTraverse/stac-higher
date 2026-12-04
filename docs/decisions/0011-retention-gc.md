@@ -1,6 +1,7 @@
 # ADR 0011 — Retention & GC: one marked-then-collected queue
 
-**Status:** accepted (M2-F)
+**Status:** accepted (M2-F); amended by PR #255 (2026-12-03) — the collector
+supersedes marks whose catalog item exists (see the restore bullet below)
 
 ## Context
 
@@ -80,12 +81,17 @@ mark is involved.
 - `asset_gc` rows are retained after collection as a small audit trail of
   byte deletions; M2-G's retention sweeps may prune them later.
 - Restoring an item within the grace window = re-ingest or re-create it. The
-  collector refuses to delete a mark's prefix while its catalog item exists
-  (#223), so the re-created item's bytes are protected: the old mark is held
-  (`collect_after` pushed back one hour each time, a warning logged, counted
-  as `collect_held`) for as long as the item exists. It never closes on its
-  own, and if the item is later deleted again the app's new mark is
-  deduplicated against the still-open old one (partial unique index
-  `asset_gc_open_key_idx`, `ON CONFLICT DO NOTHING`), so the prefix is
-  collected at the old mark's pushed-back `collect_after` (at most about an
-  hour), not after a fresh grace period. Recorded as a residual in ISSUES.
+  collector never deletes bytes while a mark's catalog item exists (#223,
+  PR #255): a due item-scoped mark whose item is in the catalog is
+  **superseded** — closed (`collected_at = now()`, `error = 'superseded:
+  catalog item still exists'`) with no bytes deleted — once it is at least ten
+  minutes overdue (younger marks are left alone: the retention sweep may be
+  between its mark and its delete). The re-created item's bytes are
+  protected and the stale mark stops blocking push finalize. Because the
+  open-key unique index covers only open rows, a later delete of the item
+  writes a fresh mark with a full grace period; the retention sweep also
+  re-marks before every delete attempt, so a delete that failed and later
+  succeeds ends with a mark too. Still imperfect: a failed-then-successful
+  delete whose old mark is still open (not yet ten minutes overdue) reuses
+  that mark and so loses part of its grace; the ten-minute floor is also the
+  only protection against the mark-to-delete race for grace 0.

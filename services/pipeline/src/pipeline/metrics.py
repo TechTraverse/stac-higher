@@ -44,6 +44,7 @@ __all__ = [
     "FINALIZE_BYTES",
     "FINALIZE_ITEMS",
     "GC_FAILURES",
+    "GC_MARKS_SUPERSEDED",
     "INGEST_BYTES",
     "INGEST_EVENTS",
     "INGEST_FETCH_TRANSFERS",
@@ -196,11 +197,17 @@ ALERTS = Counter(
 
 GC_FAILURES = Counter(
     "pipeline_gc_failures_total",
-    "Retention/GC steps that failed or were held back (#223): list_expired "
-    "(expiry query errored), delete_item (catalog delete errored), "
-    "collect_held (due mark skipped because its catalog item still exists), "
-    "collect (storage delete errored)",
+    "Retention/GC steps that failed (#223): list_expired (expiry query "
+    "errored), delete_item (catalog delete errored), collect (storage delete "
+    "or catalog-existence check errored)",
     ["stage"],
+    registry=REGISTRY,
+)
+GC_MARKS_SUPERSEDED = Counter(
+    "pipeline_gc_marks_superseded_total",
+    "Due asset_gc marks closed WITHOUT deleting bytes because their catalog "
+    "item exists again (a re-created id, a failed catalog delete). Expected "
+    "and benign; not a failure (#223)",
     registry=REGISTRY,
 )
 

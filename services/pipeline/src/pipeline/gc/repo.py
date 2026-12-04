@@ -84,10 +84,12 @@ class DueMark:
     id: str
     object_key: str  # key PREFIX under the platform bucket
     #: The catalog item this mark was written for, when it is item-scoped
-    #: (whole-collection and cube marks carry None). The collector refuses to
-    #: delete bytes while that item is still in the catalog.
+    #: (whole-collection and cube marks carry None). The collector never
+    #: deletes bytes while that item is in the catalog: it supersedes the mark.
     collection_id: str | None = None
     item_id: str | None = None
+    #: Seconds past ``collect_after`` (how long the mark has been due).
+    overdue_seconds: float = 0.0
 
 
 class GcRepo(abc.ABC):
@@ -131,10 +133,9 @@ class GcRepo(abc.ABC):
 
     @abc.abstractmethod
     async def delete_item(self, item_id: str, collection_id: str) -> bool:
-        """``pgstac.delete_item`` — failure-tolerant (an item already gone, or
-        a pgstac-less dev DB, must not kill the sweep). True on success.
-        A database error is logged and RAISED — the sweep counts it and moves
-        on; it must never look like success (#223)."""
+        """``pgstac.delete_item``. True on success. A database error is logged
+        and RAISED — the sweep counts it and moves on, so one failing item
+        cannot kill the tick, and a failure never looks like success (#223)."""
 
     @abc.abstractmethod
     async def item_exists(self, item_id: str, collection_id: str) -> bool:
@@ -151,10 +152,11 @@ class GcRepo(abc.ABC):
         """Stamp ``collected_at`` (and clear any prior error)."""
 
     @abc.abstractmethod
-    async def defer_mark(self, mark_id: str, delay_seconds: int, error: str) -> None:
-        """Hold a due mark back: ``collect_after = now() + delay`` and record
-        ``error``. Pushes it behind the rest of the due queue so held marks
-        cannot starve ``list_due_marks`` (#223)."""
+    async def supersede_mark(self, mark_id: str, note: str) -> None:
+        """Close an open mark WITHOUT deleting any bytes (``collected_at =
+        now()``, ``error = note``): its catalog item exists again, so the
+        mark no longer describes bytes that are meant to go (#223). A later
+        delete of the item writes a fresh mark with a full grace period."""
 
     @abc.abstractmethod
     async def record_collect_error(self, mark_id: str, error: str) -> None:
@@ -296,14 +298,19 @@ class PgGcRepo(GcRepo):
     async def list_due_marks(self, limit: int) -> list[DueMark]:  # pragma: no cover
         async with await self._connect() as conn:
             cur = await conn.execute(
-                "SELECT id, object_key, collection_id, item_id FROM stac_higher.asset_gc"
+                "SELECT id, object_key, collection_id, item_id,"
+                "       extract(epoch FROM (now() - collect_after))::float8"
+                "  FROM stac_higher.asset_gc"
                 " WHERE collected_at IS NULL AND collect_after <= now()"
                 " ORDER BY collect_after LIMIT %s",
                 (limit,),
             )
             rows = await cur.fetchall()
         return [
-            DueMark(id=str(r[0]), object_key=r[1], collection_id=r[2], item_id=r[3])
+            DueMark(
+                id=str(r[0]), object_key=r[1], collection_id=r[2], item_id=r[3],
+                overdue_seconds=float(r[4]),
+            )
             for r in rows
         ]
 
@@ -323,14 +330,11 @@ class PgGcRepo(GcRepo):
             )
             await conn.commit()
 
-    async def defer_mark(  # pragma: no cover
-        self, mark_id: str, delay_seconds: int, error: str
-    ) -> None:
+    async def supersede_mark(self, mark_id: str, note: str) -> None:  # pragma: no cover
         async with await self._connect() as conn:
             await conn.execute(
-                "UPDATE stac_higher.asset_gc"
-                " SET collect_after = now() + make_interval(secs => %s), error = %s"
+                "UPDATE stac_higher.asset_gc SET collected_at = now(), error = %s"
                 " WHERE id = %s AND collected_at IS NULL",
-                (delay_seconds, error, mark_id),
+                (note, mark_id),
             )
             await conn.commit()

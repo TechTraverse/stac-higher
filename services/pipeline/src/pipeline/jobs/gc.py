@@ -63,11 +63,11 @@ def register(queue: QueueBackend, settings: Settings) -> None:
                 "collected_marks": result.collected_marks,
                 "deleted_objects": result.deleted_objects,
                 "errors": result.errors,
-                "held": result.held,
+                "superseded": result.superseded,
                 "scheduled_timestamp": timestamp,
             },
         )
-        if result.errors:  # held marks are a hold, not a failure
+        if result.errors:  # superseded marks are expected, not a failure
             raise RuntimeError(f"asset collect had {result.errors} error(s)")
 
     queue.register_periodic(retention_gc, name=RETENTION_JOB_NAME, cron=CRON)
