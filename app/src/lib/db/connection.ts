@@ -13,14 +13,52 @@
 //      (pg/lib/connection-parameters.js: `Object.assign({}, config,
 //      parse(config.connectionString))`), so a DATABASE_URL carrying
 //      `sslmode=`/`sslrootcert=` overrides the `ssl` object built here. Keep
-//      TLS out of the URL and use PGSSLROOTCERT.
-//  (b) With PGSSLROOTCERT unset the config is exactly `{ connectionString }`,
-//      so pg's own PGSSLMODE handling is untouched (today's behaviour).
+//      TLS out of the URL and use PGSSLROOTCERT. The same holds for the
+//      timeouts below: a URL carrying `statement_timeout=` (etc.) silently
+//      wins over the DATABASE_*_MS variables. Keep them out of the URL too.
+//  (b) With PGSSLROOTCERT unset the config carries no `ssl` key, so pg's own
+//      PGSSLMODE handling is untouched (today's behaviour).
+//
+// Timeouts (#219), each a whole number of milliseconds; a malformed value
+// throws, naming the variable. 0 sets no limit from the app: pg sends nothing
+// for a 0 (pg/lib/client.js only sends truthy values), so the database's own
+// setting applies — no limit unless the server, database or role sets one.
+//  - DATABASE_CONNECT_TIMEOUT_MS (10 s): waiting for a pooled or new
+//    connection (pg-pool's `connectionTimeoutMillis`, client side).
+//  - DATABASE_STATEMENT_TIMEOUT_MS (30 s): one statement, server side
+//    (`statement_timeout`; time spent waiting for locks counts).
+//  - DATABASE_IDLE_IN_TRANSACTION_TIMEOUT_MS (60 s): a session idle inside an
+//    open transaction is ended, releasing its locks
+//    (`idle_in_transaction_session_timeout`).
 import { readFileSync } from "node:fs";
 import pg from "pg";
 
 export const DEFAULT_DATABASE_URL =
   "postgresql://username:password@localhost:5433/postgis";
+
+export const DEFAULT_CONNECT_TIMEOUT_MS = 10_000;
+export const DEFAULT_STATEMENT_TIMEOUT_MS = 30_000;
+export const DEFAULT_IDLE_IN_TRANSACTION_TIMEOUT_MS = 60_000;
+
+/** A whole number of milliseconds from `env[name]`; unset or blank → `fallback`. */
+function millisFromEnv(
+  env: Record<string, string | undefined>,
+  name: string,
+  fallback: number,
+): number {
+  const raw = env[name]?.trim();
+  if (!raw) return fallback;
+  if (!/^\d+$/.test(raw)) {
+    throw new Error(
+      `${name} must be a whole number of milliseconds (0 for no app-set limit), got "${raw}"`,
+    );
+  }
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value)) {
+    throw new Error(`${name} is too large: "${raw}"`);
+  }
+  return value;
+}
 
 export function poolConfigFromEnv(
   env: Record<string, string | undefined> = process.env,
@@ -28,6 +66,21 @@ export function poolConfigFromEnv(
 ): pg.PoolConfig {
   const config: pg.PoolConfig = {
     connectionString: env.DATABASE_URL ?? DEFAULT_DATABASE_URL,
+    connectionTimeoutMillis: millisFromEnv(
+      env,
+      "DATABASE_CONNECT_TIMEOUT_MS",
+      DEFAULT_CONNECT_TIMEOUT_MS,
+    ),
+    statement_timeout: millisFromEnv(
+      env,
+      "DATABASE_STATEMENT_TIMEOUT_MS",
+      DEFAULT_STATEMENT_TIMEOUT_MS,
+    ),
+    idle_in_transaction_session_timeout: millisFromEnv(
+      env,
+      "DATABASE_IDLE_IN_TRANSACTION_TIMEOUT_MS",
+      DEFAULT_IDLE_IN_TRANSACTION_TIMEOUT_MS,
+    ),
   };
   const path = env.PGSSLROOTCERT?.trim();
   if (!path) return config;
