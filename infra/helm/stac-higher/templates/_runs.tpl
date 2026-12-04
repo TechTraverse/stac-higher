@@ -120,9 +120,8 @@ of family names). Kueue v0.20 tries the flavors in order and, under the default 
 (whenCanPreempt: TryNextFlavor), moves on to the next one whenever one has no room, so any candidate may be chosen.
 A flavor is a candidate when (a) it covers every resource the pod requests (cpu and memory always, the minimum quota
 being 1; a GPU pod's resource only on a flavor whose family has that gpuResource and quota.gpus > 0, as a zero
-nominal quota admits nothing), (b) each of its nodeLabels the pod's nodeSelector also names has the same value there
-(Kueue reads no other key), and (c) every NoSchedule or NoExecute nodeTaint is tolerated by the pod's tolerations
-(Kubernetes' rule: Exists matches any value, an empty-key Exists every taint; an empty effect every effect).
+nominal quota admits nothing), and its own node labels and taints admit the pod (runsFlavorAdmits: (b) labels, (c)
+taints against the pod's tolerations plus the flavor's own).
 (dict "root" $ "selector" <map> "tolerations" <list> "gpu" <resource or "">)
 */}}
 {{- define "stac-higher.runsKueueCandidates" -}}
@@ -138,15 +137,35 @@ nominal quota admits nothing), (b) each of its nodeLabels the pod's nodeSelector
 {{- $ok = false -}}
 {{- end -}}
 {{- end -}}
-{{- range $k, $v := ($spec.nodeLabels | default dict) -}}
+{{- if not (include "stac-higher.runsFlavorAdmits" (dict "spec" $spec "selector" $.selector "tolerations" $.tolerations)) -}}
+{{- $ok = false -}}
+{{- end -}}
+{{- if $ok -}}
+{{- $out = append $out $g -}}
+{{- end -}}
+{{- end -}}
+{{- toJson $out -}}
+{{- end -}}
+
+{{/*
+K-11: whether a ResourceFlavor's own node labels and taints admit a pod (Kueue's rule, resources aside): "true" or
+"". (b) each nodeLabel the pod's nodeSelector also names has the same value there (Kueue reads no other key); (c)
+every NoSchedule or NoExecute nodeTaint is tolerated by the pod's tolerations plus the flavor's own tolerations, as
+Kueue reads them together (Kubernetes' rule: Exists matches any value, an empty-key Exists every taint; an empty
+effect every effect). (dict "spec" <flavor spec> "selector" <map> "tolerations" <list>)
+*/}}
+{{- define "stac-higher.runsFlavorAdmits" -}}
+{{- $ok := true -}}
+{{- range $k, $v := (.spec.nodeLabels | default dict) -}}
 {{- if and (hasKey $.selector $k) (ne (toString (get $.selector $k)) (toString $v)) -}}
 {{- $ok = false -}}
 {{- end -}}
 {{- end -}}
-{{- range $t := ($spec.nodeTaints | default list) -}}
+{{- $tols := concat (.tolerations | default list) (.spec.tolerations | default list) -}}
+{{- range $t := (.spec.nodeTaints | default list) -}}
 {{- if has $t.effect (list "NoSchedule" "NoExecute") -}}
 {{- $tolerated := false -}}
-{{- range $x := $.tolerations -}}
+{{- range $x := $tols -}}
 {{- $op := $x.operator | default "Equal" -}}
 {{- $key := $x.key | default "" -}}
 {{- $keyOk := or (eq $key $t.key) (and (eq $key "") (eq $op "Exists")) -}}
@@ -161,11 +180,7 @@ nominal quota admits nothing), (b) each of its nodeLabels the pod's nodeSelector
 {{- end -}}
 {{- end -}}
 {{- end -}}
-{{- if $ok -}}
-{{- $out = append $out $g -}}
-{{- end -}}
-{{- end -}}
-{{- toJson $out -}}
+{{- if $ok -}}true{{- end -}}
 {{- end -}}
 
 {{/*

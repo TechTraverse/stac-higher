@@ -2,12 +2,15 @@
 // K-11 (#271): a processRuns family on a node pool the chart does not own, placed by `placement` (a node selector
 // and tolerations, used verbatim) instead of the derived stac-higher.io/flavor label and stac-higher.io/runs taint.
 // Plan docs/superpowers/plans/2026-12-04-k11-existing-node-pools.md (D1–D8).
-import { readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { parse } from "yaml";
 import {
   CHART_DIR,
+  KUBE_VERSION,
   REPO_DIR,
   VALUES_DIR,
   helmReady,
@@ -469,5 +472,59 @@ describe.skipIf(!helmReady())("explicit placement: the kind legs (plan D8)", () 
     for (const scen of ["kind-kueue", "kind-postgres"]) {
       for (const p of profilesOf(render({}, scen)).profiles) expect(p.backend.kubernetes.node_selector, `${scen} ${p.id}`).toEqual({});
     }
+  });
+});
+
+/**
+ * Calls stac-higher.runsFlavorAdmits on hand-made flavors through a probe template in a temporary copy of the chart
+ * (no values file can produce a flavor whose own tolerations meet its own nodeTaints). Returns one verdict per case.
+ */
+function flavorAdmits(cases: { spec: object; selector?: object; tolerations?: object[] }[]): boolean[] {
+  const tmp = mkdtempSync(join(tmpdir(), "k11-probe-"));
+  try {
+    const chart = join(tmp, "chart");
+    cpSync(CHART_DIR, chart, { recursive: true });
+    const json = JSON.stringify(cases.map((c) => ({ spec: c.spec, selector: c.selector ?? {}, tolerations: c.tolerations ?? [] })));
+    writeFileSync(
+      join(chart, "templates", "zz-probe.yaml"),
+      "{{- $out := list -}}\n" +
+        "{{- range $c := `" + json + "` | fromJsonArray -}}\n" +
+        '{{- $out = append $out (include "stac-higher.runsFlavorAdmits" $c) -}}\n' +
+        "{{- end }}\n" +
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: probe\ndata:\n  out: {{ toJson $out | quote }}\n",
+    );
+    const r = spawnSync(
+      "helm",
+      ["template", "x", chart, "--namespace", "stac-higher", "--kube-version", KUBE_VERSION, "-f", join(VALUES_DIR, "base.yaml"), "--show-only", "templates/zz-probe.yaml"],
+      { encoding: "utf8" },
+    );
+    expect(r.status, r.stderr).toBe(0);
+    return (JSON.parse(parse(r.stdout).data.out) as string[]).map((x) => x === "true");
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+describe.skipIf(!helmReady())("explicit placement: the flavor simulation's rules", () => {
+  it("a taint is tolerated by the pod's tolerations plus the flavor's own, as Kueue reads them", () => {
+    const taint = { key: "example.com/t", value: "x", effect: "NoSchedule" };
+    const exists = { key: "example.com/t", operator: "Exists", effect: "NoSchedule" };
+    expect(
+      flavorAdmits([
+        // The flavor's own toleration of its own taint admits a pod that has none (review B).
+        { spec: { nodeTaints: [taint], tolerations: [exists] } },
+        { spec: { nodeTaints: [taint] } },
+        { spec: { nodeTaints: [taint] }, tolerations: [exists] },
+        // An empty-key Exists tolerates every taint; Equal needs the value; an empty effect matches every effect.
+        { spec: { nodeTaints: [taint] }, tolerations: [{ operator: "Exists" }] },
+        { spec: { nodeTaints: [taint] }, tolerations: [{ key: "example.com/t", operator: "Equal", value: "y", effect: "NoSchedule" }] },
+        { spec: { nodeTaints: [taint] }, tolerations: [{ key: "example.com/t", operator: "Equal", value: "x" }] },
+        // PreferNoSchedule is ignored.
+        { spec: { nodeTaints: [{ key: "example.com/soft", effect: "PreferNoSchedule" }] } },
+        // Only the flavor's own label keys are read: a conflicting value refuses, an unnamed key does not.
+        { spec: { nodeLabels: { "example.com/pool": "a" } }, selector: { "example.com/pool": "b" } },
+        { spec: { nodeLabels: { "example.com/pool": "a" } }, selector: { "example.com/zone": "b" } },
+      ]),
+    ).toEqual([true, false, true, true, false, true, true, false, true]);
   });
 });
