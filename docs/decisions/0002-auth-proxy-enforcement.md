@@ -1,6 +1,6 @@
 # ADR 0002 — stac-auth-proxy enforcement scope for Phase 1
 
-Status: accepted (Phase 1); amended 2026-12-03 by this PR (see end) · Date: 2026-07-14
+Status: accepted (Phase 1); amended 2026-12-03 by #266 (see end) · Date: 2026-07-14
 
 ## Context
 
@@ -132,5 +132,5 @@ can also write (see below) so its removal is loud.
 The "reads stay open" scope in this ADR covers the built-in catalog (the
 stac-auth-proxy topology above). It never covered the app's generic
 `/api/proxy`, which fetches arbitrary external hosts server-side; that route
-now answers 401 to anonymous callers (adopting PR: this PR; issue #212). The
+now answers 401 to anonymous callers (adopting PR: #266; issue #212). The
 catalog reads this ADR keeps open are unchanged.
