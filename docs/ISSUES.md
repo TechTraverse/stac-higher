@@ -1135,37 +1135,41 @@ Kubernetes. What Kueue gives and this mode does not:
   default 16-CPU `cpu-default` quota, `standard` (4) and `cpu-large` (2)
   together admit runs asking for 32 CPUs. A family's explicit `capacity`
   applies to each of its profiles, so it cannot express a shared bound
-  either, and the family's `quota` still feeds the ResourceQuota below, so
-  it must hold `capacity` runs at the profile's maximum size. The excess
-  is bounded by the ResourceQuota, not by the nodes: a pod past it is
-  refused, its run is `lost` after 300 s and requeued (next bullet).
+  either; it is the operator's statement of what the family's node pool
+  can hold, and the chart checks it against nothing (on nodes the chart
+  does not render, not even one run's fit to the family quota). What runs
+  past the family quota is bounded by the nodes: such pods read *waiting
+  for a node* until the node pool grows, or the bounded wait below.
 - **Exempt runs sit outside per-profile capacity.** Extractor runs on the
   default profile are admitted against `PROCESS_EXTRACT_MAX_RUNNING`
   (`processRuns.extractMaxRunning`, default 4), not `standard`'s capacity,
   and image scans against `IMAGE_SCAN_CONCURRENCY` (default 1), with the
-  default family's placement. So what the pipeline admits on the default
-  family at once is at most each of its profiles' capacity × that
-  profile's maxima, plus `extractMaxRunning` × `standard`'s maxima, plus
-  the scan concurrency × (1 CPU, `scan_limits.memory_mb`): on the chart's
-  defaults 4 × 4 + 2 × 8 + 4 × 4 + 1 = 49 CPUs against a 16-CPU family
-  quota. The ResourceQuota holds the family's quota plus exactly the scan
-  and extractor headroom (33 CPUs there) and refuses the pods past that;
-  it reserves nothing, so profile runs past the family quota (previous
-  bullet) can take the headroom first.
-- **The cluster-side bound is a ResourceQuota, not the nodes.** Kueue's
-  ClusterQueue quota held every queue-labelled Job; here the chart renders
-  a ResourceQuota `stac-higher-runs` on the runs namespace (every enabled
-  family's quota plus the scan and extractor headroom, spec §7.5), which
-  bounds the requests of the pods the pipeline identity (I-184), or a
-  second pipeline on another database, can have there at once. With
+  default family's placement. So what the pipeline admits at once is each
+  profile's capacity × that profile's maxima, plus `extractMaxRunning` ×
+  `standard`'s maxima, plus the scan concurrency × (1 CPU,
+  `scan_limits.memory_mb`): on the chart's defaults 4 × 4 + 2 × 8 + 4 × 4 +
+  1 = 49 CPUs, 200 704 Mi and 11 pods, against a 16-CPU family quota.
+- **The cluster-side bound is a ResourceQuota, sized as a backstop.**
+  Kueue's ClusterQueue quota held every queue-labelled Job; here the chart
+  renders a ResourceQuota `stac-higher-runs` on the runs namespace equal to
+  the admitted maximum above (cpu and memory requests and limits, one
+  `requests.<gpuResource>` per GPU resource, and `pods`; spec §7.5). It
+  never refuses a run the claim admitted; it bounds the pods the pipeline
+  identity (I-184), or a second pipeline on another database, can have
+  there at once. The family `quota` does not size it; the quota is what a
+  derived capacity comes from and the NodePool limits. With
   `processRuns.nodes.enabled: false` the chart renders no NodePool, so no
-  chart NodePool limit applies; the ResourceQuota is the bound. It does not
-  count Jobs: a Job whose pod it refuses stays without a pod.
+  chart NodePool limit applies and the ResourceQuota is the only bound. It
+  does not count Jobs: a Job whose pod it refuses stays without a pod.
 - **A bounded wait for a node, instead of `waitForPodsReady`.** A Job with
   no started pod 300 s after its creation (no node for its selector, an
   instance shortage, a pod refused by the ResourceQuota) is `lost` with the
   reason, deleted, and its run requeued without spending an attempt (spec
-  §7.5). A run that never gets a node therefore loops, resubmitted every
+  §7.5). The 300 s is fixed (`NODE_WAIT_SECONDS`, the executor's
+  constructor field), not a setting; making it one is a possible follow-up.
+  The bound is checked when the run is reconciled, so a pod that starts
+  just as it fires is requeued without an attempt spent and its Job
+  deleted. A run that never gets a node therefore loops, resubmitted every
   pass with a WARNING, as I-175 describes; Kueue evicts such a run after 10
   minutes and deactivates it after three requeues (I-92). A GPU node whose
   cold start takes longer than 300 s requeues the run once; the
@@ -1850,10 +1854,10 @@ in Kueue's domains at all) and `[not-suspended]`, and the placement policy
 requires every run Job, scans included, to carry one family's placement.
 With no ClusterQueue there is no quota for a Job to bypass; what bounds the
 identity instead is the chart's ResourceQuota `stac-higher-runs` on the runs
-namespace (the families' quotas plus the scans' and exempt extractors'
-headroom, spec §7.5) together with `[single-pod]`: each Job is one pod, and
-the pods' summed requests and limits stay within the quota, whatever the
-pipeline's claim admits. The identity can still create Jobs past it (Jobs
+namespace (the most the claim admits at once, scans and exempt extractors
+included, spec §7.5) together with `[single-pod]`: each Job is one pod, and
+the pods' count and summed requests and limits stay within the quota,
+whatever the identity creates. The identity can still create Jobs past it (Jobs
 are not counted); their pods are refused. Without the chart, or with a
 hand-applied setup, the quota must be applied as well (I-197).
 - Tracked in: `infra/kubernetes/pipeline-role.yaml`, `infra/kueue/common/admission-policy.yaml`, `infra/kubernetes/postgres-admission/`; GitHub #14.

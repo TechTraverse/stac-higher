@@ -342,9 +342,9 @@ def runs_quota_cpu() -> tuple[float, float]:
 def unschedulable_cpu() -> int:
     """A cpu request no node can hold (more than the node's allocatable) that
     the runs namespace's ResourceQuota still admits: the pod is created and
-    stays Unschedulable. The chart's kind values give the quota 6 CPUs (the
-    family's 1, one scan's, four extractors'); the kind leg's runner node has
-    fewer."""
+    stays Unschedulable. The chart's kind values give the quota 6 CPUs
+    (``standard``'s one slot of 1 CPU, one scan's, four extractors'); the kind
+    leg's runner node has fewer."""
     request = int(node_allocatable_cpu()) + 1
     hard, used = runs_quota_cpu()
     assert request <= hard - used, (

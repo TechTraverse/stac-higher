@@ -597,11 +597,13 @@ quota.gpus / gpu_count.max))`, the GPU term only for a GPU profile: that
 many runs at the profile's maximum size fit the quota. The default
 `cpu-default` quota (16 CPU, 64 Gi) gives `standard` (4 CPU, 16 GiB) 4 and
 `cpu-large` (8 CPU, 32 GiB) 2. Each profile of a family gets its own count,
-so their sum can exceed the quota; the runs namespace's ResourceQuota
-(below) refuses the pods past it. A derivation of 0 fails the render naming
-the family, the profile and `capacity`. A family with an explicit
-`capacity` still needs a `quota` that holds that many runs at its
-profiles' maximum size, since the ResourceQuota is built from it. In kueue
+so their sum can exceed the quota; the excess waits for a node. A
+derivation of 0 fails the render naming the family, the profile and
+`capacity`. An explicit `capacity` is the operator's statement of what the
+family's node pool can hold: the chart does not fit it to the family's
+`quota` (and on nodes it does not render, with `processRuns.nodes.enabled:
+false` or `clusterObjects: false`, it does not even check that one run of
+each profile fits that quota). In kueue
 mode no `capacity` is written and an
 explicit one is refused (Kueue's quota admits runs, so it would be
 ignored). A profile document that carries `backend.kubernetes` must include
@@ -615,19 +617,23 @@ is fixed.
 
 **ResourceQuota (postgres mode).** The chart renders a ResourceQuota
 `stac-higher-runs` in `processRuns.namespace` (namespaced, so also with
-`clusterObjects: false`): `requests.cpu` = `limits.cpu` and
-`requests.memory` = `limits.memory` = the enabled families' `quota` summed,
-plus the image scans' headroom (`IMAGE_SCAN_CONCURRENCY` from `pipeline.env`,
-else the pipeline's default 1, × 1 CPU and the image policy's
+`clusterObjects: false`), a backstop equal to the most the pipeline admits
+at once, so it never refuses a run the claim admitted: `requests.cpu` =
+`limits.cpu` and `requests.memory` = `limits.memory` = the sum over every
+profile of its capacity × its `cpu.max` / `memory_mb.max`, plus the image
+scans' headroom (`IMAGE_SCAN_CONCURRENCY` from `pipeline.env`, else the
+pipeline's default 1, × 1 CPU and the image policy's
 `scan_limits.memory_mb`), plus the exempt extractors' headroom
 (`processRuns.extractMaxRunning` × the `standard` profile's `cpu.max` and
-`memory_mb.max`); and one `requests.<gpuResource>` per GPU resource, the sum
-of its families' `quota.gpus`. On the defaults: 33 CPUs and 135 168 Mi
-(16 + 1 + 4 × 4 CPUs; 64 Gi + 4 096 Mi + 4 × 16 384 Mi). It is the
-cluster-side bound on what the pipeline identity can have running in the
-namespace (`docs/ISSUES.md` I-184, I-197); a run pod past it is refused, and
-the run is requeued after the 300 s wait above. None is rendered in kueue
-mode.
+`memory_mb.max`); one `requests.<gpuResource>` per GPU resource, the sum
+over its GPU profiles of capacity × `gpu_count.max`; and `pods`, the sum of
+the capacities plus `extractMaxRunning` plus the scan concurrency. On the
+defaults: 49 CPUs, 200 704 Mi and 11 pods (`standard` 4 × 4 CPUs,
+`cpu-large` 2 × 8, one scan, four extractors × 4). The family `quota` does
+not size it. It is the cluster-side bound on what the pipeline identity can
+have running in the namespace (`docs/ISSUES.md` I-184, I-197); a run pod
+past it is refused, and the run is requeued after the 300 s wait above.
+None is rendered in kueue mode.
 
 **Cluster-scoped objects in postgres mode.** Without Kueue, the runs
 namespace still depends on cluster-scoped objects: the three admission

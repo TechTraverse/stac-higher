@@ -501,8 +501,9 @@ Kubernetes too. Any value other than `kueue` or `postgres` fails startup.
   at the profile's maximum size fit the quota; a family may state its own
   `capacity` instead (a family on node pools the chart does not own, K-11),
   and a derivation of 0 fails the render. Each profile of a family gets its
-  own count, so together they can exceed the quota; the runs namespace's
-  ResourceQuota (below) refuses the pods past it (I-197).
+  own count, so together they can exceed the quota; the excess waits for a
+  node (I-197). An explicit `capacity` is the operator's statement of what
+  the family's node pool holds and is not fitted to the family quota.
 - **The executor.** Its claim capacities come from the executor itself
   (`Executor.claim_capacities`: Docker's `docker.capacity`; Kubernetes none
   with Kueue, `kubernetes.capacity` without). A claimed run's Job carries no
@@ -558,17 +559,21 @@ Kubernetes too. Any value other than `kueue` or `postgres` fails startup.
   each profile's capacity; an `interactive` test run waits behind older
   `triggered` runs and never preempts one.
 - **The cluster-side bound.** The chart renders a ResourceQuota
-  `stac-higher-runs` on the runs namespace: `requests` and `limits` of cpu
-  and memory equal to the enabled families' quotas plus the image scans'
-  headroom (`IMAGE_SCAN_CONCURRENCY`, from `pipeline.env` or the pipeline's
-  default 1, × 1 CPU and the image policy's `scan_limits.memory_mb`) plus the
-  exempt extractors' headroom (`processRuns.extractMaxRunning` × the
-  `standard` profile's `cpu.max` and `memory_mb.max`), and one
-  `requests.<gpuResource>` per GPU resource (the sum of its families'
-  `quota.gpus`). It bounds what the pipeline identity can have running in
-  the namespace, which `[single-pod]` makes one pod per Job (I-184). A pod
-  past it is refused by the API server, its Job has no pod, and the run is
-  `lost` after the wait above.
+  `stac-higher-runs` on the runs namespace, a backstop equal to the most the
+  claim admits at once, never a second scheduler: `requests` and `limits` of
+  cpu and memory are the sum over every profile of its capacity × its
+  `cpu.max` / `memory_mb.max`, plus the image scans' headroom
+  (`IMAGE_SCAN_CONCURRENCY`, from `pipeline.env` or the pipeline's default
+  1, × 1 CPU and the image policy's `scan_limits.memory_mb`) plus the exempt
+  extractors' (`processRuns.extractMaxRunning` × the `standard` profile's
+  `cpu.max` and `memory_mb.max`); one `requests.<gpuResource>` per GPU
+  resource is the sum over its GPU profiles of capacity × `gpu_count.max`;
+  `pods` is the sum of the capacities plus `extractMaxRunning` plus the
+  scan concurrency. The family quota does not size it (it is what a
+  derived capacity comes from, and the NodePool limits). It bounds what the
+  pipeline identity can have running in the namespace, which `[single-pod]`
+  makes one pod per Job (I-184); a pod past it is refused by the API
+  server, its Job has no pod, and the run is `lost` after the wait above.
 - **The chart** renders no `kueue.x-k8s.io` object in this mode (no
   LocalQueue, WorkloadPriorityClasses, ResourceFlavors or ClusterQueue), no
   `queue` in the profiles' blocks, and does not list Kueue as a
