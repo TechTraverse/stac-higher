@@ -18,7 +18,7 @@ import {
   DialogDescription,
   DialogFooter,
 } from "@/components/ui/dialog";
-import { isLoginRequired, PROXY_SIGN_IN_MESSAGE } from "@/lib/stac-api/client";
+import { isLoginRequired, STACINDEX_SIGN_IN_MESSAGE } from "@/lib/stac-api/client";
 import { $catalogs, addCatalog } from "@/stores/catalogStore";
 import { toast } from "sonner";
 
@@ -45,7 +45,7 @@ async function fetchStacIndexApis(): Promise<StacIndexEntry[]> {
     },
   });
   if (!res.ok) {
-    if (await isLoginRequired(res)) throw new Error(PROXY_SIGN_IN_MESSAGE);
+    if (isLoginRequired(res)) throw new Error(STACINDEX_SIGN_IN_MESSAGE);
     throw new Error(`StacIndex fetch failed: ${res.status} ${res.statusText}`);
   }
   const data = (await res.json()) as StacIndexEntry[];

@@ -5,12 +5,15 @@ import { AlertCircle } from "lucide-react";
 interface ErrorStateProps {
   title?: string;
   message: string;
+  /** Optional muted second line under the message. */
+  hint?: string;
   onRetry?: () => void;
 }
 
 export function ErrorState({
   title = "Something went wrong",
   message,
+  hint,
   onRetry,
 }: ErrorStateProps) {
   return (
@@ -18,7 +21,10 @@ export function ErrorState({
       <CardContent className="flex flex-col items-center justify-center py-12 text-center">
         <AlertCircle className="h-12 w-12 text-destructive mb-4" />
         <h3 className="text-lg font-medium mb-2">{title}</h3>
-        <p className="text-sm text-muted-foreground mb-4 max-w-sm">{message}</p>
+        <p className={`text-sm text-muted-foreground max-w-sm ${hint ? "mb-2" : "mb-4"}`}>
+          {message}
+        </p>
+        {hint && <p className="text-xs text-muted-foreground mb-4 max-w-sm">{hint}</p>}
         {onRetry && (
           <Button variant="outline" onClick={onRetry}>
             Try Again

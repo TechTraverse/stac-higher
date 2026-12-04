@@ -105,7 +105,7 @@ and for the process-runtime images re-add the new `:latest` digest on
 | `CREDENTIALS_MASTER_KEY` | AES-256-GCM key for write-only connection credentials — dev key command in [`connections.md`](connections.md). |
 | `CATALOG_BFF_SHARED_SECRET` | Stamps `X-BFF-Auth` on BFF writes so the enforced proxy exempts app writes (ADR 0015). |
 | `SAFE_FETCH_ALLOW_HOSTS` | `safeFetch` blocks private/loopback targets; for dev against local pgstac it must be `localhost,127.0.0.1` (the `.env.example` value), exported into the dev server's shell like the master key (`set -a; source ../.env; set +a` before `npm run dev`); without it, creating a collection 403s. `SAFE_FETCH_LOG=0` silences its logs. |
-| `PROXY_AUTH_TOKEN` | Optional; makes `/api/proxy` require an `X-Proxy-Auth` header. `/api/proxy` always rejects `Sec-Fetch-Site: cross-site`. |
+| `PROXY_AUTH_TOKEN` | Optional; makes `/api/proxy` require an `X-Proxy-Auth` header (on top of the login it always requires). `/api/proxy` always rejects `Sec-Fetch-Site: cross-site`. |
 | Auth (`AUTH_MODE`, OIDC issuer/client, claims mapping, `AUTH_BEARER_AUDIENCE_CLAIM`) | Full reference: [`auth.md`](auth.md). Dev-bypass is the default in dev — a static operator identity, so unit tests and e2e need no IdP. |
 | `STAGING_*` | Pipeline-side TTL sweep of abandoned `staging/` uploads. |
 | `CUBE_SNAPSHOT_RETENTION_SECONDS`, `CUBE_REPO_WARN_BYTES` | Pipeline-side cube maintenance (Z-6): snapshots older than the retention (default `3600`, at least `300`) are expired and garbage-collected on sinks with a window; a repository at or above the byte threshold (default 1 GiB) makes the sink's `last_maintenance.status` `attention`. Reference: [`monitoring.md`](monitoring.md) "Cube repositories". |
@@ -160,7 +160,7 @@ requests are rows the pipeline drains (ADR 0004).
 
 | Route | Method(s) | Purpose |
 |---|---|---|
-| `/api/proxy` | ALL | CORS proxy (`X-Proxy-Target` + `X-Proxy-Endpoint` headers) |
+| `/api/proxy` | ALL | CORS proxy (`X-Proxy-Target` + `X-Proxy-Endpoint` headers); requires login (401 + `X-Proxy-Login-Required: 1` when anonymous) |
 | `/api/extensions` | GET, POST | List / create extensions |
 | `/api/extensions/[id]` | GET, PUT, DELETE | Get / update / delete an extension |
 | `/api/extensions/[id]/schema` | GET | Serve extension as JSON Schema |

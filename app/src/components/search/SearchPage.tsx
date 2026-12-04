@@ -3,6 +3,7 @@ import { useStore } from "@nanostores/react";
 import { $catalogs, BUILT_IN_CATALOG_ID } from "@/stores/catalogStore";
 import { itemHref } from "@/lib/browse/paths";
 import { useCollections } from "@/lib/query/collections";
+import { loginHint } from "@/lib/stac-api/login-required";
 import { useStacSearch } from "@/lib/query/search";
 import type { StacSearchBody } from "@/lib/stac-api/types";
 import { AppShell } from "@/components/layout/AppShell";
@@ -254,6 +255,7 @@ function SearchInner() {
                       ? error.message
                       : "Search failed"
                   }
+                  hint={loginHint(error)}
                   onRetry={() => refetch()}
                 />
               ) : items.length === 0 ? (

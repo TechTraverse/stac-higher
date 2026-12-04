@@ -6,6 +6,12 @@ import {
   PROXY_SIGN_IN_MESSAGE,
 } from "@/lib/stac-api/client";
 import { StacApiError } from "@/lib/stac-api/types";
+import {
+  createLoginRequiredError,
+  isLoginRequiredError,
+  loginHint,
+  retryUnlessLoginRequired,
+} from "@/lib/stac-api/login-required";
 
 const mockFetch = vi.fn();
 vi.stubGlobal("fetch", mockFetch);
@@ -73,7 +79,32 @@ describe("external catalog read through /api/proxy while signed out (#212)", () 
   });
 
   it("isLoginRequired ignores a 401 without the proxy's header", async () => {
-    expect(await isLoginRequired(json({ error: "Unauthorized" }, 401))).toBe(false);
-    expect(await isLoginRequired(new Response("x", { status: 401 }))).toBe(false);
+    expect(isLoginRequired(json({ error: "Unauthorized" }, 401))).toBe(false);
+    expect(isLoginRequired(new Response("x", { status: 401 }))).toBe(false);
+  });
+});
+
+describe("typed login-required error", () => {
+  it("stacFetch throws a typed login-required error with the unchanged message", async () => {
+    mockFetch.mockResolvedValue(
+      json({ code: "unauthenticated" }, 401, { "X-Proxy-Login-Required": "1" }),
+    );
+    const err = await failure();
+    expect(err).toBeInstanceOf(StacApiError);
+    expect(isLoginRequiredError(err)).toBe(true);
+    expect(err.message).toBe(PROXY_SIGN_IN_MESSAGE);
+    expect(loginHint(err)).toMatch(/Proxy through server/);
+  });
+
+  it("other errors have no marker and no hint", () => {
+    const e = new StacApiError("boom", 401);
+    expect(isLoginRequiredError(e)).toBe(false);
+    expect(loginHint(e)).toBeUndefined();
+  });
+
+  it("default retry: none for login-required, one for anything else", () => {
+    expect(retryUnlessLoginRequired(0, createLoginRequiredError())).toBe(false);
+    expect(retryUnlessLoginRequired(0, new Error("x"))).toBe(true);
+    expect(retryUnlessLoginRequired(1, new Error("x"))).toBe(false);
   });
 });

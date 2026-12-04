@@ -1,7 +1,14 @@
 import { $builtInCatalog, $catalogs } from "@/stores/catalogStore";
 import type { StacCatalog } from "@/stores/catalogStore";
 import { LOGIN_REQUIRED_HEADER } from "@/lib/http/login-required";
+import { createLoginRequiredError } from "./login-required";
 import { StacApiError } from "./types";
+
+export {
+  createLoginRequiredError,
+  PROXY_SIGN_IN_MESSAGE,
+  STACINDEX_SIGN_IN_MESSAGE,
+} from "./login-required";
 
 interface FetchOptions {
   method?: string;
@@ -28,11 +35,9 @@ function isReadShapedPost(method: string, path: string): boolean {
   );
 }
 
-export const PROXY_SIGN_IN_MESSAGE = "Sign in to browse external catalogs";
-
 /** True for the proxy's own login-required 401 (marked by a header only the
  * proxy route sets), never an upstream's body. */
-export async function isLoginRequired(response: Response): Promise<boolean> {
+export function isLoginRequired(response: Response): boolean {
   return (
     response.status === 401 &&
     response.headers.get(LOGIN_REQUIRED_HEADER) === "1"
@@ -111,8 +116,8 @@ export async function stacFetch<T>(
 
   if (!response.ok) {
     // The proxy requires a login (#212); say so instead of a bare 401.
-    if (fetchUrl === "/api/proxy" && (await isLoginRequired(response))) {
-      throw new StacApiError(PROXY_SIGN_IN_MESSAGE, 401);
+    if (fetchUrl === "/api/proxy" && isLoginRequired(response)) {
+      throw createLoginRequiredError();
     }
     let detail: string | undefined;
     try {

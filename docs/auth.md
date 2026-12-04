@@ -251,7 +251,7 @@ The permission guard (`src/lib/authz/guard.ts`, called from
 - **Login-only utilities**: `/api/proxy` (every method), `POST /api/extensions/preview` and
   `/api/extensions/resolve-schema` fetch a caller-supplied URL server-side, so
   they answer `401` to anonymous callers (any signed-in account is enough, even one with no roles; the
-  guard does not gate them, the routes check `locals.auth`). That is only as strong as the identity provider's registration policy: if anyone can register, anyone can sign in and use these. `/api/proxy` never forwards the caller's `Authorization` or `Cookie` upstream, and its own 401 carries `X-Proxy-Login-Required: 1`, which is how the client tells it from an upstream catalog's 401. `resolve-schema`
+  guard does not gate them, the routes check `locals.auth`). That is only as strong as the identity provider's registration policy: if anyone can register, anyone can sign in and use these. `/api/proxy` never forwards the caller's `Authorization` or `Cookie` upstream, and its own 401 carries `X-Proxy-Login-Required: 1`, which is how the client tells it from an upstream catalog's 401. Catalogs imported from STAC Index are proxied by default, so signed-out users see the sign-in message for those; a catalog that allows direct browser access works signed out with "Proxy through server" turned off. `resolve-schema`
   is also called by the extension panels on the item and collection forms,
   whose pages have no login gate: an anonymous visitor sees the panel's
   error line "Sign in to load this extension's fields" instead of the fields. `/api/proxy` is the

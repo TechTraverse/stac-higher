@@ -5,6 +5,7 @@ import { CollectionMetadata } from "@/components/collections/CollectionMetadata"
 import { ItemCard } from "@stac-higher/shared";
 import { JsonViewer } from "@stac-higher/shared";
 import { ErrorState } from "@stac-higher/shared";
+import { loginHint } from "@/lib/stac-api/login-required";
 import { Skeleton } from "@stac-higher/shared";
 import { Button } from "@stac-higher/shared";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -66,6 +67,7 @@ function BrowseCollectionInner({
           message={
             error instanceof Error ? error.message : "Collection not found"
           }
+          hint={loginHint(error)}
           onRetry={() => refetch()}
         />
       ) : (

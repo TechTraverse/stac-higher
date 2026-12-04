@@ -71,7 +71,7 @@ function CatalogCard({
       if (res.ok) {
         setStatus("ok");
         toast.success(`Connected to ${catalog.name}`);
-      } else if (catalog.proxy && (await isLoginRequired(res))) {
+      } else if (catalog.proxy && isLoginRequired(res)) {
         setStatus("error");
         toast.error(PROXY_SIGN_IN_MESSAGE);
       } else {
