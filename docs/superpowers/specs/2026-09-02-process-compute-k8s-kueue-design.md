@@ -16,6 +16,10 @@ Operator docs); the facts this spec leans on are cited inline and the
 unverified ones are listed in §15.
 **Decides:** ADR 0019. **Issues addressed:** I-61 (cloud half re-decided),
 I-81 (cancel verb, K-4). **Issues opened:** I-92…I-96.
+**Amended 2026-12-04 (K-10, GitHub #270):** Kueue is optional. A second
+admission mode runs the Kubernetes executor with Postgres as the only queue
+(§3.4's `capacity`, the §7 opening, §7.5, §8); plan
+`docs/superpowers/plans/2026-12-04-k10-postgres-admission.md`.
 
 ---
 
@@ -174,7 +178,8 @@ The route reads the file at request time, cached per process lifetime.
     "node_selector": { "stac-higher.io/flavor": "gpu-l4" },  // MUST equal the ResourceFlavor's nodeLabels
     "tolerations": [ { "key": "nvidia.com/gpu", "operator": "Exists", "effect": "NoSchedule" } ],
     "runtime_class": null,                         // "nvidia" where the CNI/toolkit needs it (k3d)
-    "extended_resources": { "nvidia.com/gpu": "gpu_count" }  // which resource carries the GPU count
+    "extended_resources": { "nvidia.com/gpu": "gpu_count" },  // which resource carries the GPU count
+    "capacity": 2                                  // concurrent runs on this profile; postgres admission only (§7.5)
   },
   "docker": {
     "device_requests": [ { "Driver": "nvidia", "Count": -1, "Capabilities": [["gpu"]] } ],
@@ -188,6 +193,11 @@ flavor by matching the Workload's node selector against flavor labels and
 injects the flavor's `tolerations` on admission (it does **not** add
 tolerations for flavor `nodeTaints` — the pod must carry them, which is why
 the profile lists them). Verified against the Kueue ResourceFlavor docs.
+
+`kubernetes.capacity` (K-10) is read only when Postgres admits Kubernetes
+runs (§7.5): a positive integer, or absent/null for unbounded, exactly as
+`docker.capacity`. With Kueue its quota bounds a profile and the field is
+never read; the chart writes it only in postgres mode.
 
 ## 4. Runtime contract change
 
@@ -392,6 +402,13 @@ token mounted.
 Kueue **v0.20.8** (pinned by K-6; v0.19.2 when this spec was written — the 0.19 line leaves support and v0.20 serves only `v1beta2`), installed with server-side apply, on
 Kubernetes **1.34+** (the versions Kueue tests against).
 
+**Kueue is optional (K-10).** `PROCESS_K8S_ADMISSION` (chart:
+`processRuns.admission`) chooses who admits a run on Kubernetes. `kueue`,
+the default, is §7.1–§7.4: Kueue's quota, priorities and preemption. With
+`postgres` the pipeline's claim admits runs as it does on Docker and the
+cluster needs no Kueue at all (§7.5). §7.1–§7.4 describe the `kueue` mode
+only.
+
 ### 7.1 Objects (slice 1)
 
 - One **ResourceFlavor per profile family**: `cpu-default` (no labels — any
@@ -457,6 +474,69 @@ field names. Slice 1 runs a single queue; the `queue` field and the
 per-run `group` label are in place so the split is a manifest change and a
 profile-file change, not a code change. I-96.
 
+### 7.5 Without Kueue: Postgres admits (K-10)
+
+Kueue is a cluster-wide add-on with admission webhooks; a small or shared
+cluster may not want it for one application, and without it nothing else in
+the executor needs to change. On Docker the claim already admits each run
+against its profile's capacity under a per-profile advisory lock (K-3, §8);
+`PROCESS_K8S_ADMISSION=postgres` makes that claim the only queue on
+Kubernetes too. Any value other than `kueue` or `postgres` fails startup.
+
+- **Capacity.** A profile's `backend.kubernetes.capacity` (§3.4) is the
+  number of its runs the claim admits at once; a run past it stays `queued`
+  as *Waiting for capacity* (`pending_capacity`, `next_attempt_at` 15 s out,
+  no attempt spent) and is woken when a run on the same profile leaves
+  `running`. Null is unbounded. The extractor pool
+  (`PROCESS_EXTRACT_MAX_RUNNING`) applies unchanged. The chart derives each
+  profile's capacity from its family's quota as `floor(min(quota.cpu /
+  cpu.max, quota.memoryGi × 1024 / memory_mb.max, quota.gpus /
+  gpu_count.max))` (the GPU term only for a GPU profile), so that many runs
+  at the profile's maximum size fit the quota; a family may state its own
+  `capacity` instead (a family on node pools the chart does not own, K-11),
+  and a derivation of 0 fails the render. Each profile of a family gets its
+  own count, so together they can exceed the quota; the excess waits for a
+  node (§7.3's Karpenter path), bounded by the NodePool limits (I-197).
+- **The executor.** Its claim capacities come from the executor itself
+  (`Executor.claim_capacities`: Docker's `docker.capacity`; Kubernetes none
+  with Kueue, `kubernetes.capacity` without). A claimed run's Job carries no
+  label or annotation in Kueue's domains and is never suspended, so the
+  scheduler places its pod at once; no Workload is read or watched. A pod
+  that cannot be placed reads *Waiting for capacity* with the scheduler's
+  words ("waiting for a node"), as in kueue mode. There is no
+  `waitForPodsReady`: such a run holds its profile's slot until the
+  credential requeue (§5.4) resubmits it, if its credentials expire at all
+  (I-197).
+- **Image scans.** A scan has no profile; with Kueue the flavor places it at
+  admission (I-195). Here it carries `PROCESS_K8S_SCAN_PLACEMENT`, a JSON
+  object with `backend.kubernetes`' `node_selector`, `tolerations` and
+  `runtime_class`, which the chart renders from the default family. Setting
+  it in kueue mode fails startup.
+- **Admission policies.** `infra/kubernetes/postgres-admission/admission-policy.yaml`
+  holds the same three policies and bindings as
+  `infra/kueue/common/admission-policy.yaml`, without the four rules that
+  assume Kueue (`[queue-label]`, `[priority-class]`, `[kueue-keys]`,
+  `[suspended]`) and with `[no-kueue-keys]`: no label or annotation in the
+  `kueue.x-k8s.io` domain or a subdomain, on the Job or its pod template. A
+  pipeline and a cluster in different modes therefore fail the first Job at
+  create, either way round, with the rule's id. The chart's placement
+  policy has no "a scan may carry no placement" branch in this mode: every
+  run Job, scans included, carries exactly one family's placement.
+- **RBAC.** The pipeline's Role has no `kueue.x-k8s.io` grant
+  (`infra/kubernetes/postgres-admission/pipeline-role.yaml`, `pipeline-role.yaml`
+  minus those rules).
+- **No priorities, no preemption.** Runs are admitted oldest first within
+  each profile's capacity; an `interactive` test run waits behind older
+  `triggered` runs and never preempts one. Nothing on the cluster bounds the
+  number of Jobs the pipeline creates except the NodePool limits (I-197).
+- **The chart** renders no `kueue.x-k8s.io` object in this mode (no
+  LocalQueue, WorkloadPriorityClasses, ResourceFlavors or ClusterQueue) and
+  does not list Kueue as a prerequisite; it still needs the cluster-scoped
+  admission and placement policies (chart README, "Process runs").
+
+Switching a deployment between the modes strands the runs in flight (I-182):
+drain first.
+
 ## 8. Local and CI parity
 
 - **DockerExecutor** gains `NanoCpus` (from `cpu`), `DeviceRequests` (from
@@ -473,6 +553,15 @@ profile-file change, not a code change. I-96.
   under a 1-CPU quota → admitted → exited; cancel; reap; list_launched
   under a broken API URL raises). No GPU in CI; the GPU path is covered by
   the profile mapping unit tests plus the cluster gate leg.
+  **K-10:** the kind job is a matrix over the admission mode. The `kueue`
+  leg is the one above. The `postgres` leg installs no Kueue, applies
+  `infra/kubernetes/postgres-admission/`, and runs the shared executor suite
+  (a run, a cancel, a timeout) plus its own module: no Kueue on the
+  cluster, an image scan with the chart's scan placement, the variant
+  policy's rules, a mode mismatch refused, and, against a pgstac service
+  with the app's migrations, a second run on a one-slot profile that waits
+  for capacity in the claim and starts when the first one's verdict frees
+  the slot.
 - **Linux dev with a GPU**: NVIDIA's `nvkind` (kind + CDI) works;
   `k3d` needs a custom CUDA-enabled K3s image and `runtimeClassName:
   nvidia` (the profile's `runtime_class` field exists for this). Neither
