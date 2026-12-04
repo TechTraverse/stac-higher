@@ -231,10 +231,11 @@ locals {
 resource "aws_iam_role" "workload" {
   for_each = local.workloads
 
-  name               = local.role_name[each.key]
-  description        = "stac-higher ${each.key} (${var.workload_identity})"
-  assume_role_policy = local.trust[each.key]
-  tags               = var.tags
+  name                 = local.role_name[each.key]
+  description          = "stac-higher ${each.key} (${var.workload_identity})"
+  assume_role_policy   = local.trust[each.key]
+  permissions_boundary = var.permissions_boundary_arn
+  tags                 = var.tags
 
   lifecycle {
     precondition {
@@ -261,6 +262,7 @@ resource "aws_iam_role" "process_run" {
   description          = "stac-higher process runs: the ceiling the per-run session policy narrows"
   assume_role_policy   = local.process_run_trust
   max_session_duration = 3600
+  permissions_boundary = var.permissions_boundary_arn
   tags                 = var.tags
 
   # IAM refuses a trust principal that does not exist yet, and the trust

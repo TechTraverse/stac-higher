@@ -26,11 +26,11 @@ deployment.
 | [`kms`](modules/kms/README.md) | The platform KMS key and alias | `name_prefix`, `deletion_window_in_days` | `key_arn`, `key_id`, `alias_name`, `alias_arn` |
 | [`storage`](modules/storage/README.md) | The platform bucket: SSE-KMS, public access blocked, versioning off, TLS-only, CORS | `name_prefix`, `kms_key_arn`, `cors_allowed_origins`, `name`, `force_destroy` | `bucket_name`, `bucket_arn`, `bucket_regional_domain_name`, `kms_key_arn` |
 | [`secrets`](modules/secrets/README.md) | Per-role DB passwords and platform secrets in Secrets Manager (KMS) | `name_prefix`, `kms_key_arn`, `recovery_window_in_days` | `secret_arns`, `secret_names`, `db_role_names` |
-| [`registry`](modules/registry/README.md) | ECR pull-through cache rules, repository creation templates, mirror prefixes | `name_prefix`, `kms_key_arn`, `ghcr_credentials_secret_arn`, `enable_dockerhub`, `enable_quay`, `ecr_prefixes`, `image_tag_mutability` | `registry_host`, `mirror_prefixes`, `ghcr_mirror_prefix`, `repository_creation_role_arn` |
+| [`registry`](modules/registry/README.md) | ECR pull-through cache rules, repository creation templates, mirror prefixes | `name_prefix`, `kms_key_arn`, `ghcr_credentials_secret_arn`, `enable_dockerhub`, `enable_quay`, `ecr_prefixes`, `image_tag_mutability`, `permissions_boundary_arn` | `registry_host`, `mirror_prefixes`, `ghcr_mirror_prefix`, `repository_creation_role_arn` |
 | [`database`](modules/database/README.md) | RDS PostgreSQL 17: subnet group, security group (5432 from allowed groups only), pgstac parameter group with `rds.force_ssl`, RDS-managed master secret | `name_prefix`, `kms_key_arn`, `vpc_id`, `subnet_ids`, `allowed_security_group_ids`, `instance_class`, `parameter_overrides`, `ca_cert_identifier`, `apply_immediately` | `address`, `port`, `db_name`, `master_user_secret_arn`, `security_group_id`, `ca_cert_identifier` |
-| [`identity`](modules/identity/README.md) | App, pipeline, titiler and cube-server roles, the process-run role, and Pod Identity associations or IRSA trust | `name_prefix`, `kms_key_arn`, `bucket_arn`, `workload_identity`, `cluster_name`, `oidc_provider_arn`, `namespace`, `service_accounts` | `role_arns`, `process_run_role_arn`, `pod_identity_association_ids`, `namespace`, `service_accounts` |
+| [`identity`](modules/identity/README.md) | App, pipeline, titiler and cube-server roles, the process-run role, and Pod Identity associations or IRSA trust | `name_prefix`, `kms_key_arn`, `bucket_arn`, `workload_identity`, `cluster_name`, `oidc_provider_arn`, `namespace`, `service_accounts`, `permissions_boundary_arn` | `role_arns`, `process_run_role_arn`, `pod_identity_association_ids`, `namespace`, `service_accounts` |
 | [`cognito`](modules/cognito/README.md) | Optional user pool (admin-created users), role and data groups, public PKCE client, hosted domain | `name_prefix`, `callback_urls`, `logout_urls`, `domain_prefix`, `role_groups`, `data_groups` | `issuer_url`, `client_id`, `hosted_domain`, `claims_mapping`, `user_pool_id` |
-| [`demo-destination`](modules/demo-destination/README.md) | Optional second bucket, write-only IAM user, its access key in Secrets Manager | `name_prefix`, `kms_key_arn`, `name`, `force_destroy`, `recovery_window_in_days` | `bucket_name`, `user_name`, `credentials_secret_arn` |
+| [`demo-destination`](modules/demo-destination/README.md) | Optional second bucket, write-only IAM user, its access key in Secrets Manager | `name_prefix`, `kms_key_arn`, `name`, `force_destroy`, `recovery_window_in_days`, `permissions_boundary_arn` | `bucket_name`, `user_name`, `credentials_secret_arn` |
 | [`stac-higher`](modules/stac-higher/README.md) | The composition: all of the above (cognito and demo-destination optional), the S3 prefix list lookup and the External Secrets read policy | `name_prefix`, `app_url`, `ghcr_credentials_secret_arn`, `vpc_id`, `db_subnet_ids`, `db_allowed_security_group_ids`, `cluster_name` or `oidc_provider_arn`, `enable_cognito`, `enable_demo_destination` | `helm_values`, `helm_values_yaml`, `external_secrets_policy_json`, plus every module output |
 
 The Kubernetes side (the Helm chart that consumes `helm_values`) is documented in
@@ -179,6 +179,9 @@ Rules:
 - `iam:PassRole` on the registry module's repository-creation role for the
   deploying principal (every mode; see its README).
 - The cluster's IAM OIDC provider (`irsa` mode).
+- The permissions-boundary policy, when the account requires one on every
+  role and user it creates: pass its ARN as `permissions_boundary_arn` (see
+  the [composition README](modules/stac-higher/README.md)).
 - The External Secrets Operator's role, which `external_secrets_policy_json`
   is attached to.
 - The RDS CA bundle matching `caCertIdentifier`, supplied in the

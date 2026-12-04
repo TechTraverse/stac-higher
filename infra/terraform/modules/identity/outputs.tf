@@ -37,3 +37,11 @@ output "service_accounts" {
   description = "Pass-through of the ServiceAccount names the roles are bound to."
   value       = var.service_accounts
 }
+
+output "permissions_boundaries" {
+  description = "Permissions boundary of each role this module creates, keyed app, pipeline, titiler, cube_server, process_run; null where none is set."
+  value = merge(
+    { for k, r in aws_iam_role.workload : k => r.permissions_boundary },
+    { process_run = aws_iam_role.process_run.permissions_boundary },
+  )
+}

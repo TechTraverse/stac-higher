@@ -27,3 +27,8 @@ output "credentials_secret_name" {
   description = "Name of the Secrets Manager entry holding the user's access key."
   value       = aws_secretsmanager_secret.this.name
 }
+
+output "user_permissions_boundary" {
+  description = "Permissions boundary of the write-only IAM user; null when none is set."
+  value       = aws_iam_user.this.permissions_boundary
+}

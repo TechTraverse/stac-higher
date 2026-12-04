@@ -27,4 +27,5 @@ module "stac_higher" {
   cluster_name                  = var.cluster_name
   enable_cognito                = var.enable_cognito
   enable_demo_destination       = var.enable_demo_destination
+  permissions_boundary_arn      = var.permissions_boundary_arn
 }

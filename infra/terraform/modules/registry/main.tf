@@ -95,10 +95,11 @@ resource "aws_ecr_pull_through_cache_rule" "this" {
 }
 
 resource "aws_iam_role" "repository_creation" {
-  name               = "${var.name_prefix}-ecr-repo-creation"
-  description        = "Lets ECR create and tag pull-through cache repositories encrypted with the platform key."
-  assume_role_policy = local.assume_role_policy
-  tags               = var.tags
+  name                 = "${var.name_prefix}-ecr-repo-creation"
+  description          = "Lets ECR create and tag pull-through cache repositories encrypted with the platform key."
+  assume_role_policy   = local.assume_role_policy
+  permissions_boundary = var.permissions_boundary_arn
+  tags                 = var.tags
 }
 
 resource "aws_iam_role_policy" "repository_creation" {

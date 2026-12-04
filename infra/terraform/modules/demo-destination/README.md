@@ -12,6 +12,10 @@ The user can `s3:PutObject` and `s3:AbortMultipartUpload` on the bucket's object
 
 The access key and its secret sit in Terraform state (I-154). Protect the state backend accordingly. This module is for test environments, not production.
 
+## Permissions boundary
+
+`permissions_boundary_arn` (default `null`) sets an IAM managed policy as the user's permissions boundary, for accounts that refuse user creation without one. The boundary must allow the grants above, or the connection test and delivery fail with AccessDenied. `user_permissions_boundary` reports it.
+
 ## Inputs and outputs
 
 See `variables.tf` and `outputs.tf`. Outputs name the bucket, the user and the secret; the key itself is never an output. The secret value is `{"access_key_id","secret_access_key"}`.

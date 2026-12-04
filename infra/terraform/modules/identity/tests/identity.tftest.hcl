@@ -365,3 +365,52 @@ run "outputs_known_at_plan" {
     error_message = "run role ARN"
   }
 }
+
+run "no_permissions_boundary_by_default" {
+  command = plan
+  assert {
+    condition = (
+      alltrue([for k, r in aws_iam_role.workload : r.permissions_boundary == null])
+      && aws_iam_role.process_run.permissions_boundary == null
+    )
+    error_message = "no role carries a boundary when permissions_boundary_arn is unset"
+  }
+}
+
+run "permissions_boundary_on_every_role" {
+  command = plan
+  variables {
+    permissions_boundary_arn = "arn:aws-us-gov:iam::000000000000:policy/boundaries/example-boundary"
+  }
+  assert {
+    condition = (
+      length(aws_iam_role.workload) == 4
+      && alltrue([for k, r in aws_iam_role.workload : r.permissions_boundary == var.permissions_boundary_arn])
+      && aws_iam_role.process_run.permissions_boundary == var.permissions_boundary_arn
+    )
+    error_message = "every workload role and the process-run role carry the boundary"
+  }
+  assert {
+    condition     = output.permissions_boundaries == { app = var.permissions_boundary_arn, pipeline = var.permissions_boundary_arn, titiler = var.permissions_boundary_arn, cube_server = var.permissions_boundary_arn, process_run = var.permissions_boundary_arn }
+    error_message = "the output reports the boundary of all five roles"
+  }
+}
+
+run "permissions_boundary_accepts_an_aws_managed_policy" {
+  command = plan
+  variables {
+    permissions_boundary_arn = "arn:aws-cn:iam::aws:policy/PowerUserAccess"
+  }
+  assert {
+    condition     = aws_iam_role.process_run.permissions_boundary == "arn:aws-cn:iam::aws:policy/PowerUserAccess"
+    error_message = "an AWS managed policy in another partition is a valid boundary"
+  }
+}
+
+run "permissions_boundary_rejects_a_bare_name" {
+  command = plan
+  variables {
+    permissions_boundary_arn = "example-boundary"
+  }
+  expect_failures = [var.permissions_boundary_arn]
+}

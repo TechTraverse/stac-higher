@@ -17,3 +17,8 @@ output "repository_creation_role_arn" {
   description = "ARN of the IAM role ECR uses to create cached repositories."
   value       = aws_iam_role.repository_creation.arn
 }
+
+output "repository_creation_role_permissions_boundary" {
+  description = "Permissions boundary of the repository-creation role; null when none is set."
+  value       = aws_iam_role.repository_creation.permissions_boundary
+}

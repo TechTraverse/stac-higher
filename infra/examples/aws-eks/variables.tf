@@ -57,3 +57,9 @@ variable "enable_demo_destination" {
   type        = bool
   default     = true
 }
+
+variable "permissions_boundary_arn" {
+  description = "IAM managed policy ARN set as the permissions boundary of every role and user the modules create; null for none. Set it when the account refuses IAM principal creation without one."
+  type        = string
+  default     = null
+}

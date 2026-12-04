@@ -53,6 +53,7 @@ module "registry" {
   quay_credentials_secret_arn      = var.quay_credentials_secret_arn
   ecr_prefixes                     = var.ecr_prefixes
   image_tag_mutability             = var.image_tag_mutability
+  permissions_boundary_arn         = var.permissions_boundary_arn
 }
 
 module "database" {
@@ -95,6 +96,8 @@ module "identity" {
   oidc_provider_arn = var.oidc_provider_arn
   namespace         = var.namespace
   service_accounts  = var.service_accounts
+
+  permissions_boundary_arn = var.permissions_boundary_arn
 }
 
 module "cognito" {
@@ -123,6 +126,8 @@ module "demo_destination" {
   kms_key_arn             = module.kms.key_arn
   force_destroy           = var.demo_destination_force_destroy
   recovery_window_in_days = var.secrets_recovery_window_in_days
+
+  permissions_boundary_arn = var.permissions_boundary_arn
 }
 
 locals {

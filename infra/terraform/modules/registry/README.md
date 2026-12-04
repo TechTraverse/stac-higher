@@ -16,6 +16,7 @@ ECR pull-through cache for the upstream registries the platform's images come fr
 | `quay_credentials_secret_arn` | string | `null` | Optional: Quay needs none for public images. |
 | `ecr_prefixes` | object | `{ ghcr = "ghcr", dockerhub = "docker-hub", quay = "quay" }` | ECR repository prefix per upstream, 2-30 chars each, all three distinct (checked even for disabled upstreams). Change one when the account already caches that upstream under the default prefix. |
 | `image_tag_mutability` | string | `"MUTABLE"` | `MUTABLE` or `IMMUTABLE`. MUTABLE is ECR's recommendation for pull-through, so cached tags can refresh. |
+| `permissions_boundary_arn` | string | `null` | IAM managed policy ARN set as the repository-creation role's permissions boundary; `null` sets none. The boundary must allow what the role's policy grants (creating and tagging repositories, the KMS grant), or ECR cannot create cached repositories. |
 
 ## Outputs
 
@@ -25,6 +26,7 @@ ECR pull-through cache for the upstream registries the platform's images come fr
 | `mirror_prefixes` | Map of reference host (`ghcr.io`, `docker.io`, `quay.io`) to `<registry_host>/<prefix>`, enabled upstreams only. |
 | `ghcr_mirror_prefix` | `mirror_prefixes["ghcr.io"]`. |
 | `repository_creation_role_arn` | Role ECR assumes to create cached repositories. |
+| `repository_creation_role_permissions_boundary` | The role's boundary; `null` when none. |
 
 `mirror_prefixes` is the mirror map the Kubernetes process executor (R-8) consumes.
 
