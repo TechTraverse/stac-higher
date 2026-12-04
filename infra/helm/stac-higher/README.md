@@ -169,7 +169,7 @@ Rendering fails with a message starting with the offending key path.
 | `processRuns.clusterObjects` | `true` | Render the cluster-scoped objects: WorkloadPriorityClasses, the four admission policies and bindings, ResourceFlavors, the ClusterQueue and (with `nodes.enabled`) the NodeClass and NodePools; in postgres admission mode no Kueue kind among them. `false`: a cluster team owns them. |
 | `processRuns.defaultFamily` | `cpu-default` | The family of every CPU profile not in `profileFamilies`, and of image scans. Must be an enabled CPU family. |
 | `processRuns.profileFamilies` | `{}` | Hardware-profile id to family name. Required for every GPU profile. |
-| `processRuns.families` | `{cpu-default: …}` | The single source of ResourceFlavors, the ClusterQueue's quota, the NodePools and every profile's `backend.kubernetes`. Per family: `enabled`, `dedicatedNodes`, `extraTaints`, `gpuResource`, `runtimeClass`, `quota` (`cpu`, `memoryGi`, `gpus`), `nodePool` (`requirements`, `headroom`), and in postgres admission mode only `capacity` (integer >= 1; refused in kueue mode). |
+| `processRuns.families` | `{cpu-default: …}` | The single source of ResourceFlavors, the ClusterQueue's quota, the NodePools and every profile's `backend.kubernetes`. Per family: `enabled`, `dedicatedNodes`, `extraTaints`, `gpuResource`, `runtimeClass`, `quota` (`cpu`, `memoryGi`, `gpus`), `nodePool` (`requirements`, `headroom`), and in postgres admission mode only `capacity` (integer >= 1; refused in kueue mode). A family on a node pool the chart does not own states `placement` (`nodeSelector`, `tolerations`) instead of `dedicatedNodes`, `extraTaints` and `nodePool` ("Two ways to place a family" below). |
 | `processRuns.network` | | The runs NetworkPolicies' peers: `dns` (required; one IPv4 `/32`, or a namespace + pod selector), `objectStore` (extra peers; a private `ipBlock` must be `/24` or narrower), `objectStorePorts` (`[443]`), `scannerEgressExcept` (more IPv4 CIDRs carved out of the scanner's 443), `scannerPrivateCidrs` (private IPv4 CIDRs, `/24` or narrower, a scan may reach on 443; see Process runs). |
 | `processRuns.nodes` | | The EKS Auto Mode NodeClass and NodePools for runs: `enabled`, `consolidateAfter` (`5m`), `expireAfterHours` (`336`), `terminationGracePeriodHours` (`25`), `nodeClass` (`create`, `name`, `role`, `subnetSelectorTerms`, `securityGroupSelectorTerms`, `networkPolicy`, `networkPolicyEventLogs`, `podPidsLimit`, `ephemeralStorage`, `tags`). |
 | `config` | | Content for the config ConfigMap. |
@@ -546,7 +546,7 @@ the cluster-scoped objects), so one cluster holds one release.
 | Runs NetworkPolicies | always (`networkPolicy.enabled` is the release namespace's toggle and does not apply) | `stac-higher-runs-default-deny`, `stac-higher-runs-process-isolated`, `stac-higher-runs-image-scan` |
 | Kueue, namespaced | `admission: kueue` | LocalQueue `process-runs` |
 | Cluster objects | `processRuns.clusterObjects` | ValidatingAdmissionPolicies and bindings `stac-higher-runs-jobs`, `-pod-updates`, `-secrets` and `-placement`; with `admission: kueue` also WorkloadPriorityClasses `interactive` and `triggered`, one ResourceFlavor per family and ClusterQueue `process-runs` |
-| Runs nodes | `clusterObjects` and `processRuns.nodes.enabled` | NodeClass `stac-higher-runs` (`nodes.nodeClass.create`); NodePool `stac-higher-runs-<family>` per family |
+| Runs nodes | `clusterObjects` and `processRuns.nodes.enabled` (never beside a family with `placement`) | NodeClass `stac-higher-runs` (`nodes.nodeClass.create`); NodePool `stac-higher-runs-<family>` per family |
 
 The namespace's objects, the LocalQueue, the priority classes and K-6's
 three admission policies are reproductions of `infra/kubernetes/` and
@@ -594,7 +594,9 @@ admits at once. A family's explicit `capacity` (integer >= 1) wins;
 otherwise it is derived from the family's quota as
 `floor(min(quota.cpu / cpu.max, quota.memoryGi * 1024 / memory_mb.max,
 quota.gpus / gpu_count.max))`, the GPU term only for a GPU profile: that
-many runs at the profile's maximum size fit the quota. The default
+many runs at the profile's maximum size fit the quota. A family with
+`placement` must state `capacity`: the chart cannot know what a node pool it
+does not own holds. The default
 `cpu-default` quota (16 CPU, 64 Gi) gives `standard` (4 CPU, 16 GiB) 4 and
 `cpu-large` (8 CPU, 32 GiB) 2. Each profile of a family gets its own count,
 so their sum can exceed the quota; the excess waits for a node. A
@@ -670,8 +672,8 @@ S3 in the region, and the cluster resolver recurses to the internet
 
 **Families: one source for profiles, Kueue and nodes.** A family in
 `processRuns.families` is one ResourceFlavor, its ClusterQueue quota, one
-NodePool and the `backend.kubernetes` block of every hardware profile
-mapped to it. Profiles take `processRuns.defaultFamily` unless
+NodePool (a derived placement only, below) and the `backend.kubernetes`
+block of every hardware profile mapped to it. Profiles take `processRuns.defaultFamily` unless
 `processRuns.profileFamilies` maps them; a GPU profile must be mapped to a
 family with a `gpuResource`. The chart derives each profile's block, for
 example for `cpu-default`:
@@ -698,6 +700,82 @@ which the chart passes to the pipeline as `PROCESS_K8S_SCAN_PLACEMENT` (the
 family's `node_selector`, `tolerations` and `runtime_class` as JSON; never
 set it in `pipeline.env`).
 
+**Two ways to place a family.** A family's runs go to its nodes in one of
+two ways, never both:
+
+- **Derived** (`dedicatedNodes`, `extraTaints`, `nodePool`): the family's
+  nodes carry the label `stac-higher.io/flavor=<family>` and the taint
+  `stac-higher.io/runs=true:NoSchedule` (plus any `extraTaints`), and the
+  chart renders their NodePools (`processRuns.nodes.enabled`, EKS Auto Mode)
+  or you apply them yourself with that label and taint ("Self-managed
+  Karpenter" below).
+- **Explicit** (`placement`, K-11): for a node pool the chart does not own,
+  with labels and taints of its own. `placement.nodeSelector` (at least one
+  label: a label is what names the pool) and `placement.tolerations` are
+  copied verbatim into the `node_selector` and `tolerations` of every
+  profile mapped to the family; the rest of the block (`runtime_class`,
+  `extended_resources`, `queue`, `capacity`) is derived as for any family,
+  so the ResourceFlavor, the placement policy, the scan placement and the
+  ResourceQuota all follow the same block. Keys and values follow
+  Kubernetes' label syntax, in any domain. A toleration has a `key` (no
+  wildcard), an `operator` (`Equal`, or `Exists` with no `value`), an
+  optional `value` and an `effect` (`NoSchedule`, `PreferNoSchedule` or
+  `NoExecute`); never `tolerationSeconds`, which the placement policy
+  refuses and which would evict a run mid-flight on a `NoExecute` taint.
+  A toleration with `operator: Exists` must not carry a `value`: the schema
+  refuses one, and its error reads only `'not' failed` at that toleration.
+  `tolerations` may be empty for an untainted pool. The selector must name
+  the pool: a selector on a label every node carries (such as
+  `kubernetes.io/os: linux`) with no tolerations places run code on any
+  untainted node in the cluster.
+
+The render refuses: a family with `placement` that also states
+`dedicatedNodes`, `extraTaints` or `nodePool` (`enabled`, `gpuResource`,
+`runtimeClass`, `quota` and `capacity` are allowed beside it); any enabled
+family with `placement` while the chart renders NodePools
+(`processRuns.nodes.enabled` with `clusterObjects`); in postgres mode, such a
+family without `capacity`; in kueue mode, such a family other than the
+default without a `NoSchedule` or `NoExecute` toleration (its flavor's taint),
+and any layout where Kueue could admit a family's runs on another family's
+flavor ("Image scans" below: in kueue mode an explicit family cannot sit
+beside a derived CPU family); and two enabled families with the same placement
+(node selector, tolerations in any order, runtime class), which would be two
+flavors with the same labels. `dedicatedNodes: true` is required only when
+more than one family has no `placement`. `values.yaml` states all three
+derived keys on `cpu-default`, so `cpu-default` cannot take a `placement`:
+add a family for the pool, point `processRuns.defaultFamily` at it and set
+`processRuns.families.cpu-default.enabled: false`. `quota` stays required: in
+kueue mode it is the family's ClusterQueue quota, which every profile must
+fit; in postgres mode it is not read for such a family, so a switch of mode
+edits only `capacity`. The chart cannot check that the pool's nodes carry
+the labels and taints, or how many runs they hold (`docs/ISSUES.md` I-198).
+For example, runs on a shared pool admitted by Postgres
+(`tests/values/existing-pool.yaml`):
+
+```yaml
+processRuns:
+  admission: postgres
+  defaultFamily: shared
+  nodes:
+    enabled: false
+  families:
+    cpu-default:
+      enabled: false
+    shared:
+      placement:
+        nodeSelector: { example.com/pool: shared }
+        tolerations:
+          - { key: example.com/pool, operator: Equal, value: shared, effect: NoSchedule }
+          - { key: example.com/spot, operator: Exists, effect: NoExecute }
+      quota: { cpu: 8, memoryGi: 32, gpus: 0 }
+      capacity: 2
+```
+
+`placement` places process runs and image scans only. The app, the pipeline
+and the catalog components on the same pool are placed by their own
+`nodeSelector` and `tolerations` values (`app.nodeSelector`,
+`pipeline.tolerations`, `catalog.<component>.tolerations`, ...).
+
 **Quota and node limits.** A NodePool's `limits` are the family's quota
 plus `nodePool.headroom`: Karpenter counts the capacity of the nodes it
 launches, system reservations included, while Kueue (or, in postgres mode,
@@ -710,9 +788,39 @@ carries the default family's placement (above). In kueue mode its pod has no
 node selector and no toleration. Each dedicated family's ResourceFlavor
 therefore tolerates the runs taint (`stac-higher.io/runs=true:NoSchedule`)
 and Kueue injects the flavor's label and toleration when it admits the
-scan; the default family is the ClusterQueue's first flavor. Only
+scan; the default family is the first flavor in the ClusterQueue that
+admits a pod without tolerations. Only
 `extraTaints` (a GPU taint) are flavor `nodeTaints`, so a scan or a CPU
-profile is never assigned a GPU flavor (`docs/ISSUES.md` I-195).
+profile is never assigned a GPU flavor (`docs/ISSUES.md` I-195). A family
+with `placement` has its `nodeSelector` as its flavor's `nodeLabels`. The
+default family's flavor carries its `tolerations`, which Kueue injects into
+a scan, so the scan lands on that pool. Any other such family's flavor
+carries its tolerations as `nodeTaints` (`key`, `effect`, and `value` for an
+`Equal` toleration) and injects none. Kueue tries a ClusterQueue's flavors
+in order, matches a pod's node selector only against the label keys of the
+flavor it is trying, and, under its default `whenCanPreempt:
+TryNextFlavor`, moves on to a later flavor whenever one has no room. So any
+flavor whose resources, own node labels and `NoSchedule`/`NoExecute` taints
+admit a pod can be the one Kueue picks, not only the first. In kueue mode
+the chart therefore lists such families' flavors first in the ClusterQueue
+(then the default family, then the other derived families), requires each
+to have at least one `NoSchedule` or `NoExecute` toleration (Kueue ignores
+`PreferNoSchedule` taints), and simulates Kueue's flavor assignment, quota
+amounts aside: for a pod of every family (its selector, tolerations and
+resources) no flavor but the family's own may admit it, and for a scan (no
+selector, no tolerations) none but the default family's. Any other layout
+is refused, naming both flavors. In practice an explicit family other than
+the default works in kueue mode only when every other family's flavor
+rejects its pods, by a node label key its selector names with another value
+or by a taint it does not tolerate. The chart's derived CPU flavors never
+do: they have no taint a run lacks, and their label key
+(`stac-higher.io/flavor`) is one an explicit family's pods do not constrain.
+(A derived GPU flavor does, by its GPU taint.) So in kueue mode, put every
+CPU family on its own pool with `placement`, the pools told apart by one
+label key with different values and each non-default pool tainted, or use
+postgres admission. A ClusterQueue per explicit family would be the real
+fix. In postgres mode the scan placement is the default family's block,
+explicit or derived, and no taint is required.
 
 **Runs nodes (EKS Auto Mode).** The NodeClass sets `podPidsLimit` (4096;
 I-180) and `networkPolicy: DefaultDeny` (pods no policy selects are denied,

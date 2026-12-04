@@ -17,17 +17,12 @@ processRuns.admission: postgres this file renders only the admission policies, f
 {{- if not $pg }}
 {{- /* One ResourceFlavor per enabled family (R8-R6): a dedicated family's flavor carries its node label and
 TOLERATES the runs taint (Kueue injects both on admission, so a profile-less image scan lands on runs nodes); only
-extraTaints (GPU) are nodeTaints, which a workload must tolerate itself. */ -}}
+extraTaints (GPU) are nodeTaints, which a workload must tolerate itself. K-11 (plan D5): a family with placement
+carries its nodeSelector as nodeLabels; the default family's flavor tolerates (injects) its tolerations, so a scan
+lands on its pool, while any other's flavor has them as nodeTaints, so only workloads that tolerate them (its own
+profiles) are assigned it and a scan never spills onto it. */ -}}
 {{- range $name := $order }}
-{{- $f := get $fams $name -}}
-{{- $spec := dict -}}
-{{- if $f.dedicatedNodes -}}
-{{- $_ := set $spec "nodeLabels" (dict (include "stac-higher.runsFlavorLabel" $) $name) -}}
-{{- $_ := set $spec "tolerations" (list (include "stac-higher.runsToleration" $ | fromJson)) -}}
-{{- end -}}
-{{- with include "stac-higher.runsExtraTaints" $f | fromJsonArray -}}
-{{- $_ := set $spec "nodeTaints" . -}}
-{{- end }}
+{{- $spec := include "stac-higher.runsFlavorSpec" (dict "root" $ "name" $name "family" (get $fams $name)) | fromJson }}
 ---
 apiVersion: kueue.x-k8s.io/v1beta2
 kind: ResourceFlavor
@@ -43,7 +38,9 @@ spec:
 {{- end }}
 {{- /* The ClusterQueue: only the runs namespace's LocalQueues; quota per family (nominalQuota = the family's quota;
 the NodePool's limits add headroom, R8-R7). Every flavor lists every covered resource, GPU quota "0" on a CPU
-family; the default family first, so a scan is placed there when it fits. */ -}}
+family. Order: K-11's explicit families other than the default first (each tainted, so only its own runs are
+assigned it: Kueue matches a pod against a flavor's own node labels only), then the default family, so a scan is
+placed there when it fits, then the other derived families (stac-higher.runsQueueOrder). */ -}}
 {{- $covered := include "stac-higher.runsCoveredResources" . | fromJsonArray }}
 ---
 apiVersion: kueue.x-k8s.io/v1beta2
@@ -63,7 +60,7 @@ spec:
   resourceGroups:
     - coveredResources: {{ toJson $covered }}
       flavors:
-        {{- range $name := $order }}
+        {{- range $name := include "stac-higher.runsQueueOrder" $ | fromJsonArray }}
         {{- $q := (get $fams $name).quota }}
         - name: {{ $name }}
           resources:

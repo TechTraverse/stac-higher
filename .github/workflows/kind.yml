@@ -159,7 +159,7 @@ jobs:
             min_tests: "80"
           - admission: postgres
             modules: tests/test_integration_kind_executor.py tests/test_integration_kind_postgres.py
-            min_tests: "68"
+            min_tests: "72"
     # K-10: the postgres leg's database, exactly as ci.yml's pipeline job runs
     # it; an empty image starts no service, so the kueue leg has none.
     services:

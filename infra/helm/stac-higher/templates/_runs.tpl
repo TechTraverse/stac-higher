@@ -4,7 +4,11 @@ ResourceFlavor, the ClusterQueue's quota, every runs NodePool and the backend.ku
 profile (plan docs/superpowers/plans/2026-11-26-r8-chart-process-runs.md, R8-R5). K-10 (#270): with
 processRuns.admission: postgres, Postgres (the pipeline's claim) admits runs instead of Kueue: no Kueue object is
 rendered, the admission policies and the Role are K-10's variants, and every profile carries a capacity (plan
-docs/superpowers/plans/2026-12-04-k10-postgres-admission.md, D1-D6).
+docs/superpowers/plans/2026-12-04-k10-postgres-admission.md, D1-D6). K-11 (#271): a family may name a node pool
+the chart does not own (families.<name>.placement: a node selector and tolerations, used verbatim instead of the
+derived label and taint); the same family block still drives its profiles, its ResourceFlavor, the placement
+policy, the scan placement and the ResourceQuota (plan docs/superpowers/plans/2026-12-04-k11-existing-node-pools.md,
+D1-D9).
 */}}
 
 {{/* The runs taint and node label (fixed names, R-8 plan Global Constraints). */}}
@@ -13,13 +17,21 @@ docs/superpowers/plans/2026-12-04-k10-postgres-admission.md, D1-D6).
 
 {{/*
 Every family, keys defaulted to the cpu-default shape (absent keys only: a false stays false). JSON object
-name -> family. quota and nodePool.requirements are never defaulted (validateRuns refuses them missing).
+name -> family. quota and nodePool.requirements are never defaulted (validateRuns refuses them missing). K-11: a
+family with placement (a pool the chart does not own) gets none of the derived keys dedicatedNodes, extraTaints
+and nodePool (validateRuns refuses them stated beside it, plan D2).
 */}}
 {{- define "stac-higher.runsAllFamilies" -}}
 {{- $out := dict -}}
 {{- range $name, $raw := .Values.processRuns.families -}}
 {{- $f := deepCopy ($raw | default dict) -}}
-{{- range $k, $d := dict "enabled" true "dedicatedNodes" true "extraTaints" list "gpuResource" "" "runtimeClass" "" -}}
+{{- $explicit := hasKey $f "placement" -}}
+{{- $defaults := dict "enabled" true "gpuResource" "" "runtimeClass" "" -}}
+{{- if not $explicit -}}
+{{- $_ := set $defaults "dedicatedNodes" true -}}
+{{- $_ := set $defaults "extraTaints" list -}}
+{{- end -}}
+{{- range $k, $d := $defaults -}}
 {{- if not (hasKey $f $k) -}}
 {{- $_ := set $f $k $d -}}
 {{- end -}}
@@ -27,6 +39,7 @@ name -> family. quota and nodePool.requirements are never defaulted (validateRun
 {{- if and (hasKey $f "quota") (not (hasKey $f.quota "gpus")) -}}
 {{- $_ := set $f.quota "gpus" 0 -}}
 {{- end -}}
+{{- if not $explicit -}}
 {{- $np := $f.nodePool | default dict -}}
 {{- $head := $np.headroom | default dict -}}
 {{- range $k := list "cpu" "memoryGi" -}}
@@ -36,6 +49,7 @@ name -> family. quota and nodePool.requirements are never defaulted (validateRun
 {{- end -}}
 {{- $_ := set $np "headroom" $head -}}
 {{- $_ := set $f "nodePool" $np -}}
+{{- end -}}
 {{- $_ := set $out $name $f -}}
 {{- end -}}
 {{- toJson $out -}}
@@ -68,6 +82,170 @@ name -> family. quota and nodePool.requirements are never defaulted (validateRun
 {{- toJson $out -}}
 {{- end -}}
 
+{{/*
+One family's ResourceFlavor spec (R8-R6; JSON object, {} for none): a dedicated family's flavor carries its node
+label and TOLERATES the runs taint (Kueue injects both on admission); only extraTaints (GPU) are nodeTaints, which a
+workload must tolerate itself. K-11 (plan D5): a family with placement carries its nodeSelector as nodeLabels; the
+default family's flavor tolerates (injects) its tolerations, any other's has them as nodeTaints.
+(dict "root" $ "name" <family> "family" <normalised family>)
+*/}}
+{{- define "stac-higher.runsFlavorSpec" -}}
+{{- $r := .root -}}
+{{- $f := .family -}}
+{{- $spec := dict -}}
+{{- if hasKey $f "placement" -}}
+{{- $_ := set $spec "nodeLabels" $f.placement.nodeSelector -}}
+{{- with $f.placement.tolerations -}}
+{{- if eq $.name $r.Values.processRuns.defaultFamily -}}
+{{- $_ := set $spec "tolerations" . -}}
+{{- else -}}
+{{- $_ := set $spec "nodeTaints" (include "stac-higher.runsTolerationTaints" . | fromJsonArray) -}}
+{{- end -}}
+{{- end -}}
+{{- else -}}
+{{- if $f.dedicatedNodes -}}
+{{- $_ := set $spec "nodeLabels" (dict (include "stac-higher.runsFlavorLabel" $r) .name) -}}
+{{- $_ := set $spec "tolerations" (list (include "stac-higher.runsToleration" $r | fromJson)) -}}
+{{- end -}}
+{{- with include "stac-higher.runsExtraTaints" $f | fromJsonArray -}}
+{{- $_ := set $spec "nodeTaints" . -}}
+{{- end -}}
+{{- end -}}
+{{- toJson $spec -}}
+{{- end -}}
+
+{{/*
+K-11: every flavor of the ClusterQueue (in runsQueueOrder) Kueue could assign a pod, quota amounts aside (JSON array
+of family names). Kueue v0.20 tries the flavors in order and, under the default flavorFungibility
+(whenCanPreempt: TryNextFlavor), moves on to the next one whenever one has no room, so any candidate may be chosen.
+A flavor is a candidate when (a) it covers every resource the pod requests (cpu and memory always, the minimum quota
+being 1; a GPU pod's resource only on a flavor whose family has that gpuResource and quota.gpus > 0, as a zero
+nominal quota admits nothing), and its own node labels and taints admit the pod (runsFlavorAdmits: (b) labels, (c)
+taints against the pod's tolerations plus the flavor's own).
+(dict "root" $ "selector" <map> "tolerations" <list> "gpu" <resource or "">)
+*/}}
+{{- define "stac-higher.runsKueueCandidates" -}}
+{{- $r := .root -}}
+{{- $fams := include "stac-higher.runsFamilies" $r | fromJson -}}
+{{- $out := list -}}
+{{- range $g := include "stac-higher.runsQueueOrder" $r | fromJsonArray -}}
+{{- $gf := get $fams $g -}}
+{{- $spec := include "stac-higher.runsFlavorSpec" (dict "root" $r "name" $g "family" $gf) | fromJson -}}
+{{- $ok := true -}}
+{{- if $.gpu -}}
+{{- if not (and (eq $gf.gpuResource $.gpu) (gt (int $gf.quota.gpus) 0)) -}}
+{{- $ok = false -}}
+{{- end -}}
+{{- end -}}
+{{- if not (include "stac-higher.runsFlavorAdmits" (dict "spec" $spec "selector" $.selector "tolerations" $.tolerations)) -}}
+{{- $ok = false -}}
+{{- end -}}
+{{- if $ok -}}
+{{- $out = append $out $g -}}
+{{- end -}}
+{{- end -}}
+{{- toJson $out -}}
+{{- end -}}
+
+{{/*
+K-11: whether a ResourceFlavor's own node labels and taints admit a pod (Kueue's rule, resources aside): "true" or
+"". (b) each nodeLabel the pod's nodeSelector also names has the same value there (Kueue reads no other key); (c)
+every NoSchedule or NoExecute nodeTaint is tolerated by the pod's tolerations plus the flavor's own tolerations, as
+Kueue reads them together (Kubernetes' rule: Exists matches any value, an empty-key Exists every taint; an empty
+effect every effect). (dict "spec" <flavor spec> "selector" <map> "tolerations" <list>)
+*/}}
+{{- define "stac-higher.runsFlavorAdmits" -}}
+{{- $ok := true -}}
+{{- range $k, $v := (.spec.nodeLabels | default dict) -}}
+{{- if and (hasKey $.selector $k) (ne (toString (get $.selector $k)) (toString $v)) -}}
+{{- $ok = false -}}
+{{- end -}}
+{{- end -}}
+{{- $tols := concat (.tolerations | default list) (.spec.tolerations | default list) -}}
+{{- range $t := (.spec.nodeTaints | default list) -}}
+{{- if has $t.effect (list "NoSchedule" "NoExecute") -}}
+{{- $tolerated := false -}}
+{{- range $x := $tols -}}
+{{- $op := $x.operator | default "Equal" -}}
+{{- $key := $x.key | default "" -}}
+{{- $keyOk := or (eq $key $t.key) (and (eq $key "") (eq $op "Exists")) -}}
+{{- $effectOk := or (eq ($x.effect | default "") "") (eq ($x.effect | default "") $t.effect) -}}
+{{- $valueOk := or (eq $op "Exists") (eq (toString ($x.value | default "")) (toString ($t.value | default ""))) -}}
+{{- if and $keyOk $effectOk $valueOk -}}
+{{- $tolerated = true -}}
+{{- end -}}
+{{- end -}}
+{{- if not $tolerated -}}
+{{- $ok = false -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if $ok -}}true{{- end -}}
+{{- end -}}
+
+{{/*
+K-11: kueue admission mode only. Simulates Kueue's flavor assignment (runsKueueCandidates) for a pod of every enabled
+family (its backend block's selector and tolerations, its gpuResource) and for an image scan (no selector, no
+tolerations, cpu and memory). Kueue checks only a flavor's own node labels and taints and falls through to later
+flavors when one is full, so no flavor but the family's own may be a candidate for its pods, and none but the
+default family's for a scan: any other would place runs on another family's nodes, or nowhere (the injected labels
+of two pools). Every violation is named in one failure. In practice an explicit family beside any other family
+passes only when every other flavor rejects its pods by a label key its selector names with another value or by a
+taint it does not tolerate; the chart's derived flavors never do (README "Image scans", docs/ISSUES.md I-198).
+*/}}
+{{- define "stac-higher.runsCheckKueueAssignment" -}}
+{{- $fams := include "stac-higher.runsFamilies" . | fromJson -}}
+{{- $def := .Values.processRuns.defaultFamily -}}
+{{- $problems := list -}}
+{{- range $name := include "stac-higher.runsFamiliesOrdered" . | fromJsonArray -}}
+{{- $f := get $fams $name -}}
+{{- $b := include "stac-higher.runsBackendBlock" (dict "root" $ "name" $name "family" $f) | fromJson -}}
+{{- range $g := include "stac-higher.runsKueueCandidates" (dict "root" $ "selector" ($b.node_selector | default dict) "tolerations" ($b.tolerations | default list) "gpu" $f.gpuResource) | fromJsonArray -}}
+{{- if ne $g $name -}}
+{{- $labels := keys ((include "stac-higher.runsFlavorSpec" (dict "root" $ "name" $g "family" (get $fams $g)) | fromJson).nodeLabels | default dict) | sortAlpha | join ", " | default "none" -}}
+{{- $problems = append $problems (printf "processRuns.families: Kueue would admit %s's runs on flavor %s when %s's own flavor is full or not first (it checks only its own node labels [%s] and taints): every other family's flavor must reject %s's pods by a node label key %s's selector names with another value, or by a NoSchedule or NoExecute taint %s's runs do not tolerate; otherwise use processRuns.admission: postgres" $name $g $name $labels $name $name $name) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- $scan := include "stac-higher.runsKueueCandidates" (dict "root" . "selector" dict "tolerations" list "gpu" "") | fromJsonArray -}}
+{{- if not $scan -}}
+{{- $problems = append $problems (printf "processRuns.families: Kueue would admit image scans on no flavor: every flavor has a NoSchedule or NoExecute taint a scan (no tolerations) does not tolerate; the default family %s must have none (extraTaints)" $def) -}}
+{{- end -}}
+{{- range $g := $scan -}}
+{{- if ne $g $def -}}
+{{- $labels := keys ((include "stac-higher.runsFlavorSpec" (dict "root" $ "name" $g "family" (get $fams $g)) | fromJson).nodeLabels | default dict) | sortAlpha | join ", " | default "none" -}}
+{{- $problems = append $problems (printf "processRuns.families: Kueue would admit image scans on flavor %s when the default family %s's flavor is full or not first (it checks only its own node labels [%s] and taints; a scan has no selector and no tolerations): every other family's flavor must have a NoSchedule or NoExecute taint a scan does not tolerate; otherwise use processRuns.admission: postgres" $g $def $labels) -}}
+{{- end -}}
+{{- end -}}
+{{- if $problems -}}
+{{- fail (join "\n" $problems) -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+K-11: the ClusterQueue's flavor order (JSON array). Kueue tries a ClusterQueue's flavors in order and matches a
+pod's node selector only against the label keys of the flavor it is trying, so a flavor that labels nothing the
+pod constrains fits it unless its nodeTaints are untolerated. The explicit families other than the default come
+first (validateRuns requires each to have a NoSchedule or NoExecute toleration, its flavor's nodeTaint): their own
+runs fit them first, while scans and other families' runs do not tolerate them and fall through. Then the default
+family and the other derived families, as runsFamiliesOrdered orders them; with no such explicit family the order
+is runsFamiliesOrdered's.
+*/}}
+{{- define "stac-higher.runsQueueOrder" -}}
+{{- $fams := include "stac-higher.runsFamilies" . | fromJson -}}
+{{- $def := .Values.processRuns.defaultFamily -}}
+{{- $first := list -}}
+{{- $rest := list -}}
+{{- range $name := include "stac-higher.runsFamiliesOrdered" . | fromJsonArray -}}
+{{- if and (hasKey (get $fams $name) "placement") (ne $name $def) -}}
+{{- $first = append $first $name -}}
+{{- else -}}
+{{- $rest = append $rest $name -}}
+{{- end -}}
+{{- end -}}
+{{- concat $first $rest | toJson -}}
+{{- end -}}
+
 {{/* The ClusterQueue's covered resources: cpu, memory, then each distinct gpuResource, sorted (JSON array). */}}
 {{- define "stac-higher.runsCoveredResources" -}}
 {{- $gpus := list -}}
@@ -98,15 +276,36 @@ name -> family. quota and nodePool.requirements are never defaulted (validateRun
 {{- end -}}
 
 {{/*
+K-11 (plan D5): an explicit family's tolerations as ResourceFlavor nodeTaints: {key, effect}, plus value when the
+toleration is Equal with a non-empty value. (list of tolerations) -> JSON array
+*/}}
+{{- define "stac-higher.runsTolerationTaints" -}}
+{{- $out := list -}}
+{{- range $t := . -}}
+{{- $e := dict "key" $t.key "effect" $t.effect -}}
+{{- if and (eq ($t.operator | default "Equal") "Equal") $t.value -}}
+{{- $_ := set $e "value" $t.value -}}
+{{- end -}}
+{{- $out = append $out $e -}}
+{{- end -}}
+{{- toJson $out -}}
+{{- end -}}
+
+{{/*
 The backend.kubernetes block every profile of a family carries (JSON object; K-5's five keys). K-10 review: in
 postgres admission mode without queue (run Jobs name no LocalQueue; the pipeline reads a missing queue as null).
+K-11 (plan D1): a family with placement carries its nodeSelector and tolerations verbatim instead of the derived
+label and taint; every other key is derived as for any family.
 (dict "root" $ "name" <family> "family" <normalised family>)
 */}}
 {{- define "stac-higher.runsBackendBlock" -}}
 {{- $f := .family -}}
 {{- $sel := dict -}}
 {{- $tols := list -}}
-{{- if $f.dedicatedNodes -}}
+{{- if hasKey $f "placement" -}}
+{{- $sel = $f.placement.nodeSelector -}}
+{{- $tols = $f.placement.tolerations | default list -}}
+{{- else if $f.dedicatedNodes -}}
 {{- $_ := set $sel (include "stac-higher.runsFlavorLabel" .root) .name -}}
 {{- $tols = append $tols (include "stac-higher.runsToleration" .root | fromJson) -}}
 {{- end -}}
@@ -263,7 +462,15 @@ the other has every run refused at create. */ -}}
 {{- $fams := include "stac-higher.runsFamilies" . | fromJson -}}
 {{- include "stac-higher.runsCheckDefaultFamily" . -}}
 {{- $nodes := and $pr.clusterObjects $pr.nodes.enabled -}}
-{{- $many := gt (len $fams) 1 -}}
+{{- /* K-11 (plan D7): only families without placement are told apart by the flavor label; an explicit family is
+told apart by its own placement (checked after the loop). */ -}}
+{{- $derived := 0 -}}
+{{- range $name, $f := $fams -}}
+{{- if not (hasKey $f "placement") -}}
+{{- $derived = add1 $derived -}}
+{{- end -}}
+{{- end -}}
+{{- $many := gt (int $derived) 1 -}}
 {{- range $name := keys $fams | sortAlpha -}}
 {{- $f := get $fams $name -}}
 {{- $key := printf "processRuns.families.%s" $name -}}
@@ -273,6 +480,41 @@ the other has every run refused at create. */ -}}
 {{- if and (gt (int $f.quota.gpus) 0) (not $f.gpuResource) -}}
 {{- fail (printf "%s.quota.gpus is %d but the family has no gpuResource; set gpuResource (e.g. nvidia.com/gpu) or gpus: 0" $key (int $f.quota.gpus)) -}}
 {{- end -}}
+{{- if hasKey $f "placement" -}}
+{{- /* K-11 (plan D2-D4): a node pool the chart does not own. The derived keys are checked on the family as given
+(runsAllFamilies adds none of them to it); values.yaml states all three on cpu-default. */ -}}
+{{- $raw := get $pr.families $name | default dict -}}
+{{- $mixed := list -}}
+{{- range $k := list "dedicatedNodes" "extraTaints" "nodePool" -}}
+{{- if hasKey $raw $k -}}
+{{- $mixed = append $mixed $k -}}
+{{- end -}}
+{{- end -}}
+{{- if $mixed -}}
+{{- $fix := "" -}}
+{{- if eq $name "cpu-default" -}}
+{{- $fix = "; values.yaml sets them on cpu-default: add a family for the pool, set processRuns.defaultFamily to it and processRuns.families.cpu-default.enabled: false" -}}
+{{- end -}}
+{{- fail (printf "%s.placement cannot be combined with %s: a family is placed either by the chart's label and taint (dedicatedNodes, extraTaints, nodePool) or by placement, never both%s" $key (join ", " $mixed) $fix) -}}
+{{- end -}}
+{{- if $nodes -}}
+{{- fail (printf "%s.placement names a node pool the chart does not own, but processRuns.nodes.enabled renders NodePools: set processRuns.nodes.enabled: false (or processRuns.clusterObjects: false)" $key) -}}
+{{- end -}}
+{{- if and (eq $pr.admission "postgres") (not (hasKey $f "capacity")) -}}
+{{- fail (printf "%s.capacity is required with placement in postgres admission mode: how many runs of each of its profiles the pool holds" $key) -}}
+{{- end -}}
+{{- if and (ne $pr.admission "postgres") (ne $name $pr.defaultFamily) -}}
+{{- $tainted := false -}}
+{{- range $t := $f.placement.tolerations | default list -}}
+{{- if has $t.effect (list "NoSchedule" "NoExecute") -}}
+{{- $tainted = true -}}
+{{- end -}}
+{{- end -}}
+{{- if not $tainted -}}
+{{- fail (printf "%s.placement.tolerations needs a NoSchedule or NoExecute toleration in kueue admission mode (a family other than processRuns.defaultFamily): it becomes the family's ResourceFlavor nodeTaint, and without one Kueue would assign the family's flavor, first in the ClusterQueue, to image scans and other families' runs (Kueue matches a pod only against a flavor's own node labels)" $key) -}}
+{{- end -}}
+{{- end -}}
+{{- else -}}
 {{- if and (not $f.dedicatedNodes) (or $many $nodes) -}}
 {{- fail (printf "%s.dedicatedNodes must be true %s: the flavor label is what tells families' nodes apart" $key (ternary "with more than one enabled family" "while processRuns.nodes.enabled renders NodePools" $many)) -}}
 {{- end -}}
@@ -290,6 +532,28 @@ the other has every run refused at create. */ -}}
 {{- if and $nodes (not $reqs) -}}
 {{- fail (printf "%s.nodePool.requirements is required while processRuns.nodes.enabled: the NodePool's Karpenter requirements (EKS Auto Mode labels)" $key) -}}
 {{- end -}}
+{{- end -}}
+{{- end -}}
+{{- /* K-11 (plan D7): the enabled families' placements are pairwise distinct (two families with one placement would
+be two flavors with the same labels and one entry of the placement policy). Compared as the placement policy reads
+them, tolerations in any order; the explicit family of a pair is named (the later one when both are). */ -}}
+{{- $seenPlacement := dict -}}
+{{- range $name := keys $fams | sortAlpha -}}
+{{- $f := get $fams $name -}}
+{{- $e := include "stac-higher.runsPlacementOf" (dict "root" $ "name" $name "family" $f) | fromJson -}}
+{{- $tolKeys := list -}}
+{{- range $t := $e.tolerations -}}
+{{- $tolKeys = append $tolKeys (toJson $t) -}}
+{{- end -}}
+{{- $_ := set $e "tolerations" (sortAlpha $tolKeys) -}}
+{{- $k := toJson $e -}}
+{{- if hasKey $seenPlacement $k -}}
+{{- $other := get $seenPlacement $k -}}
+{{- $named := ternary $name $other (hasKey $f "placement") -}}
+{{- $peer := ternary $other $name (hasKey $f "placement") -}}
+{{- fail (printf "processRuns.families.%s.placement is the placement of processRuns.families.%s too: families are told apart by their placement (node selector, tolerations, runtime class); give each its own node label" $named $peer) -}}
+{{- end -}}
+{{- $_ := set $seenPlacement $k $name -}}
 {{- end -}}
 {{- $n := $pr.nodes -}}
 {{- if lt (int $n.terminationGracePeriodHours) 25 -}}
@@ -339,6 +603,9 @@ the other has every run refused at create. */ -}}
 {{- include "stac-higher.runsCheckCidr" (dict "key" "processRuns.network.scannerPrivateCidrs" "cidr" $cidr "publicMin" 24 "privateMin" 24) -}}
 {{- end -}}
 {{- include "stac-higher.validateRunsProfiles" . -}}
+{{- if ne $pr.admission "postgres" -}}
+{{- include "stac-higher.runsCheckKueueAssignment" . -}}
+{{- end -}}
 {{- $fixed := list -}}
 {{- range $f := include "stac-higher.runsScannerExcept" . | fromJsonArray -}}
 {{- $p := include "stac-higher.runsCidr" $f | fromJson -}}
@@ -635,6 +902,20 @@ the pod-update policy's match condition, replaced exactly once or the render fai
 {{- end -}}
 
 {{/*
+One family's placement as the placement policy reads a pod (addendum A-R3): its block's nodeSelector, tolerations
+spelt in full with absent fields as the API reads them (operator Equal, value and effect ""), runtimeClassName ""
+for none. (dict "root" $ "name" <family> "family" <normalised family>) -> JSON object
+*/}}
+{{- define "stac-higher.runsPlacementOf" -}}
+{{- $b := include "stac-higher.runsBackendBlock" . | fromJson -}}
+{{- $tols := list -}}
+{{- range $t := $b.tolerations -}}
+{{- $tols = append $tols (dict "key" ($t.key | default "") "operator" ($t.operator | default "Equal") "value" ($t.value | default "") "effect" ($t.effect | default "")) -}}
+{{- end -}}
+{{- dict "nodeSelector" $b.node_selector "tolerations" $tols "runtimeClassName" ($b.runtime_class | default "") | toJson -}}
+{{- end -}}
+
+{{/*
 The placements a process run's pod template may carry (addendum A-R3): exactly one enabled family's derived
 nodeSelector + tolerations + runtimeClassName. Tolerations spelt in full, absent fields as the API reads them
 (operator Equal, value and effect ""). A list of objects, deduplicated, the default family first (JSON array).
@@ -645,12 +926,7 @@ In kueue admission mode an image scan may also carry no placement at all (stac-h
 {{- $out := list -}}
 {{- $seen := dict -}}
 {{- range $name := include "stac-higher.runsFamiliesOrdered" . | fromJsonArray -}}
-{{- $b := include "stac-higher.runsBackendBlock" (dict "root" $ "name" $name "family" (get $fams $name)) | fromJson -}}
-{{- $tols := list -}}
-{{- range $t := $b.tolerations -}}
-{{- $tols = append $tols (dict "key" ($t.key | default "") "operator" ($t.operator | default "Equal") "value" ($t.value | default "") "effect" ($t.effect | default "")) -}}
-{{- end -}}
-{{- $e := dict "nodeSelector" $b.node_selector "tolerations" $tols "runtimeClassName" ($b.runtime_class | default "") -}}
+{{- $e := include "stac-higher.runsPlacementOf" (dict "root" $ "name" $name "family" (get $fams $name)) | fromJson -}}
 {{- if not (hasKey $seen (toJson $e)) -}}
 {{- $_ := set $seen (toJson $e) true -}}
 {{- $out = append $out $e -}}

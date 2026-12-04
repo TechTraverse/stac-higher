@@ -1136,7 +1136,8 @@ Kubernetes. What Kueue gives and this mode does not:
   together admit runs asking for 32 CPUs. A family's explicit `capacity`
   applies to each of its profiles, so it cannot express a shared bound
   either; it is the operator's statement of what the family's node pool
-  can hold, and the chart checks it against nothing (on nodes the chart
+  can hold (required for a family with `placement`, on a node pool the
+  chart does not own, I-198), and the chart checks it against nothing (on nodes the chart
   does not render, not even one run's fit to the family quota). What runs
   past the family quota is bounded by the nodes: such pods read *waiting
   for a node* until the node pool grows, or the bounded wait below.
@@ -1185,6 +1186,76 @@ Kubernetes. What Kueue gives and this mode does not:
 - Tracked in: spec §7.5; the chart README "Process runs";
   `services/pipeline/src/pipeline/process/kubernetes_executor.py`.
 - Found in: K-10 (2026-12-04).
+
+### I-198 · Runs on a node pool the chart does not own 🟡
+A `processRuns` family may name a node pool the chart does not own
+(`families.<name>.placement`: a node selector and tolerations used
+verbatim, K-11; chart README "Two ways to place a family"). What then rests
+with the pool's owner, not the chart:
+- **Kueue mode: no flavor but a family's own may admit its pods.** Kueue
+  matches a pod only against the label keys of the flavor it tries, and
+  under its default `whenCanPreempt: TryNextFlavor` moves on to a later
+  flavor whenever one has no room, so any flavor that admits a pod can be
+  chosen. The chart lists non-default explicit families' flavors first,
+  requires each to have a `NoSchedule` or `NoExecute` taint (one of the
+  family's tolerations; a pool whose only taints are `PreferNoSchedule` can
+  be a non-default family in postgres mode only), and simulates Kueue's
+  flavor assignment for a pod of every family and for a scan: it refuses
+  any layout where a flavor other than the family's own (for a scan, the
+  default family's) would admit the pod. In practice an explicit family
+  beside others works in kueue mode only when every other family's flavor
+  rejects its pods, by a label key its selector names with another value or
+  by a taint it does not tolerate. The chart's derived CPU flavors never do
+  (no taint a run lacks; a label key, `stac-higher.io/flavor`, explicit pods
+  do not constrain), so an explicit family cannot sit beside a derived CPU
+  family in kueue mode: every CPU family goes on its own tainted pool,
+  told apart by one label key, or the deployment uses postgres admission.
+  A ClusterQueue per explicit family would be the real fix. The simulation
+  follows Kueue's rules as the chart reads them (own label keys, untolerated
+  `NoSchedule`/`NoExecute` taints, zero quota for a requested resource,
+  fall-through to later flavors); a Kueue release that assigns flavors
+  differently would need it revisited.
+- **What kind proves, and what it does not.** The postgres kind leg proves,
+  on a real API server, that a run of an explicit family is admitted by the
+  chart's placement policy, carries its placement verbatim and completes,
+  and that the family's selector without its tolerations is refused. No
+  kind node carries a family's taints (the kind family tolerates taints no
+  node has), so scheduling onto a really tainted pool is first proven at a
+  real deployment. No kind leg runs an explicit family under Kueue, so
+  Kueue's flavor choice for explicit families is render-proven only (the
+  simulation above).
+- **Nothing about the pool is checked.** The chart cannot see the cluster:
+  not that any node carries the selector's labels, not that the taints match
+  the tolerations, not how many runs the pool holds. A placement that matches
+  no node (a typo, a label the pool lacks) leaves every run of the family
+  pending. In postgres mode each such run reads *waiting for a node*, is
+  `lost` 300 s after its Job's creation and requeued, every pass (I-175,
+  I-197); in kueue mode `waitForPodsReady` evicts it after 10 minutes and
+  Kueue deactivates it after three requeues (I-92).
+- **Node settings are the owner's.** The pool's kubelet `podPidsLimit`
+  (I-180) and its NetworkPolicy enforcement mode, which decides the start
+  window (I-188), are set by whoever owns its node class or launch template.
+- **Sharing nodes with the app and the pipeline.** When the pool also runs
+  the platform's own pods, nothing separates untrusted run code from them
+  but the container boundary: a container escape from a run reaches what
+  those pods hold on that node, the pipeline's identity among them (I-184).
+  Dedicated runs nodes (the derived placement, with the runs taint no
+  platform pod tolerates) keep that boundary.
+- **Spot interruption.** On a Spot pool an interruption under a run gives
+  its pod the `DisruptionTarget` condition; the Job's `podFailurePolicy`
+  fails it as a disruption, the executor reads `lost` ("the run's pod was
+  disrupted"), and the run is requeued without spending an attempt and
+  restarts from the beginning (the kueue leg's
+  `test_an_evicted_pod_is_lost_not_failed` pins the mapping). Repeated
+  interruptions loop the run (I-175). The pipeline itself, on the same Spot
+  pool, is restarted by its Deployment; runs in flight continue as Jobs and
+  are reconciled when it returns.
+- **The ResourceQuota is the only cluster-side bound in postgres mode.**
+  The chart renders no NodePool, so no NodePool limit applies; the family's
+  `capacity` (required with `placement` in this mode) sizes the runs
+  namespace's ResourceQuota (I-197).
+- Tracked in: the chart README "Process runs"; spec §7.3.
+- Found in: K-11 (2026-12-04).
 
 ## Ingest window + retention cap (W queue, 2026-09-02)
 
@@ -2619,7 +2690,13 @@ addresses are in `scannerEgressExcept`, I-193); the CNI closes the start window 
 the flavor's label and toleration injected (I-195); the NodePool headroom is
 enough when the quota is full; the placement policy admits every Job the
 executor builds and refuses one with another family's or a hand-made
-placement. The R-11 issue carries the ordered list.
+placement. The R-11 issue carries the ordered list. For a family with an
+explicit `placement` (K-11, I-198), the postgres kind leg runs a run of a
+non-default such family (the postgres kind values' `existing-pool`) on a
+real API server; the kueue leg has no such family (I-198), so Kueue's
+flavor choice for one is render-proven only, and the default family's
+explicit placement on a tainted pool, scans included, is proven only on the
+first deployment (GitHub #275).
 
 Tracked in: GitHub #147.
 
@@ -2695,7 +2772,21 @@ exists: the scan Job carries `PROCESS_K8S_SCAN_PLACEMENT` itself, which the
 chart renders from `processRuns.defaultFamily`, and the placement policy
 refuses a scan without one family's placement. A hand-set placement that
 names no family's nodes is refused at create; one that names a family whose
-nodes cannot run scans leaves them waiting for a node.
+nodes cannot run scans leaves them waiting for a node. A family with an
+explicit `placement` (K-11, I-198) follows the same rule: the default
+family's flavor carries its tolerations and Kueue injects them into a scan;
+any other such family's tolerations are its flavor's `nodeTaints`. Kueue
+matches a pod's node selector only against the label keys of the flavor it
+is trying (seen on the kind leg: an explicit family's run was assigned the
+label-less `cpu-default` flavor listed before its own) and falls through to
+later flavors when one has no room, so such flavors come first in the
+ClusterQueue, each must carry a `NoSchedule` or `NoExecute` taint (Kueue
+ignores `PreferNoSchedule`), and the render refuses any layout where a scan
+could be admitted on a flavor other than the default family's, or a
+family's runs on any flavor but their own. The chart's derived CPU flavors
+reject no explicit pod, so in kueue mode an explicit family cannot sit
+beside one (I-198); a ClusterQueue per explicit family would be the real
+fix.
 
 ### I-196 · What the `isolated` level still allows 🟡
 

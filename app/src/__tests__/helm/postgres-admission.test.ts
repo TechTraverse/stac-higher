@@ -102,11 +102,16 @@ describe("postgres admission: carried files", () => {
     expect(readFileSync(join(copy, "admission-policy.yaml")).equals(want)).toBe(true);
   });
 
-  it("kind-postgres.yaml is kind-kueue.yaml plus the mode and kind.json's capacity, minus the queue", () => {
+  it("kind-postgres.yaml is kind-kueue.yaml plus the mode, kind.json's capacity and the existing-pool family, minus the queue", () => {
     const kueue = parse(readFileSync(join(VALUES_DIR, "kind-kueue.yaml"), "utf8"));
     const postgres = parse(readFileSync(join(VALUES_DIR, "kind-postgres.yaml"), "utf8"));
     expect(postgres.processRuns.admission).toBe("postgres");
     expect(postgres.config.hardwareProfiles).toEqual(KIND_JSON_POSTGRES);
+    // K-11 (plan D8): the postgres leg's explicit family, which states its capacity (plan D4). The kueue values have
+    // none: beside cpu-default (no labels, no taints) Kueue could assign its runs cpu-default's flavor.
+    expect(postgres.processRuns.families["existing-pool"].capacity).toBe(1);
+    expect(kueue.processRuns.families).not.toHaveProperty("existing-pool");
+    delete postgres.processRuns.families["existing-pool"];
     delete postgres.processRuns.admission;
     for (const p of postgres.config.hardwareProfiles.profiles) delete p.backend.kubernetes.capacity;
     for (const p of kueue.config.hardwareProfiles.profiles) delete p.backend.kubernetes.queue;
@@ -182,8 +187,20 @@ describe.skipIf(!helmReady())("postgres admission: placement (plan D5)", () => {
     }
   });
 
-  it("the kind family's one placement is none (no dedicated nodes)", () => {
-    expect(placementList(render({}, "kind-postgres"))).toEqual([{ nodeSelector: {}, tolerations: [], runtimeClassName: "" }]);
+  it("the kind families' placements are none and the existing pool's", () => {
+    // cpu-default has no dedicated nodes; K-11's existing-pool family is placed explicitly (an Exists toleration's
+    // value read as "").
+    expect(placementList(render({}, "kind-postgres"))).toEqual([
+      { nodeSelector: {}, tolerations: [], runtimeClassName: "" },
+      {
+        nodeSelector: { "kubernetes.io/os": "linux" },
+        tolerations: [
+          { key: "example.com/shared-pool", operator: "Exists", value: "", effect: "NoSchedule" },
+          { key: "example.com/capacity", operator: "Equal", value: "spot", effect: "NoExecute" },
+        ],
+        runtimeClassName: "",
+      },
+    ]);
   });
 });
 
@@ -377,6 +394,7 @@ describe.skipIf(!helmReady())("postgres admission: the runs namespace's Resource
     ["cluster-owned", scenario("cluster-owned")],
     ["gpu-family", scenario("gpu-family")],
     ["nodes-external", scenario("nodes-external")],
+    ["existing-pool", scenario("existing-pool")],
   ];
   const STD = EKS_CPU.profiles.find((p: any) => p.id === "standard");
 
