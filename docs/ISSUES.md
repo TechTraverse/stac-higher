@@ -375,7 +375,10 @@ Accepted M2-F simplifications (ADR 0011 "Consequences"):
   residual: the app's BFF delete mark has no such re-mark, so in a one-statement
   window it can be swallowed by an open mark that is then superseded, and a
   persistently failing delete with grace 0 produces a closed row + warning
-  every 10-15 minutes.
+  every 10-15 minutes. The two narrow windows are additionally covered while the
+  dispatcher runs: every `pgstac.items` delete fires `item_events_capture_trg`
+  and the dispatcher marks the prefix when the item is absent at claim time
+  (not if the id was re-created first).
 - **Retention keys on `pgstac.items.datetime`** (observation time). Items
   without a usable datetime never age out; ingest-time-based retention would
   need a per-item ingest timestamp the catalog does not carry today.

@@ -116,7 +116,7 @@ class GcRepo(abc.ABC):
         by datetime. Both None means ALL item ids — that is how
         ``list_gc_collections`` expresses the archive path. Batched by
         ``limit``; the periodic sweep drains large backlogs across ticks.
-        A query error is logged and RAISED, never returned as "no items"."""
+        A query error is RAISED, never returned as "no items"."""
 
     @abc.abstractmethod
     async def mark_asset_prefix(
@@ -134,8 +134,8 @@ class GcRepo(abc.ABC):
     @abc.abstractmethod
     async def delete_item(self, item_id: str, collection_id: str) -> bool:
         """``pgstac.delete_item``. True on success. A database error is logged
-        and RAISED — the sweep counts it and moves on, so one failing item
-        cannot kill the tick, and a failure never looks like success (#223)."""
+        and RAISED (the sweep logs and counts it and moves on, so one failing
+        item cannot kill the tick, and a failure never looks like success)."""
 
     @abc.abstractmethod
     async def item_exists(self, item_id: str, collection_id: str) -> bool:
@@ -252,15 +252,9 @@ class PgGcRepo(GcRepo):
                     cur = await conn.execute(sql, tuple(params))
                 rows = await cur.fetchall()
             except Exception:
-                logger.exception(
-                    "listing expired items failed",
-                    extra={
-                        "collection_id": collection_id,
-                        "retention_days": retention_days,
-                        "retention_max_items": retention_max_items,
-                        "batch_limit": limit,
-                    },
-                )
+                # Not logged here: the sweep logs every failure once, with
+                # identifiers, including connection failures that never reach
+                # this try (#223). Re-raise so it is never "no items".
                 raise
         return [str(r[0]) for r in rows]
 
@@ -285,11 +279,7 @@ class PgGcRepo(GcRepo):
                 return True
             except Exception:
                 await conn.rollback()
-                logger.exception(
-                    "catalog item delete failed",
-                    extra={"item_id": item_id, "collection_id": collection_id},
-                )
-                raise
+                raise  # logged once by the sweep, which also sees connect errors
 
     async def item_exists(self, item_id: str, collection_id: str) -> bool:  # pragma: no cover
         async with await self._connect() as conn:

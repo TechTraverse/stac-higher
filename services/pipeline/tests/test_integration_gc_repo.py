@@ -11,7 +11,6 @@ Shared database: every test works in its own throwaway collection
 from __future__ import annotations
 
 import json
-import logging
 import os
 import uuid
 
@@ -35,20 +34,16 @@ async def repo():
         await close_pools()
 
 
-async def test_list_expired_items_logs_and_raises_on_a_query_error(repo, caplog):
+async def test_list_expired_items_raises_on_a_query_error(repo):
     # A negative OFFSET is a deterministic server-side error.
-    with caplog.at_level(logging.ERROR, logger="pipeline.gc.repo"), pytest.raises(Exception):  # noqa: B017
+    with pytest.raises(Exception):  # noqa: B017
         await repo.list_expired_items("no-such-collection", None, 10, retention_max_items=-1)
-    rec = next(r for r in caplog.records if "listing expired items" in r.message)
-    assert rec.collection_id == "no-such-collection"
 
 
-async def test_delete_item_logs_and_raises_when_the_delete_fails(repo, caplog):
+async def test_delete_item_raises_when_the_delete_fails(repo):
     item_id = f"itest-{uuid.uuid4().hex[:12]}"
-    with caplog.at_level(logging.ERROR, logger="pipeline.gc.repo"), pytest.raises(Exception):  # noqa: B017
+    with pytest.raises(Exception):  # noqa: B017
         await repo.delete_item(item_id, "no-such-collection")
-    rec = next(r for r in caplog.records if "catalog item delete failed" in r.message)
-    assert (rec.item_id, rec.collection_id) == (item_id, "no-such-collection")
 
 
 async def test_item_exists_is_false_for_an_absent_item(repo):

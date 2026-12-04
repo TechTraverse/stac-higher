@@ -104,4 +104,7 @@ mark is involved.
   window; (4) with grace 0 and a persistently failing delete, a superseded
   row and a warning are created every 10-15 minutes (the failing delete itself
   errors every tick); (5) the app's post-delete mark has no re-mark and is
-  swallowed by a still-open mark in the same narrow window.
+  swallowed by a still-open mark in the same narrow window. (3) and (5) are
+  additionally covered while the dispatcher runs: every `pgstac.items` delete
+  fires `item_events_capture_trg`, and the dispatcher marks the prefix when
+  the item is absent at claim time (not if the id was re-created first).

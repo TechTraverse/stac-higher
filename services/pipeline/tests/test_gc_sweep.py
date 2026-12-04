@@ -302,15 +302,17 @@ class TestFailuresAreVisible:
             expired={"small": ["s1"]},
             list_raises={"big"},
         )
-        with caplog.at_level("ERROR"):
+        with caplog.at_level("ERROR", logger="pipeline.gc.sweep"):
             result = await retention_tick(repo, batch_limit=100)
         assert result.failures == 1
         assert result.collections == 2
         assert result.expired_items == 1
         assert ("small", "s1") in repo.deleted_items
-        # the repo logs the failure once, with identifiers; the sweep adds no
-        # second line (the DB-backed tests assert the repo's record)
-        assert caplog.records == []
+        recs = [r for r in caplog.records if "could not list" in r.message]
+        assert len(recs) == 1  # logged exactly once, with the cause
+        assert recs[0].collection_id == "big"
+        assert recs[0].exc_info is not None
+        assert "big" not in recs[0].getMessage()  # identifiers live in extra
 
     async def test_delete_failure_is_counted_logged_once_and_loop_continues(self, caplog):
         repo = FakeGcRepo(
@@ -318,12 +320,54 @@ class TestFailuresAreVisible:
             expired={"c": ["bad", "good"]},
             delete_raises={"bad"},
         )
-        with caplog.at_level("ERROR"):
+        with caplog.at_level("ERROR", logger="pipeline.gc.sweep"):
             result = await retention_tick(repo, batch_limit=100)
         assert result.failures == 1
         assert result.expired_items == 1
         assert repo.deleted_items == [("c", "good")]
-        assert caplog.records == []
+        recs = [r for r in caplog.records if "delete a catalog item" in r.message]
+        assert len(recs) == 1
+        assert (recs[0].collection_id, recs[0].item_id) == ("c", "bad")
+
+    async def test_connection_failure_is_logged_with_its_cause(self, caplog):
+        # A pool checkout / connect error is raised outside the repo's own
+        # try; the sweep must still log it (collection, cause) and count it.
+        class ConnRepo(FakeGcRepo):
+            async def list_expired_items(self, *a, **k):
+                raise ConnectionRefusedError("pool: connection refused")
+
+            async def delete_item(self, item_id, collection_id):
+                raise ConnectionRefusedError("pool: connection refused")
+
+        repo = ConnRepo(
+            collections=[RetentionCollection("c", 14, 7), RetentionCollection("d", 14, 7)]
+        )
+        with caplog.at_level("ERROR", logger="pipeline.gc.sweep"):
+            result = await retention_tick(repo, batch_limit=100)
+        assert result.failures == 2
+        recs = [r for r in caplog.records if "could not list" in r.message]
+        assert {r.collection_id for r in recs} == {"c", "d"}
+        assert all(r.exc_info and r.exc_info[0] is ConnectionRefusedError for r in recs)
+
+    async def test_remark_failure_is_counted_and_the_tick_continues(self, caplog):
+        class RemarkRepo(FakeGcRepo):
+            calls = 0
+
+            async def mark_asset_prefix(self, prefix, *a, **k):
+                RemarkRepo.calls += 1
+                if RemarkRepo.calls % 2 == 0:  # the post-delete re-mark
+                    raise RuntimeError("db hiccup")
+                return await super().mark_asset_prefix(prefix, *a, **k)
+
+        repo = RemarkRepo(
+            collections=[RetentionCollection("c", 14, 7)], expired={"c": ["i1", "i2"]}
+        )
+        with caplog.at_level("ERROR", logger="pipeline.gc.sweep"):
+            result = await retention_tick(repo, batch_limit=100)
+        assert result.failures == 2
+        assert result.expired_items == 2  # i2 was still processed
+        recs = [r for r in caplog.records if "re-mark" in r.message]
+        assert {r.item_id for r in recs} == {"i1", "i2"}
 
     async def test_failure_increments_the_metric(self):
         from pipeline.metrics import GC_FAILURES

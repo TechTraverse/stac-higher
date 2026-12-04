@@ -198,7 +198,8 @@ ALERTS = Counter(
 GC_FAILURES = Counter(
     "pipeline_gc_failures_total",
     "Retention/GC steps that failed (#223): list_expired (expiry query "
-    "errored), delete_item (catalog delete errored), collect (storage delete "
+    "errored), delete_item (catalog delete errored), remark (post-delete "
+    "re-mark errored), collect (storage delete "
     "or catalog-existence check errored)",
     ["stage"],
     registry=REGISTRY,

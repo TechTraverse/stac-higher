@@ -72,7 +72,12 @@ async def retention_tick(repo: GcRepo, *, batch_limit: int) -> RetentionTickResu
         except Exception:  # one collection's failure must not stop the others
             failures += 1
             GC_FAILURES.labels(stage="list_expired").inc()
-            # Already logged once, with identifiers, by the repo.
+            # The one place every list failure is logged — repo errors and
+            # pool/connect errors alike (#223).
+            logger.exception(
+                "retention sweep could not list expired items; collection skipped",
+                extra={"collection_id": c.collection_id},
+            )
             continue
         for item_id in items:
             # Mark BEFORE delete — see module docstring. (The repository's
@@ -93,7 +98,10 @@ async def retention_tick(repo: GcRepo, *, batch_limit: int) -> RetentionTickResu
                 # the next tick retries this delete.
                 failures += 1
                 GC_FAILURES.labels(stage="delete_item").inc()
-                # Already logged once, with identifiers, by the repo.
+                logger.exception(
+                    "retention sweep could not delete a catalog item",
+                    extra={"collection_id": c.collection_id, "item_id": item_id},
+                )
                 continue
             if deleted:
                 expired += 1
@@ -101,14 +109,22 @@ async def retention_tick(repo: GcRepo, *, batch_limit: int) -> RetentionTickResu
                 # item's mark between our mark and this delete (it saw the
                 # item still present). Re-mark now that the delete has
                 # committed; idempotent when the mark is still open (#223).
-                if await repo.mark_asset_prefix(
-                    item_prefix(c.collection_id, item_id),
-                    c.collection_id,
-                    item_id,
-                    reason,
-                    c.gc_grace_days,
-                ):
-                    marks += 1
+                try:
+                    if await repo.mark_asset_prefix(
+                        item_prefix(c.collection_id, item_id),
+                        c.collection_id,
+                        item_id,
+                        reason,
+                        c.gc_grace_days,
+                    ):
+                        marks += 1
+                except Exception:
+                    failures += 1
+                    GC_FAILURES.labels(stage="remark").inc()
+                    logger.exception(
+                        "retention sweep could not re-mark after a catalog delete",
+                        extra={"collection_id": c.collection_id, "item_id": item_id},
+                    )
     return RetentionTickResult(
         collections=collections,
         expired_items=expired,
