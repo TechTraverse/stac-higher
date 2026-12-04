@@ -228,7 +228,9 @@ live-verified 2026-07-25). Migration `011_retry_deadletter_and_claims`;
 delivery retry sweep → dead-letter at `retry.max_attempts`
 (`jobs/dispatch.py` `delivery_retry_sweep`); ingest crash-recovery sweeps
 (I-52, `ingest/scheduler.py`); atomic outbox claims (`item_events.claimed_at`,
-I-40); per-event dispatcher isolation (I-39); per-connection concurrency caps
+I-40); per-event dispatcher isolation (I-39; since #220 an unexpected handling
+error defers the event for up to 5 retries, only malformed data drains at once);
+per-connection concurrency caps
 (S3 bounded-gather; SFTP/FTP serial); SFTP/FTP `put` parent-dir creation.
 Live: SFTP + FTP destination delivery (I-45), attempts 1→5 → `dead`,
 dead-destination recovery, ledger recovery sweeps (evidence in ROADMAP §9).

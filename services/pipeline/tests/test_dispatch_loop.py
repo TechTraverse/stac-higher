@@ -667,6 +667,8 @@ async def test_temporary_error_drains_at_attempt_cap_and_logs_error(caplog):
     assert captured == []
     rec = next(r for r in caplog.records if r.levelname == "ERROR")
     assert rec.event_id == 1 and rec.item_id == "flaky" and rec.collection_id == "c"
+    assert "final handling" in rec.getMessage()
+    assert rec.dispatch_attempts == MAX_VISIBILITY_ATTEMPTS
 
 
 async def test_bad_data_event_drains_with_error_log_and_no_release(caplog):
@@ -687,3 +689,5 @@ async def test_bad_data_event_drains_with_error_log_and_no_release(caplog):
     assert repo.released == []
     rec = next(r for r in caplog.records if r.levelname == "ERROR")
     assert rec.event_id == 1 and rec.item_id == "i1" and rec.collection_id == "c"
+    assert "unusable data" in rec.getMessage()
+    assert rec.event_op == "insert"

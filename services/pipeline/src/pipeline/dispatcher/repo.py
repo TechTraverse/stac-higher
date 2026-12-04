@@ -63,7 +63,8 @@ class DispatchRepo(abc.ABC):
     async def release_for_retry(
         self, event_ids: Sequence[int], retry_delay_seconds: int
     ) -> None:
-        """Release claimed events whose item was not yet visible (I-38): clear
+        """Release claimed events for a later retry — the item was not yet
+        visible (I-38) or handling hit an unexpected error (#220): clear
         the claim, count the attempt, and push ``next_dispatch_at`` out by the
         cool-off so a drain-until-empty loop cannot burn the retry budget in
         one wake."""

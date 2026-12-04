@@ -204,18 +204,69 @@ async def test_a_staged_insert_does_not_match():
     assert h.cubes.ledger == {}
 
 
-async def test_a_sink_lookup_failure_keeps_the_items_deliveries():
+async def test_a_sink_lookup_failure_defers_the_events_and_is_not_cached():
+    """#220: a temporary lookup failure must not be cached as "no sinks" (that
+    silently drained every insert in the claim without a cube append). Each
+    event defers whole — nothing enqueued — and the retry feeds the cube."""
     h = Harness()
-    h.cubes.lookup_error = RuntimeError('relation "stac_higher.cube_sinks" does not exist')
+    h.cubes.lookup_error = RuntimeError("pool timeout")
     h.deliver_to("d1")
     h.add(_event(1, "a"), _item("a"))
     h.add(_event(2, "b"), _item("b"))
     await h.dispatch()
-    assert [b["association_id"] for b in h.deliveries[0]] == ["d1"]
-    assert [i["item_id"] for i in h.deliveries[0][0]["items"]] == ["a", "b"]
-    assert h.cubes.sink_calls == 1  # the failure is cached for the claim (decision 7)
+    assert h.repo.processed == []
+    assert h.repo.released == [([1, 2], 15)]
+    assert h.deliveries == []
     assert h.cubes.ledger == {}
+    assert h.cubes.sink_calls == 2  # nothing cached: each event retried the lookup
+    # The lookup recovers; the redrive delivers and feeds the cube exactly once.
+    h.cubes.lookup_error = None
+    h.repo.make_due([1, 2])
+    await h.dispatch()
+    assert [i["item_id"] for i in h.deliveries[0][0]["items"]] == ["a", "b"]
+    assert [r.item_id for r in h.cubes.rows("s1")] == ["a", "b"]
     assert h.repo.processed == [1, 2]
+    assert len(h.deliveries) == 1
+
+
+def _broken_cube_item(item_id):
+    """Properties that break the cube datetime read (a deterministic error
+    AFTER the delivery match) without breaking delivery matching."""
+    item = _item(item_id)
+    item["properties"] = ["not", "a", "mapping"]
+    return item
+
+
+async def test_deterministic_cube_error_defers_then_dispatches_the_rest_on_final_handling(
+    caplog,
+):
+    h = Harness()
+    h.deliver_to("d1")
+    h.add(_event(1, "a"), _broken_cube_item("a"))
+    # Earlier attempts defer the WHOLE event: nothing enqueued.
+    await h.dispatch()
+    assert h.deliveries == [] and h.repo.processed == []
+    assert h.repo.released == [([1], 15)]
+    # Run the retries up to the cap (5 retries = 6 handlings).
+    from pipeline.dispatcher.loop import MAX_VISIBILITY_ATTEMPTS
+
+    for _ in range(MAX_VISIBILITY_ATTEMPTS - 1):
+        h.repo.make_due([1])
+        await h.dispatch()
+        assert h.deliveries == [] and h.repo.processed == []
+    h.repo.make_due([1])
+    with caplog.at_level("ERROR"):
+        await h.dispatch()
+    # Final handling: the delivery that was fully computed still goes out,
+    # exactly once; the failed cube part is dropped and named in the log.
+    assert len(h.deliveries) == 1
+    assert [i["item_id"] for i in h.deliveries[0][0]["items"]] == ["a"]
+    assert h.repo.processed == [1]
+    assert h.cubes.ledger == {}
+    rec = next(r for r in caplog.records if r.levelname == "ERROR")
+    assert rec.dropped_parts == ["cube appends"]
+    assert rec.dispatched_parts == ["deliveries", "process runs"]
+    assert rec.event_id == 1
 
 
 async def test_a_ledger_insert_failure_leaves_the_claim_for_a_redrive():
