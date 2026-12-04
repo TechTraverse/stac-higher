@@ -537,6 +537,7 @@
                     "type": "array",
                     "items": {
                       "type": "object",
+                      "description": "A toleration: key (required), operator Equal or Exists, value only with Equal (an Exists toleration must not carry a value; the schema reports that as 'not' failed), effect NoSchedule, PreferNoSchedule or NoExecute. No tolerationSeconds.",
                       "properties": {
                         "key": {
                           "type": "string",

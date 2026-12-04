@@ -722,6 +722,8 @@ two ways, never both:
   optional `value` and an `effect` (`NoSchedule`, `PreferNoSchedule` or
   `NoExecute`); never `tolerationSeconds`, which the placement policy
   refuses and which would evict a run mid-flight on a `NoExecute` taint.
+  A toleration with `operator: Exists` must not carry a `value`: the schema
+  refuses one, and its error reads only `'not' failed` at that toleration.
   `tolerations` may be empty for an untainted pool. The selector must name
   the pool: a selector on a label every node carries (such as
   `kubernetes.io/os: linux`) with no tolerations places run code on any
