@@ -16,7 +16,7 @@ The Astro (SSR) + React 19 STAC client that predates the platform phases
 | Map layers | ✅ | `StacMap`, `FootprintLayer`, `ExtentLayer`, `ItemGeometryEditor` (MapLibre GL via `packages/shared/src/lib/map/`) |
 | Multi-catalog management | ✅ | `app/src/pages/catalogs/index.astro`, `app/src/stores/catalogStore.ts` (localStorage; built-in catalog is undeletable). Since UI-10 each non-built-in catalog gets a read-only browser at `/catalogs/[catalogId]/collections*` instead of taking over the product pages |
 | Custom STAC extensions | ✅ | `/api/extensions*` routes, RJSF theme in `packages/shared`; import/preview external JSON Schemas |
-| CORS proxy | ✅ | `/api/proxy` (`X-Proxy-Target` + `X-Proxy-Endpoint`; rejects cross-site; optional `PROXY_AUTH_TOKEN`) |
+| CORS proxy | ✅ | `/api/proxy` (`X-Proxy-Target` + `X-Proxy-Endpoint`; requires a login (401 when anonymous; clients show "Sign in to browse external catalogs"); rejects cross-site; optional `PROXY_AUTH_TOKEN`) |
 
 State model: Nanostores (cross-island) · TanStack Query (server state, key factory `app/src/lib/query/keys.ts`) · React Hook Form + Zod (forms). See the `project-conventions` skill.
 

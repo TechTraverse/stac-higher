@@ -1,5 +1,6 @@
 import { $builtInCatalog } from "@/stores/catalogStore";
 import { stacFetch } from "./client";
+import { isLoginRequiredError } from "./login-required";
 import type {
   StacCollection,
   StacCollectionsResponse,
@@ -87,6 +88,8 @@ export async function getCollections(
         });
       } catch (err) {
         if (signal?.aborted) throw err;
+        // Signed out: not transient, and a partial list would hide it.
+        if (isLoginRequiredError(err)) throw err;
         if (attempt === 1) {
           // Path only: the query string is a paging cursor, never a credential.
           console.warn(

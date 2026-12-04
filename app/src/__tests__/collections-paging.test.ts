@@ -190,6 +190,26 @@ describe("getCollections paging", () => {
     }
   });
 
+  it("surfaces a login-required 401 on a later page instead of a truncated list", async () => {
+    const { getCollections } = await importCollections();
+    const handler = pagedServer(EXTERNAL.url, 25, 10);
+    fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+      const target = (init?.headers as Record<string, string>)["X-Proxy-Target"];
+      if (target.includes("offset=")) {
+        return new Response(JSON.stringify({ code: "unauthenticated" }), {
+          status: 401,
+          headers: { "X-Proxy-Login-Required": "1" },
+        });
+      }
+      return handler(target);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    await expect(getCollections(EXTERNAL.url)).rejects.toThrow(
+      "Sign in to browse external catalogs",
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(2); // first page + one failed page, no retry
+  });
+
   it("treats a missing collections array as empty on every page", async () => {
     const { getCollections } = await importCollections();
     serve(() => json({ links: [] }));
