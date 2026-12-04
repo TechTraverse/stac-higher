@@ -10,10 +10,17 @@ import {
 import type { StacCollection } from "@/lib/stac-api/types";
 
 export function useCollections(endpointUrl: string) {
+  const qc = useQueryClient();
   return useQuery({
     queryKey: stacKeys.collections(endpointUrl),
     queryFn: ({ signal }) => getCollections(endpointUrl, signal),
     enabled: !!endpointUrl,
+    // A truncated list (paging stopped early) is stale at once so the next
+    // mount refetches and heals; complete lists keep the client default.
+    staleTime: (query) =>
+      query.state.data?.truncated
+        ? 0
+        : ((qc.getDefaultOptions().queries?.staleTime as number | undefined) ?? 0),
   });
 }
 

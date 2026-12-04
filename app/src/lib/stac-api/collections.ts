@@ -77,17 +77,30 @@ export async function getCollections(
       break;
     }
     seen.add(path);
-    try {
-      page = await stacFetch<StacCollectionsResponse>(path, {
-        endpointUrl,
-        signal,
-      });
-    } catch (err) {
-      // Cancellation propagates; any other later-page failure keeps what we have.
-      if (signal?.aborted) throw err;
+    let fetched: StacCollectionsResponse | undefined;
+    // One retry for a transient failure; aborts are never retried.
+    for (let attempt = 0; attempt < 2 && !fetched; attempt++) {
+      try {
+        fetched = await stacFetch<StacCollectionsResponse>(path, {
+          endpointUrl,
+          signal,
+        });
+      } catch (err) {
+        if (signal?.aborted) throw err;
+        if (attempt === 1) {
+          // Path only: the query string is a paging cursor, never a credential.
+          console.warn(
+            `getCollections: page failed after retry (${path.split("?")[0]}); returning a partial list`,
+            err instanceof Error ? err.message : err,
+          );
+        }
+      }
+    }
+    if (!fetched) {
       truncated = true;
       break;
     }
+    page = fetched;
     pages++;
     currentPath = path;
     collections.push(...asList(page.collections));

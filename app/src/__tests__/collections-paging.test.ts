@@ -282,4 +282,61 @@ describe("getCollections paging", () => {
     });
     await expect(getCollections(undefined, ctl.signal)).rejects.toThrow();
   });
+
+  it("retries a failed later page once and returns a complete list", async () => {
+    const { getCollections } = await importCollections();
+    let failed = false;
+    serve((url) => {
+      if (!url.includes("offset=")) {
+        return json({
+          collections: [col(0)],
+          links: [{ rel: "next", href: `${BUILT_IN}/collections?offset=1` }],
+        });
+      }
+      if (!failed) {
+        failed = true;
+        return new Response("boom", { status: 500 });
+      }
+      return json({ collections: [col(1)], links: [] });
+    });
+    const res = await getCollections();
+    expect(res.collections).toHaveLength(2);
+    expect(res.truncated).toBeFalsy();
+  });
+
+  it("returns partial + truncated (and warns) when the retry also fails", async () => {
+    const { getCollections } = await importCollections();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    serve((url) =>
+      url.includes("offset=")
+        ? new Response("boom", { status: 500 })
+        : json({
+            collections: [col(0)],
+            links: [{ rel: "next", href: `${BUILT_IN}/collections?offset=1` }],
+          }),
+    );
+    const res = await getCollections();
+    expect(res.collections).toHaveLength(1);
+    expect(res.truncated).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(3); // first + failed + retry
+    expect(warn).toHaveBeenCalled();
+    warn.mockRestore();
+  });
+
+  it("does not retry on abort", async () => {
+    const { getCollections } = await importCollections();
+    const ctl = new AbortController();
+    serve((url) => {
+      if (url.includes("offset=")) {
+        ctl.abort();
+        throw new DOMException("aborted", "AbortError");
+      }
+      return json({
+        collections: [col(0)],
+        links: [{ rel: "next", href: `${BUILT_IN}/collections?offset=1` }],
+      });
+    });
+    await expect(getCollections(undefined, ctl.signal)).rejects.toThrow();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
 });
