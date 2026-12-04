@@ -21,7 +21,8 @@ LocalQueue, Kueue object or admission policy. The
 Kueue objects and the admission policy are K-6's (`infra/kueue/`); the allow
 policies are R-8's (#144); what each must provide is below. K-6's kind leg
 (`.github/workflows/kind.yml`) applies this directory to a kind cluster
-as-is.
+as-is; its `postgres` leg (K-10) then applies `postgres-admission/` and
+installs no Kueue (`scripts/kind-up.sh <out-dir> postgres`).
 
 ## Rules
 

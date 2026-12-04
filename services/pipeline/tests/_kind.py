@@ -37,11 +37,13 @@ from typing import Any
 
 import pytest
 
+import _admission_rules as rules
 from pipeline.config import Settings
-from pipeline.process.executor import Executor, RunHandle, RunSpec, RunState
+from pipeline.process import kubernetes_manifests as km
+from pipeline.process.executor import Executor, RegistryAuth, RunHandle, RunSpec, RunState
 from pipeline.process.factory import build_executor
 from pipeline.process.hardware import HardwareProfile, load_hardware_profiles
-from pipeline.process.kube_api import KubeApi
+from pipeline.process.kube_api import KubeApi, KubeApiError
 from pipeline.process.kubernetes_manifests import KUEUE_JOB_UID_LABEL, POD_JOB_LABEL
 
 ENABLED = os.environ.get("KIND_INTEGRATION") == "1"
@@ -56,6 +58,11 @@ MARKER = "K6-MARKER"
 REPO = Path(__file__).resolve().parents[3]
 KIND_PROFILES = REPO / "infra" / "hardware-profiles" / "kind.json"
 DEFAULT_DENY_FILE = REPO / "infra" / "kubernetes" / "runs-default-deny.yaml"
+#: K-10: the admission mode scripts/kind-up.sh set the cluster up for (it
+#: writes ``PROCESS_K8S_ADMISSION`` to kind.env): ``kueue`` installs Kueue and
+#: infra/kueue/common's policy; ``postgres`` installs no Kueue and applies
+#: infra/kubernetes/postgres-admission/. The executor under test runs in it.
+ADMISSION = os.environ.get("PROCESS_K8S_ADMISSION") or "kueue"
 
 skip_unless_kind = pytest.mark.skipif(
     not ENABLED, reason="KIND_INTEGRATION is not set (the kind CI leg sets it)"
@@ -89,7 +96,8 @@ def env_file(path: Path) -> dict[str, str]:
 
 
 def settings(**overrides: str) -> Settings:
-    return Settings.from_env({**os.environ, "PROCESS_EXECUTOR": "kubernetes", **overrides})
+    return Settings.from_env({**os.environ, "PROCESS_EXECUTOR": "kubernetes",
+                              "PROCESS_K8S_ADMISSION": ADMISSION, **overrides})
 
 
 def executor(**overrides: str) -> Executor:
@@ -103,6 +111,15 @@ def api(**overrides: str) -> KubeApi:
 
 
 # -- the admin's view, through kubectl only ------------------------------------
+
+
+def pipeline_role_file() -> Path:
+    """The pipeline's Role as kind-up.sh applied it in this mode (K-10: the
+    postgres variant has no Kueue grant)."""
+    base = REPO / "infra" / "kubernetes"
+    if ADMISSION == "postgres":
+        return base / "postgres-admission" / "pipeline-role.yaml"
+    return base / "pipeline-role.yaml"
 
 
 def kubectl(*args: str, input: str | None = None, check: bool = True,
@@ -165,6 +182,17 @@ def workload_of(handle: RunHandle) -> dict | None:
     uid = job["metadata"]["uid"]
     found = kget("workloads.kueue.x-k8s.io", selector=f"{KUEUE_JOB_UID_LABEL}={uid}")
     return _newest((found or {}).get("items") or [])
+
+
+def kueue_keys(job: Mapping[str, Any]) -> list[str]:
+    """Every label or annotation key in a Kueue domain (``kueue.x-k8s.io`` or
+    a subdomain of it), on a Job or its pod template (K-10)."""
+    template = job["spec"]["template"]["metadata"]
+    keys = [*(job["metadata"].get("labels") or {}), *(job["metadata"].get("annotations") or {}),
+            *(template.get("labels") or {}), *(template.get("annotations") or {})]
+    return [k for k in keys
+            if (domain := k.split("/", 1)[0] if "/" in k else "") == "kueue.x-k8s.io"
+            or domain.endswith(".kueue.x-k8s.io")]
 
 
 def conditions(obj: Mapping[str, Any] | None) -> dict[str, dict]:
@@ -283,7 +311,8 @@ def diagnose_log_loss(handle: RunHandle) -> str:
 
 
 def clean_namespace() -> None:
-    """K6-R17: no Job, run Secret, pod or Workload left in the runs namespace."""
+    """K6-R17: no Job, run Secret, pod or Workload left in the runs namespace
+    (K-10: without Kueue there is no Workload API to ask)."""
     kubectl("delete", "jobs", "--all", "-n", NAMESPACE, "--cascade=foreground",
             "--wait=true", "--timeout=90s", "--ignore-not-found", timeout=120)
     kubectl("delete", "secrets", "-l", "stac-higher.run-id", "-n", NAMESPACE,
@@ -293,6 +322,8 @@ def clean_namespace() -> None:
 
     def left() -> tuple[int, int]:
         pods = (kget("pods") or {}).get("items") or []
+        if ADMISSION == "postgres":
+            return len(pods), 0
         workloads = (kget("workloads.kueue.x-k8s.io") or {}).get("items") or []
         return len(pods), len(workloads)
 
@@ -309,6 +340,211 @@ def reaping(ex: Executor, *handles: RunHandle):
         for handle in handles:
             with contextlib.suppress(Exception):
                 ex.reap(handle)
+
+
+# -- admission: what the executor builds, sent as the pipeline -----------------
+# Shared by the kueue and postgres modules (K-10): each mode's cluster runs
+# its own admission policy file against the Jobs the executor builds in that
+# mode, so the checks below take the mode from the settings, never a constant.
+
+JOBS = f"/apis/batch/v1/namespaces/{NAMESPACE}/jobs"
+#: A server-side dry run: admission (policies and webhooks) runs, nothing persists.
+DRY_RUN_JOBS = f"{JOBS}?dryRun=All"
+PODS = f"/api/v1/namespaces/{NAMESPACE}/pods"
+DRY_RUN_SECRETS = f"/api/v1/namespaces/{NAMESPACE}/secrets?dryRun=All"
+#: R-8 (#144, plan addendum A-R3): the Helm chart's own admission policy, which
+#: scripts/kind-up.sh renders with kind-equivalent values (one family, not
+#: dedicated: a process run's placement there is none) and applies. It binds a
+#: run Job's nodeSelector, tolerations and runtimeClassName to one family's.
+PLACEMENT_POLICY = "stac-higher-runs-placement"
+PLACEMENT_RULE = "[placement-profile]"
+
+
+def job_context(**overrides: Any) -> km.JobContext:
+    """The JobContext the executor builds in this cluster's admission mode
+    (K-10: the mode and the scan placement come from the settings)."""
+    s = settings()
+    base = dict(namespace=NAMESPACE, default_queue="process-runs",
+                run_service_account="stac-higher-run", registry_mirrors={},
+                admission=s.process_k8s_admission,
+                scan_placement=s.process_k8s_scan_placement)
+    return km.JobContext(**{**base, **overrides})
+
+
+def built_job(spec: RunSpec | None = None, *, ctx: km.JobContext | None = None,
+              suffix: str = "c0ffee") -> dict:
+    """A Job exactly as the executor builds it (its naming included)."""
+    spec = spec or code_spec("pass")
+    name = km.job_name(spec.kind, spec.run_id, suffix)
+    pull = f"{name}-pull" if spec.registry_auth else None
+    return km.build_job(spec, name=name, ctx=ctx or job_context(), pull_secret=pull)
+
+
+def refusal(path: str, body: dict) -> KubeApiError | None:
+    """POST as the pipeline; the API error, or None when admitted."""
+    try:
+        api().create(path, body)
+    except KubeApiError as err:
+        return err
+    return None
+
+
+def _private_user_run() -> RunSpec:
+    digest = "sha256:" + "b" * 64
+    return dataclasses.replace(
+        code_spec("pass"), image=f"registry.example/acme/tool@{digest}", user_image=True,
+        registry_auth=RegistryAuth(username="u", password="p", server="registry.example"))
+
+
+def job_variants() -> list[tuple[str, dict]]:
+    """Every shape ``build_job`` makes: a process run, an interactive one, a
+    private user image, an image scan (no profile)."""
+    scan = dataclasses.replace(code_spec("pass"), kind="image_scan", profile=None)
+    return [
+        ("process", built_job()),
+        ("interactive", built_job(code_spec("pass", priority="interactive"))),
+        ("user-image", built_job(_private_user_run())),
+        ("image-scan", built_job(scan)),
+    ]
+
+
+def built_secrets() -> list[tuple[str, dict]]:
+    """The env and pull Secrets the executor builds for a private user image."""
+    run = _private_user_run()
+    name = km.job_name(run.kind, run.run_id, "c0ffee")
+    owner = "00000000-0000-4000-8000-000000000001"
+    return [("env", km.build_env_secret(run, name=name, owner_uid=owner, ctx=job_context())),
+            ("pull", km.build_pull_secret(run, name=name, owner_uid=owner, ctx=job_context()))]
+
+
+def placement_refusal(job: dict, *, timeout: float = 30) -> KubeApiError | None:
+    """The dry run's refusal once the placement policy answers (the binding
+    is applied by kind-up.sh just before the tests; give it a moment)."""
+    deadline = time.monotonic() + timeout
+    while True:
+        err = refusal(DRY_RUN_JOBS, job)
+        refused = err is not None and PLACEMENT_RULE in err.server_message
+        if refused or time.monotonic() > deadline:
+            return err
+        time.sleep(1)
+
+
+def _foreign_selector(pod: dict) -> None:
+    pod["nodeSelector"] = {"stac-higher.io/flavor": "nowhere"}
+
+
+def _tolerate_everything(pod: dict) -> None:
+    pod.setdefault("tolerations", []).append({"operator": "Exists"})
+
+
+def _duplicated_toleration(pod: dict) -> None:
+    runs = {"key": "stac-higher.io/runs", "operator": "Equal", "value": "true",
+            "effect": "NoSchedule"}
+    pod["tolerations"] = [dict(runs), dict(runs)]
+
+
+def _unknown_runtime_class(pod: dict) -> None:
+    pod["runtimeClassName"] = "stac-higher-nowhere"
+
+
+#: Pod-template placements no processRuns family has (the kind family has none).
+FOREIGN_PLACEMENTS = (_foreign_selector, _tolerate_everything, _duplicated_toleration,
+                      _unknown_runtime_class)
+
+
+def check_every_built_job_admitted() -> None:
+    """The policies, PSA restricted (and in kueue mode Kueue's webhooks)
+    admit every shape build_job makes, and both Secret types (a server dry
+    run, as the pipeline)."""
+    refused = {name: f"{err.status} {err.server_message}"
+               for name, job in job_variants() if (err := refusal(DRY_RUN_JOBS, job))}
+    refused.update({f"secret-{name}": f"{err.status} {err.server_message}"
+                    for name, secret in built_secrets()
+                    if (err := refusal(DRY_RUN_SECRETS, secret))})
+    assert refused == {}, refused
+
+
+def check_secret_rule(rule: rules.SecretRule) -> None:
+    _name, secret = built_secrets()[0]
+    rule.mutate(secret)
+    err = refusal(DRY_RUN_SECRETS, secret)
+    assert err is not None, f"[{rule.rule_id}] the server admitted the violating Secret"
+    observe("secret-rule", rule=rule.rule_id, status=err.status, message=err.server_message)
+    assert err.status == 422 and f"[{rule.rule_id}]" in err.server_message, (
+        err.status, err.server_message)
+
+
+def check_job_rule(rule: rules.JobRule) -> None:
+    """The CEL catches what its pure twin catches (same mutation). The API
+    server names the first failing rule in policy order; a violation that
+    breaks more than one may name any of them (all are recorded)."""
+    assert ADMISSION in rule.modes, (rule.rule_id, rule.modes, ADMISSION)
+    ex = executor()
+    owner = None
+    if rule.owner:
+        # N1: a real run Job to own the violating Job (in kueue mode
+        # queue-labelled, so Kueue's webhook decides on suspension as it
+        # would in an attack).
+        owner = ex.submit(code_spec(printing(120)))
+    with reaping(ex, *([owner] if owner else [])):
+        job = built_job()
+        rule.mutate(job)
+        if owner is not None:
+            uid = job_of(owner)["metadata"]["uid"]
+            job = json.loads(json.dumps(job).replace(rules.OWNER_NAME, owner.id)
+                             .replace(rules.OWNER_UID, uid))
+        err = refusal(DRY_RUN_JOBS, job)
+        assert err is not None, f"[{rule.rule_id}] the server admitted the violating Job"
+        named = [i for i in rule.rule_ids if f"[{i}]" in err.server_message]
+        observe("job-rule", rule=rule.rule_id, expected=rule.rule_ids, named=named,
+                status=err.status, message=err.server_message, admission=ADMISSION)
+        assert err.status == 422, (err.status, err.server_message)
+        if not rule.api_may_answer_first:
+            assert named, (rule.rule_ids, err.server_message)
+            assert rules.JOB_POLICY in err.server_message, err.server_message
+
+
+def check_pod_update_rules() -> None:
+    """Each forbidden pod patch is refused (422, its rule id), a relabel
+    included; the executor's own cancel patch is admitted."""
+    ex = executor()
+    handle = ex.submit(code_spec(printing(300), timeout_seconds=600))
+    with reaping(ex, handle):
+        wait_state(ex, handle, {"running"})
+        pod = pod_of(handle)
+        path = f"{PODS}/{pod['metadata']['name']}"
+        outcomes = {}
+        for rule in rules.POD_UPDATE_RULES:
+            try:
+                api().patch(path, rule.patch(pod))
+                outcomes[rule.rule_id] = "ADMITTED"
+            except KubeApiError as err:
+                outcomes[rule.rule_id] = f"{err.status} {err.server_message}"
+        observe("pod-update-rules", outcomes=outcomes)
+        for rule in rules.POD_UPDATE_RULES:
+            outcome = outcomes[rule.rule_id]
+            assert outcome.startswith("422"), (rule.rule_id, outcomes)
+            if not rule.api_may_answer_first:
+                assert f"[{rule.rule_id}]" in outcome, (rule.rule_id, outcomes)
+        after = pod_of(handle)
+        assert after["metadata"]["labels"] == pod["metadata"]["labels"]  # no relabel
+        ex.cancel(handle)  # the one patch the pipeline may make
+        state = wait_state(ex, handle, {"exited", "lost"}, timeout=90)
+        assert state.phase == "exited", state
+
+
+def check_foreign_placement_refused(mutate: Callable[[dict], None]) -> None:
+    """The chart's placement policy refuses a pod template placed outside
+    every processRuns family."""
+    job = built_job()
+    assert refusal(DRY_RUN_JOBS, job) is None, "the unmutated Job must be admitted"
+    mutate(job["spec"]["template"]["spec"])
+    err = placement_refusal(job)
+    assert err is not None, "the server admitted a foreign placement"
+    observe("placement-rule", case=mutate.__name__, status=err.status, message=err.server_message)
+    assert err.status == 422 and PLACEMENT_RULE in err.server_message, (
+        err.status, err.server_message)
+    assert PLACEMENT_POLICY in err.server_message, err.server_message
 
 
 # -- recordings (K6-R22) -------------------------------------------------------

@@ -851,19 +851,23 @@ against a fake API server (`tests/_fake_kube.py`) that enforces that Role,
 and `tests/test_kubernetes_rbac.py` fails if any grant goes unused. On a
 real cluster it runs in K-6's kind leg (below).
 
-## Kubernetes integration suite (kind, K-6)
+## Kubernetes integration suite (kind, K-6, K-10)
 
-`tests/test_integration_kind_executor.py` and
-`tests/test_integration_kind_kueue.py` run the executor against a kind
-cluster with Kueue (`.github/workflows/kind.yml`). They skip unless
-`KIND_INTEGRATION=1`; with it set and a variable missing, collection fails.
+The kind modules run the executor against a kind cluster
+(`.github/workflows/kind.yml`), one leg per admission mode
+(`PROCESS_K8S_ADMISSION`): `tests/test_integration_kind_executor.py` in both,
+with `tests/test_integration_kind_kueue.py` on a cluster with Kueue (`kueue`)
+or `tests/test_integration_kind_postgres.py` on one without it (`postgres`;
+it also needs `DATABASE_URL`, a database with the app's migrations, for the
+one-slot capacity test). They skip unless `KIND_INTEGRATION=1`; with it set
+and a variable missing, or the cluster in the other mode, collection fails.
 The executor runs as the pipeline's ServiceAccount (`stac-higher-pipeline`,
 a bound token); the admin kubeconfig is used only by the harness
 (`tests/_kind.py`, through `kubectl`) to inject faults and observe. On a
 machine with Docker and kind, from the repo root:
 
 ```bash
-scripts/kind-up.sh "$PWD/.kind"
+scripts/kind-up.sh "$PWD/.kind"            # or: scripts/kind-up.sh "$PWD/.kind" postgres
 docker buildx bake -f services/process-runtime/docker-bake.hcl runtime \
   --set runtime.tags=stac-higher-process-runtime:kind --load
 kind load docker-image stac-higher-process-runtime:kind --name stac-higher
@@ -872,6 +876,11 @@ set -a; . ../../.kind/kind.env; set +a
 uv run pytest tests/test_integration_kind_executor.py tests/test_integration_kind_kueue.py -v
 kind delete cluster --name stac-higher
 ```
+
+For the `postgres` mode, export `DATABASE_URL` (a throwaway database: the
+capacity test claims runs on it) before `kind-up.sh`, which writes it to
+`kind.env`, and run `tests/test_integration_kind_postgres.py` in place of
+the kueue module.
 
 The tests share one 1-CPU quota and run serially, each starting and ending
 with an empty runs namespace. The scenarios that settle K-5's open
