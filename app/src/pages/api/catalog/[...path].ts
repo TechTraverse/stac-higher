@@ -52,7 +52,9 @@ import { canManageCollection } from "@/lib/associations/access";
 import { isAdmin } from "@/lib/authz/permissions";
 import {
   builtinCatalogUrl,
+  decodeCatalogSegment,
   matchCatalogTransaction,
+  rawCatalogPath,
 } from "@/lib/catalog/transactions";
 import { getCollectionSettings } from "@/lib/collections/settings";
 import { CUBE_ITEM_ID, isCubeItemId, writtenItemIds } from "@/lib/cubes/reserved";
@@ -91,18 +93,16 @@ function pathIds(path: string): { collection: string; item: string | null } | nu
  * reserved characters encoded: decoding that again would conflate ids. The
  * permission guard reads the same raw pathname. A decoded id is refused if
  * empty, `.`/`..`, or containing `/ \ ? #` or a control character; every
- * other character (`: @ & = + $ , ; %`, spaces, unicode) is a legal literal
- * id character, because `encodeURIComponent` on the way out is lossless.
+ * other character (`: @ & = + $ , ; %`, spaces, unicode) is legal HERE, because
+ * `encodeURIComponent` on the way out is lossless — but the default login
+ * proxy (per review; not verified here) refuses decoded paths containing `%`
+ * or `;`, so such ids may still fail in front of this route.
  */
 // eslint-disable-next-line no-control-regex
 const UNSAFE_ID = /[\u0000-\u001f\u007f/\\?#]/;
 function decodeIdSegment(raw: string): string | null {
-  let id: string;
-  try {
-    id = decodeURIComponent(raw);
-  } catch {
-    return null;
-  }
+  const id = decodeCatalogSegment(raw);
+  if (id === null) return null;
   return id === "" || id === "." || id === ".." || UNSAFE_ID.test(id) ? null : id;
 }
 
@@ -151,14 +151,14 @@ function bodyTargetMismatch(
 }
 
 const handler: APIRoute = async ({ params, request, cookies, locals }) => {
-  // Raw (still-encoded) pathname — the permission guard classifies the same
-  // string; Astro's `params.path` is the fallback for non-standard mounts.
-  const rawPathname = new URL(request.url).pathname;
-  const path = (
-    rawPathname.startsWith("/api/catalog/")
-      ? rawPathname.slice("/api/catalog/".length)
-      : (params.path ?? "")
-  ).replace(/\/+$/, "");
+  // Raw (still-encoded) pathname via `rawCatalogPath` — the SAME function the
+  // permission guard classifies with (guard.ts `gatedPathname`), so forwarded
+  // ≡ gated + audited. Astro's `params.path` is only a fallback for mounts
+  // outside /api/catalog/, where the guard does not gate this route either.
+  const path = (rawCatalogPath(request.url) ?? params.path ?? "").replace(
+    /\/+$/,
+    "",
+  );
   const method = request.method.toUpperCase();
   const txn = matchCatalogTransaction(method, path);
   if (!txn) {
@@ -218,6 +218,7 @@ const handler: APIRoute = async ({ params, request, cookies, locals }) => {
       return jsonResponse(503, {
         error:
           "Collection settings are unavailable — bearer catalog writes are refused until they can be checked",
+        code: "settings_unavailable",
       });
     }
     if (
@@ -282,6 +283,7 @@ const handler: APIRoute = async ({ params, request, cookies, locals }) => {
         if (settings.archived) {
           return jsonResponse(409, {
             error: `Collection '${ids.collection}' is archived and no longer accepts item writes`,
+            code: "collection_archived",
           });
         }
       } catch {

@@ -190,8 +190,12 @@ remain bearer-only; the archived item-write check stays best-effort.
 The checked id is also the forwarded id: each id segment is taken from the raw
 (still-encoded) request path, decoded exactly once, and refused (400
 `invalid_id`) if empty, `.`/`..`, malformed, or containing `/ \ ? #` or control
-characters. Every other character, including `: @ & = + $ , ; %`, is a legal
-literal id character. Ownership, settings lookups, GC marks and body checks use
+characters. Every other character, including `: @ & = + $ , ; %`, is accepted by the
+route as a literal id character (the default login proxy, per review and not
+verified here, refuses decoded paths containing `%` or `;`, so those two may
+still fail in front of the route). The permission guard classifies the same raw
+pathname with the same single decode, so what is forwarded is exactly what is
+gated and audited. Ownership, settings lookups, GC marks and body checks use
 the decoded id, the permission guard audits the same decoded id, and the
 upstream URL is rebuilt with `encodeURIComponent` per segment. Write bodies for
 an existing target must be strict UTF-8 JSON (400 `invalid_body` otherwise — the

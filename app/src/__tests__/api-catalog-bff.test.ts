@@ -18,6 +18,7 @@ vi.mock("@/lib/auth/session", async (importOriginal) => {
 vi.mock("@/lib/collections/settings", () => ({
   getCollectionSettings: vi.fn(),
 }));
+vi.mock("@/lib/audit/log", () => ({ writeAudit: vi.fn(async () => {}) }));
 vi.mock("@/lib/gc/marks", () => ({
   markAssetGcTolerant: vi.fn(async () => {}),
 }));
@@ -27,6 +28,8 @@ vi.mock("@/lib/cubes/storage", () => ({
 }));
 
 import type { CanonicalRole } from "@/lib/auth/types";
+import { writeAudit } from "@/lib/audit/log";
+import { applyApiGuard } from "@/lib/authz/guard";
 import { safeFetch } from "@/lib/http/safe-fetch";
 import { getAuthConfig } from "@/lib/auth/config";
 import { readSession } from "@/lib/auth/session";
@@ -483,17 +486,6 @@ describe("id integrity: checked id === forwarded id (#213 follow-up)", () => {
     expect(safeFetch).not.toHaveBeenCalled();
   });
 
-  // WHATWG URL parsing collapses `.`/`..`/`%2E%2E` segments before the route
-  // sees them, so the only way to name such an id is double encoding, which is
-  // then just a literal id.
-  it("treats %252E%252E as the literal id '%2E%2E' (dot segments cannot arrive raw)", async () => {
-    await call(deleteRoute, "collections/%252E%252E", { method: "DELETE" });
-    expect(getCollectionSettings).toHaveBeenCalledWith("%2E%2E");
-    expect(vi.mocked(safeFetch).mock.calls[0][0]).toBe(
-      `${builtinCatalogUrl()}/collections/%252E%252E`,
-    );
-  });
-
   it("accepts reserved characters: 'a:b' arrives as a%3Ab, is checked as a:b, forwarded encoded", async () => {
     vi.mocked(getCollectionSettings).mockResolvedValue(
       makeCollectionSettings({ collectionId: "a:b", groupId: "group-b" }),
@@ -636,5 +628,47 @@ describe("body target must match the path (#213 follow-up)", () => {
     await call(putRoute, "collections/c1", { method: "PUT", body: { id: "c1", title: "t" } });
     const opts = vi.mocked(safeFetch).mock.calls[0][1] as { body: ArrayBuffer };
     expect(new TextDecoder().decode(opts.body)).toBe('{"id":"c1","title":"t"}');
+  });
+});
+
+describe("guard and route agree on the same request (forwarded ≡ gated + audited)", () => {
+  // Each: [method, encoded path, id the route must check/forward, audit id].
+  const cases = [
+    ["DELETE", "collections/a%255Cb", "a%5Cb", "a%5Cb", "collections/a%255Cb"],
+    ["DELETE", "collections/%252E%252E", "%2E%2E", "%2E%2E", "collections/%252E%252E"],
+    ["DELETE", "collections/x/items/y%255Cz", "x", "x/y%5Cz", "collections/x/items/y%255Cz"],
+    ["POST", "collections/a%255Cb/items", "a%5Cb", null, "collections/a%255Cb/items"],
+    ["DELETE", "collections/%2574heirs", "%74heirs", "%74heirs", "collections/%2574heirs"],
+    ["DELETE", "collections/x/items/%252E%252E", "x", "x/%2E%2E", "collections/x/items/%252E%252E"],
+  ] as const;
+
+  it.each(cases)("%s /%s", async (method, path, checkedCollection, auditId, forwarded) => {
+    const handler = method === "POST" ? postRoute : deleteRoute;
+    const url = new URL(`http://localhost:4321/api/catalog/${path}`);
+    // Astro may hand the guard an already-decoded `context.url`: simulate it.
+    const decodedUrl = { pathname: astroParam(url.pathname) } as unknown as URL;
+    const request = new Request(url, {
+      method,
+      headers: method === "POST" ? { "Content-Type": "application/json" } : {},
+      body: method === "POST" ? JSON.stringify({ type: "Feature", geometry: null, properties: {} }) : undefined,
+    });
+    const res = await applyApiGuard(
+      { request, url: decodedUrl, locals: ADMIN_LOCALS as never },
+      async () =>
+        handler({
+          url,
+          request,
+          params: { path: astroParam(url.pathname.slice("/api/catalog/".length)) },
+          cookies: { get: () => undefined, set: () => {}, delete: () => {} },
+          locals: ADMIN_LOCALS,
+        } as never),
+    );
+    expect(res.status).toBe(201); // gated (admin passes) AND forwarded
+    expect(vi.mocked(safeFetch).mock.calls[0][0]).toBe(`${builtinCatalogUrl()}/${forwarded}`);
+    expect(getCollectionSettings).toHaveBeenCalledWith(checkedCollection);
+    const audit = vi.mocked(writeAudit).mock.calls.at(-1)?.[0];
+    expect(audit).toBeDefined();
+    if (auditId !== null) expect(audit?.resourceId).toBe(auditId);
+    expect((audit?.detail as { path: string }).path).toBe(`/api/catalog/${path}`);
   });
 });

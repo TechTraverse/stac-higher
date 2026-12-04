@@ -20,14 +20,34 @@ export interface CatalogTransaction {
   resourceId: string | null;
 }
 
-/** Decode one path segment for the audit id (the route decodes the same way);
- * a malformed escape keeps the raw text. */
-function decodeSegment(seg: string): string {
+/**
+ * THE single-decode function for catalog id segments, shared by the BFF route
+ * (which refuses on null) and the permission guard's classifier (which keeps
+ * the raw text on a malformed escape; the route then 400s that request).
+ */
+export function decodeCatalogSegment(seg: string): string | null {
   try {
     return decodeURIComponent(seg);
   } catch {
-    return seg;
+    return null;
   }
+}
+const decodeSegment = (seg: string): string => decodeCatalogSegment(seg) ?? seg;
+
+const CATALOG_PREFIX = "/api/catalog/";
+
+/**
+ * The catalog-relative path of a request, taken from the RAW (still-encoded)
+ * pathname of `request.url`. The guard and the BFF route both classify this
+ * string, never Astro's decoded `context.url`/`params.path`, so
+ * forwarded ≡ gated + audited. Null when the pathname is not under
+ * `/api/catalog/`.
+ */
+export function rawCatalogPath(requestUrl: string): string | null {
+  const { pathname } = new URL(requestUrl);
+  return pathname.startsWith(CATALOG_PREFIX)
+    ? pathname.slice(CATALOG_PREFIX.length)
+    : null;
 }
 
 /**
