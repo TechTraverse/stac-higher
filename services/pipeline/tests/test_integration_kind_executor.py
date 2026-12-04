@@ -100,7 +100,10 @@ def _baseline(namespace: str) -> set[tuple[str, str, str]]:
               "spec": {"namespace": namespace}}
     impersonate = [f"--as={BASELINE_USER}",
                    *(f"--as-group={group}" for group in BASELINE_GROUPS)]
-    done = kubectl("create", "-f", "-", "-o", "json", *impersonate, input=json.dumps(review))
+    # --validate=false: kubectl's client-side schema check would list CRDs as
+    # the impersonated identity, which it may not; the server validates.
+    done = kubectl("create", "--validate=false", "-f", "-", "-o", "json", *impersonate,
+                   input=json.dumps(review))
     status = json.loads(done.stdout)["status"]
     assert status["incomplete"] is False, status
     return _triples(status["resourceRules"])
