@@ -57,6 +57,7 @@ The run role's `max_session_duration` is 3600 s, the STS role-chaining cap (spec
 | `oidc_provider_arn` | string | `null` | Cluster IAM OIDC provider ARN; required for `irsa`. |
 | `namespace` | string | `"stac-higher"` | DNS-1123 label; must match the chart. |
 | `service_accounts` | object | `stac-higher-{app,pipeline,titiler,cube-server}` | ServiceAccount per workload; DNS-1123 labels. |
+| `permissions_boundary_arn` | string | `null` | IAM managed policy ARN set as the permissions boundary of all five roles; `null` sets none. Any partition; a customer-managed or AWS-managed policy. |
 
 ## Outputs
 
@@ -70,3 +71,4 @@ The run role's `max_session_duration` is 3600 s, the STS role-chaining cap (spec
 | `workload_identity` | Pass-through. |
 | `namespace` | Pass-through. |
 | `service_accounts` | Pass-through. |
+| `permissions_boundaries` | Each role's boundary, keyed `app`, `pipeline`, `titiler`, `cube_server`, `process_run`; `null` where none. |

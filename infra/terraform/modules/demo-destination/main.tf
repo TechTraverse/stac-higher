@@ -48,9 +48,10 @@ module "bucket" {
 }
 
 resource "aws_iam_user" "this" {
-  name = local.bucket_name
-  path = "/stac-higher/"
-  tags = var.tags
+  name                 = local.bucket_name
+  path                 = "/stac-higher/"
+  permissions_boundary = var.permissions_boundary_arn
+  tags                 = var.tags
 }
 
 # Write-only by design: no Get, no Delete. Delivery's server-side copy then

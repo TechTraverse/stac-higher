@@ -144,3 +144,22 @@ run "rejects_bad_name_prefix" {
   }
   expect_failures = [var.name_prefix]
 }
+
+run "no_permissions_boundary_by_default" {
+  command = plan
+  assert {
+    condition     = aws_iam_user.this.permissions_boundary == null
+    error_message = "the user carries no boundary when permissions_boundary_arn is unset"
+  }
+}
+
+run "permissions_boundary_on_the_user" {
+  command = plan
+  variables {
+    permissions_boundary_arn = "arn:aws-us-gov:iam::000000000000:policy/boundaries/example-boundary"
+  }
+  assert {
+    condition     = aws_iam_user.this.permissions_boundary == var.permissions_boundary_arn
+    error_message = "the write-only user carries the boundary"
+  }
+}

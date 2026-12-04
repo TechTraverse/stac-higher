@@ -10,6 +10,18 @@ Always: `kms`, `storage` (platform bucket), `secrets`, `registry`, `database`,
 (`enable_demo_destination`). Optional modules use `count`; their outputs are
 `null` when off, and their `helm_values` sections are omitted (never null).
 
+## Permissions boundary
+
+`permissions_boundary_arn` (default `null`) is passed to `identity`,
+`registry` and `demo-destination`, and becomes the permissions boundary of
+every IAM principal the composition creates: the four workload roles, the
+process-run role, the ECR repository-creation role and the demo destination's
+user. Set it when the account refuses IAM role or user creation without a
+boundary. The boundary must allow everything those principals' policies
+grant; an action it omits fails at run time as AccessDenied, not at apply.
+The process-run role's per-run session policy narrows the boundary further,
+never widens it. No module creates a service-linked role.
+
 ## `helm_values`
 
 The `helm_values` output (and `helm_values_yaml`) is the contract with the

@@ -51,3 +51,14 @@ variable "recovery_window_in_days" {
     error_message = "recovery_window_in_days must be 0 (immediate deletion) or between 7 and 30."
   }
 }
+
+variable "permissions_boundary_arn" {
+  description = "ARN of an IAM managed policy set as the permissions boundary of the write-only IAM user. null sets none. For accounts that refuse IAM principal creation without a boundary."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.permissions_boundary_arn == null || can(regex("^arn:[a-z-]+:iam::([0-9]{12}|aws):policy/.+$", var.permissions_boundary_arn))
+    error_message = "permissions_boundary_arn must be null or an IAM managed policy ARN (arn:<partition>:iam::<account or aws>:policy/<path and name>)."
+  }
+}

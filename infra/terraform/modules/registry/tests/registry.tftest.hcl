@@ -215,3 +215,30 @@ run "quay_credential_passed_through" {
     error_message = "an optional quay credential must reach the quay rule"
   }
 }
+
+run "no_permissions_boundary_by_default" {
+  command = plan
+  assert {
+    condition     = aws_iam_role.repository_creation.permissions_boundary == null
+    error_message = "the repository-creation role carries no boundary when permissions_boundary_arn is unset"
+  }
+}
+
+run "permissions_boundary_on_the_role" {
+  command = plan
+  variables {
+    permissions_boundary_arn = "arn:aws-us-gov:iam::000000000000:policy/boundaries/example-boundary"
+  }
+  assert {
+    condition     = aws_iam_role.repository_creation.permissions_boundary == var.permissions_boundary_arn
+    error_message = "the repository-creation role carries the boundary"
+  }
+}
+
+run "permissions_boundary_rejects_a_non_iam_arn" {
+  command = plan
+  variables {
+    permissions_boundary_arn = "arn:aws-us-gov:s3:::example-bucket"
+  }
+  expect_failures = [var.permissions_boundary_arn]
+}
