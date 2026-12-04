@@ -100,7 +100,9 @@ Written into the chart's README as a prerequisites list:
   runs plane's further inputs: the CoreDNS address, the runs node role and
   its subnet and security-group selectors.)
 - **Kueue v0.19+ controller** installed (R-8: exactly `infra/kueue/kueue.env`'s
-  v0.20.8, through `scripts/kueue-narrow-webhooks.py`) (cluster-scoped CRDs and webhooks),
+  v0.20.8, through `scripts/kueue-narrow-webhooks.py`, which narrows its
+  webhooks to the runs namespace of every kueue-mode release in the cluster,
+  R-12) (cluster-scoped CRDs and webhooks),
   configured with `waitForPodsReady` **on** (K spec §7.3) and
   `managedJobsWithoutQueueName: false` (§7.1). These live in Kueue's own
   install configuration, which the chart cannot set.
@@ -202,9 +204,20 @@ tag, `appVersion` = the same.
 | app migrate | Job, after pgstac migrate | `runMigrations()` via a new CLI entry in the app image (§8, R-1), as the owner role. The first-request path stays as a fallback (it is advisory-locked, and the app runs as the owner role, §7.2) |
 | demo seed | Job, **off by default** | `pipeline.demo seed / goes-seed / images-seed` against the deployed stack (§8, R-9) |
 | ingress | Ingress per public host | className, annotations and hosts from values; nothing AWS-specific in templates |
-| runs namespace | Namespace `stac-higher-runs`, default-deny NetworkPolicies, LocalQueue | §6.5 |
-| cluster objects | toggle `processRuns.clusterObjects` | ResourceFlavor `cpu-default`, ClusterQueue `process-runs`, WorkloadPriorityClasses, Auto Mode NodePool for runs, ValidatingAdmissionPolicy (label-less Jobs) — reuse #14 (K-6) manifests, do not re-author (R-8 adds the Auto Mode NodeClass and derives flavors, quotas, NodePools and the profiles' `backend.kubernetes` from one `processRuns.families` block: `docs/superpowers/plans/2026-11-26-r8-chart-process-runs.md`). A family may instead name an existing node pool the chart does not own (`processRuns.families.<name>.placement`: a node selector and tolerations used verbatim, K-11), in which case the chart renders no NodePool (`docs/superpowers/plans/2026-12-04-k11-existing-node-pools.md`) |
+| runs namespace | Namespace `<release namespace>-runs` (`stac-higher-runs` for the release in namespace `stac-higher`), default-deny NetworkPolicies, LocalQueue | §6.5 |
+| cluster objects | toggle `processRuns.clusterObjects` | ResourceFlavor `cpu-default`, ClusterQueue `process-runs`, WorkloadPriorityClasses, Auto Mode NodePool for runs, ValidatingAdmissionPolicy (label-less Jobs) — reuse #14 (K-6) manifests, do not re-author (R-8 adds the Auto Mode NodeClass and derives flavors, quotas, NodePools and the profiles' `backend.kubernetes` from one `processRuns.families` block: `docs/superpowers/plans/2026-11-26-r8-chart-process-runs.md`). A family may instead name an existing node pool the chart does not own (`processRuns.families.<name>.placement`: a node selector and tolerations used verbatim, K-11), in which case the chart renders no NodePool (`docs/superpowers/plans/2026-12-04-k11-existing-node-pools.md`). The cluster objects' names derive from the release namespace (`<release namespace>-runs-…`; the release in namespace `stac-higher` keeps `stac-higher-runs-…` and the bare Kueue names), so several releases share a cluster (R-12, `docs/superpowers/plans/2026-12-04-r12-multi-release.md`) |
 | observability | `ServiceMonitor`s, toggle | pipeline `/metrics`, eoapi's |
+
+The smallest runs-plane footprint (R-12) is a release without cluster-scoped
+rights: for example in namespace `demo-dev`, with `processRuns.admission:
+postgres`, `processRuns.clusterObjects: false` and
+`processRuns.createNamespace: false` (the cluster team creates
+`demo-dev-runs` and applies the release's admission policies). In
+`demo-dev-runs` it renders exactly the run ServiceAccount `stac-higher-run`,
+the pipeline's Role and RoleBinding `stac-higher-pipeline`, the
+NetworkPolicies `stac-higher-runs-default-deny`,
+`stac-higher-runs-process-isolated` and `stac-higher-runs-image-scan`, and
+the ResourceQuota `stac-higher-runs`, and no cluster-scoped object.
 
 **Delivery mechanics must work under both `helm upgrade --install` from CI
 and a GitOps controller (Argo CD, Flux)**, because the deployment repo's
@@ -309,7 +322,7 @@ controller to the public services, and service-to-service as compose wires
 them today. Egress open (destinations and NODD ingest need the internet;
 the egress lockdown is #68).
 
-`stac-higher-runs` namespace (K spec §6.2): default-deny; `isolated` runs
+The runs namespace (K spec §6.2): default-deny; `isolated` runs
 may reach DNS and S3 only. S3 via the gateway endpoint is S3's public IP
 ranges, so the policy takes `aws.s3PrefixListCidrs`, which the Terraform
 module reads from the region's `com.amazonaws.<region>.s3` managed prefix

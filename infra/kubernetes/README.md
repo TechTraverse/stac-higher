@@ -15,6 +15,10 @@ spec §6.3; tracking issue #13.
 | `postgres-admission/admission-policy.yaml` | K-10, postgres admission mode only: the runs namespace's admission policies without Kueue's rules (below) |
 | `postgres-admission/pipeline-role.yaml` | K-10, postgres admission mode only: `pipeline-role.yaml` without its Kueue grants; replaces it in that mode |
 
+The files carry the names of the release in namespace `stac-higher`; the
+chart renders a release in another namespace with its own runs namespace and
+cluster-scoped names (R-12, chart README "Several releases in one cluster").
+
 `kubectl apply -f infra/kubernetes/` creates those five objects and nothing
 else (it does not descend into `postgres-admission/`): no allow policy,
 LocalQueue, Kueue object or admission policy. The
