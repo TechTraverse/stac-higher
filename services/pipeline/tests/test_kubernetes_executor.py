@@ -591,3 +591,48 @@ def test_an_admission_webhook_denial_is_a_dead_run(executor, fake):
     with pytest.raises(ExecutorUnavailable) as err:
         executor.submit(spec())
     assert not isinstance(err.value, RunRejected)
+
+
+# -- K-10: postgres admission mode ----------------------------------------------
+
+
+def _kueue_requests(fake):
+    return [c.path for c in fake.calls if c.path.startswith("/apis/kueue.x-k8s.io/")]
+
+
+def test_postgres_mode_submits_a_plain_job_and_reads_no_workload(pg_executor, fake):
+    pg_executor.submit(spec(priority="interactive"))
+    job = fake.objects(*JOBS)[NAME]
+    assert not [k for k in job["metadata"]["labels"] if "kueue.x-k8s.io" in k]
+    assert "suspend" not in job["spec"]
+    assert pg_executor.status(HANDLE).phase == "starting"
+    fake.set_job_status(NAME, active=1, ready=1)
+    fake.add_pod(NAME, phase="Running", start_time=NOW, state={"running": {}})
+    assert pg_executor.status(HANDLE).phase == "running"
+    fake.set_job_status(NAME, active=0, conditions=[{"type": "Complete", "status": "True"}])
+    state = pg_executor.status(HANDLE)
+    assert (state.phase, state.exit.exit_code) == ("exited", 0)
+    assert _kueue_requests(fake) == []
+
+
+def test_postgres_mode_never_reads_a_workload_even_with_kueue_installed(pg_executor, fake):
+    """The mode, not a 404, keeps the executor off Kueue's API: a suspended
+    Job (suspended by hand) reads as waiting without a Workload read."""
+    fake.kueue = True
+    pg_executor.submit(spec())
+    fake.set_job_status(NAME, suspend=True)
+    fake.calls.clear()
+    assert pg_executor.status(HANDLE).phase == "pending_capacity"
+    assert [(c.verb, c.resource) for c in fake.calls] == [("get", "jobs")]
+    assert _kueue_requests(fake) == []
+
+
+def test_postgres_mode_places_a_scan(pg_executor, fake):
+    from _kube_executor_fixtures import SCAN_PLACEMENT
+
+    scan_name = f"stac-scan-{SCAN}-a1b2c3"
+    pg_executor.submit(spec(kind="image_scan", run_id=SCAN, process_id="img-1", profile=None,
+                            image="stac-higher-image-scanner:local"))
+    pod = fake.objects(*JOBS)[scan_name]["spec"]["template"]["spec"]
+    assert pod["nodeSelector"] == SCAN_PLACEMENT["node_selector"]
+    assert pod["tolerations"] == SCAN_PLACEMENT["tolerations"]

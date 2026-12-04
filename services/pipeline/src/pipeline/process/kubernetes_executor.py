@@ -1,9 +1,18 @@
 """Kubernetes executor: one Job + one Secret per submission, Kueue-admitted
-(K-5, process-compute spec §6, ADR 0019).
+or Postgres-admitted (K-5, K-10; process-compute spec §6, §7, ADR 0019).
+
+**Two admission modes** (``PROCESS_K8S_ADMISSION``, K-10). ``kueue``
+(default): each Job carries Kueue's ``queue-name`` and ``priority-class``
+labels, Kueue's webhook suspends it until its quota admits it, and
+``status``/``watch`` read the Job's Workload while it waits. ``postgres``: the
+claim has already admitted the run against its profile's
+``backend.kubernetes.capacity`` (K-3's per-profile lock), so the Job carries
+no Kueue key, is never suspended, and no Workload is read or watched; an image
+scan carries ``PROCESS_K8S_SCAN_PLACEMENT``. No priorities or preemption.
 
 **What one run is.** A Job ``stac-run-{run_id}-{hex6}`` (``stac-scan-`` for
-an image scan) in ``PROCESS_K8S_NAMESPACE``, labelled for Kueue
-(``queue-name``, ``priority-class``), plus a Secret of the same name holding
+an image scan) in ``PROCESS_K8S_NAMESPACE``, labelled for Kueue in ``kueue``
+mode (``queue-name``, ``priority-class``), plus a Secret of the same name holding
 the run's COMPLETE environment, owned by the Job; a private user image adds a
 ``{job}-pull`` Secret. The manifests are pure functions
 (``kubernetes_manifests.py``); this module is the I/O.
@@ -465,6 +474,8 @@ class KubernetesExecutor(Executor):
             default_queue=self.default_queue,
             run_service_account=self.run_service_account,
             registry_mirrors=self.registry_mirrors,
+            admission=self.admission,
+            scan_placement=self.scan_placement,
         )
 
     def _job_pods(self, name: str) -> list[dict]:
@@ -580,7 +591,9 @@ class KubernetesExecutor(Executor):
 
     def status(self, handle: RunHandle) -> RunState:
         """One read: the Job, then only what its state needs — the newest
-        pod for a running or failed Job, the Workload for a suspended one.
+        pod for a running or failed Job, the Workload for a suspended one
+        (``kueue`` mode only: in ``postgres`` mode no Workload is read, and a
+        Job someone suspended reads as waiting).
         A Job the API affirms is gone is ``lost``; any other error raises
         :class:`ExecutorUnavailable` (K-4: an outage is not an absence)."""
         try:
@@ -595,7 +608,7 @@ class KubernetesExecutor(Executor):
             suspended = bool((job.get("spec") or {}).get("suspend"))
             if failed or not (suspended or deleting):
                 pod = _newest(self._job_pods(handle.id))
-            elif suspended and not deleting:
+            elif suspended and not deleting and self.admission != "postgres":
                 workload = self._workload(job)
         return _job_state(job, workload, pod, now=self._clock())
 
@@ -737,7 +750,8 @@ class KubernetesExecutor(Executor):
 
     async def watch(self) -> AsyncIterator[RunEvent]:
         """K5-R21: a Job watch (our run-id label) and, when Kueue is
-        installed, a Workload watch, merged into K-4 wake-ups. Each starts
+        installed and admits (``kueue`` mode; K-10: never in ``postgres``
+        mode), a Workload watch, merged into K-4 wake-ups. Each starts
         from a ``limit=1`` list's resourceVersion, asks for bookmarks, and
         resumes from the last seen or bookmarked version when the server
         ends it normally; a 410, a transport error or
@@ -745,12 +759,14 @@ class KubernetesExecutor(Executor):
         ``run_watcher`` reconnects and resyncs. No pod watch: what only a
         pod shows (pull errors) is the run tick's (K5-R7)."""
         job_rv = await asyncio.to_thread(self._list_resource_version, self._jobs, RUN_ID_LABEL)
-        try:
-            workload_rv: str | None = await asyncio.to_thread(
-                self._list_resource_version, self._workloads, ""
-            )
-        except KubeNotFound:
-            workload_rv = None  # Kueue not installed: Jobs only
+        workload_rv: str | None = None
+        if self.admission != "postgres":
+            try:
+                workload_rv = await asyncio.to_thread(
+                    self._list_resource_version, self._workloads, ""
+                )
+            except KubeNotFound:
+                workload_rv = None  # Kueue not installed: Jobs only
         # Review C4: the watches start BEFORE the RESYNC is handed out, so a
         # long sweep cannot outlast the watch cache's window (and loop on
         # 410); what changes meanwhile waits in the queue.

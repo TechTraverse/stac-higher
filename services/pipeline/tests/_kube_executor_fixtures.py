@@ -84,3 +84,29 @@ def executor(fake, token_file, clock) -> KubernetesExecutor:
         _clock=clock,
         _suffix=lambda: SUFFIX,
     )
+
+
+#: K-10 (plan D3): the scan placement the postgres-mode executor fixture carries.
+SCAN_PLACEMENT = {
+    "node_selector": {"stac-higher.io/flavor": "cpu-default"},
+    "tolerations": [{"key": "stac-higher.io/runs", "operator": "Equal", "value": "true",
+                     "effect": "NoSchedule"}],
+}
+
+
+@pytest.fixture
+def pg_executor(fake, token_file, clock) -> KubernetesExecutor:
+    """K-10: the executor with Postgres admitting runs, on a cluster with no
+    Kueue (its API answers 404)."""
+    import json
+
+    from pipeline.process.hardware import parse_scan_placement
+
+    fake.kueue = False
+    return KubernetesExecutor(
+        api=KubeApi(KubeConfig(fake.url, token_file, None)),
+        admission="postgres",
+        scan_placement=parse_scan_placement(json.dumps(SCAN_PLACEMENT)),
+        _clock=clock,
+        _suffix=lambda: SUFFIX,
+    )

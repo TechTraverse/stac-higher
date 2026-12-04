@@ -26,6 +26,7 @@ from pipeline.process import kubernetes_executor as kx
 from pipeline.process import kubernetes_manifests as km
 from pipeline.process.config import MAX_TIMEOUT_SECONDS
 from pipeline.process.executor import RegistryAuth, RunHandle
+from pipeline.process.hardware import KubernetesBackend
 
 INFRA = ROLE_PATH.parent
 VALUES = INFRA.parent / "helm" / "stac-higher" / "values.yaml"
@@ -280,14 +281,16 @@ def _disk_safe(volume: dict) -> bool:
             and empty_dir.get("medium") == "Memory" and "sizeLimit" in empty_dir)
 
 
-def vap_job_violations(job: dict) -> list[str]:
-    """Job CREATE in the runs namespace."""
+def vap_job_violations(job: dict, mode: str = "kueue") -> list[str]:
+    """Job CREATE in the runs namespace, under the admission policy of
+    ``mode`` (K-10: ``postgres`` drops the four rules that assume Kueue)."""
     problems = []
+    kueue = mode == "kueue"
     name = job["metadata"]["name"]
     labels = job["metadata"].get("labels") or {}
-    if not labels.get("kueue.x-k8s.io/queue-name"):
+    if kueue and not labels.get("kueue.x-k8s.io/queue-name"):
         problems.append("queue label")
-    if labels.get("kueue.x-k8s.io/priority-class") not in PRIORITIES:
+    if kueue and labels.get("kueue.x-k8s.io/priority-class") not in PRIORITIES:
         problems.append("priority class")
     template_labels = (job["spec"]["template"].get("metadata") or {}).get("labels") or {}
     expected = SCAN_PAIR if name.startswith(km.NAME_PREFIX["image_scan"]) else PROCESS_PAIR
@@ -316,7 +319,7 @@ def vap_job_violations(job: dict) -> list[str]:
         for source in container.get("envFrom") or []:
             if set(source) != {"secretRef"} or source["secretRef"].get("name") != name:
                 problems.append("envFrom")
-    if _foreign_kueue_keys(job):
+    if kueue and _foreign_kueue_keys(job):
         problems.append("kueue keys")
     if _set_beyond_default(pod, PLACEMENT_FIELDS):
         problems.append("placement")
@@ -335,7 +338,7 @@ def vap_job_violations(job: dict) -> list[str]:
     # N1: Kueue does not suspend (or give a Workload to) a Job whose
     # controller owner is a Job it manages; such a Job would run outside the
     # quota. The executor's Jobs have no owner and are suspended by Kueue.
-    if job["spec"].get("suspend") is not True:
+    if kueue and job["spec"].get("suspend") is not True:
         problems.append("suspended")
     if job["metadata"].get("ownerReferences"):
         problems.append("owner references")
@@ -433,3 +436,36 @@ def test_the_deadline_bounds_admit_the_longest_run_the_platform_allows():
     assert vap_job_violations(kueue_mutated(job)) == []
     job["spec"]["template"]["spec"]["activeDeadlineSeconds"] += 1
     assert vap_job_violations(kueue_mutated(job)) == ["deadlines"]
+
+
+# -- K-10: postgres admission mode ------------------------------------------------
+
+
+def admitted_as(job: dict, mode: str) -> dict:
+    """The Job as validating admission sees it in ``mode``: Kueue's mutating
+    webhook runs only where Kueue is installed and admits."""
+    return kueue_mutated(job) if mode == "kueue" else copy.deepcopy(job)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {},
+        {"priority": "interactive"},
+        {"user_image": True, "image": f"ghcr.io/acme/private@{DIGEST}",
+         "registry_auth": RegistryAuth(username="u", password="p", server="ghcr.io")},
+        {"kind": "image_scan", "profile": None},
+    ],
+)
+def test_every_postgres_mode_job_passes_the_postgres_admission_policy(overrides):
+    placement = KubernetesBackend(node_selector={"stac-higher.io/flavor": "cpu-default"})
+    ctx = km.JobContext("stac-higher-runs", "process-runs", "stac-higher-run", {},
+                        admission="postgres", scan_placement=placement)
+    run = spec(**overrides)
+    name = km.job_name(run.kind, run.run_id, "a1b2c3")
+    pull = f"{name}-pull" if run.registry_auth else None
+    job = km.build_job(run, name=name, ctx=ctx, pull_secret=pull)
+    assert "suspend" not in job["spec"] and "ownerReferences" not in job["metadata"]
+    assert vap_job_violations(admitted_as(job, "postgres"), "postgres") == []
+    # The mode mismatch, one way: a postgres-mode Job under the Kueue policy.
+    assert "queue label" in vap_job_violations(admitted_as(job, "kueue"), "kueue")
