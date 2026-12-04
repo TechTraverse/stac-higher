@@ -11,24 +11,31 @@
  */
 
 const INPUT_RE = /^(\d{4}-\d{2}-\d{2})[Tt ](\d{2}:\d{2})(?::(\d{2})(\.\d+)?)?[Zz]?$/;
-const RFC_RE = /^(\d{4}-\d{2}-\d{2})[Tt ](\d{2}:\d{2})(?::(\d{2})(\.\d+)?)?([Zz]|[+-]\d{2}:\d{2})?$/;
+const RFC_RE =
+  /^(\d{4}-\d{2}-\d{2})(?:[Tt ](\d{2}:\d{2})(?::(\d{2})(\.\d+)?)?([Zz]|[+-]\d{2}(?::?\d{2})?)?)?$/;
 
-/** Stored RFC 3339 string to a datetime-local value; "" for null/empty/invalid. */
+/**
+ * Stored instant to a datetime-local value; "" for null/empty/unparseable.
+ * Display only: fractions are dropped (Chromium blanks the input for more than
+ * three fraction digits, and cube collections store nanoseconds), so the save
+ * path must keep an untouched bound's stored string (see `mergeExtent`).
+ * Also accepts date-only (`2020-01-01`) and `+hhmm` offsets.
+ */
 export function rfc3339ToDatetimeLocal(value: string | null | undefined): string {
   if (!value) return "";
   const m = RFC_RE.exec(value.trim());
   if (!m) return "";
-  const [, date, hm, sec, frac, zone] = m;
+  const [, date, hm = "00:00", sec, , zone] = m;
+  let iso = `${date}T${hm}:${sec ?? "00"}Z`;
   if (zone && zone.toUpperCase() !== "Z") {
-    // Offset instant: normalise to UTC.
-    const t = Date.parse(value.trim().replace(" ", "T"));
-    if (Number.isNaN(t)) return "";
-    const iso = new Date(t).toISOString(); // YYYY-MM-DDTHH:mm:ss.sssZ
-    return rfc3339ToDatetimeLocal(iso.replace(".000Z", "Z"));
+    const z = zone.length === 5 ? `${zone.slice(0, 3)}:${zone.slice(3)}` : zone;
+    iso = `${date}T${hm}:${sec ?? "00"}${z}`;
   }
-  if (Number.isNaN(Date.parse(`${date}T${hm}:${sec ?? "00"}Z`))) return "";
-  const s = sec && (sec !== "00" || frac) ? `:${sec}${frac ?? ""}` : "";
-  return `${date}T${hm}${s}`;
+  const t = Date.parse(iso);
+  if (Number.isNaN(t)) return "";
+  const [d, rest] = new Date(t).toISOString().split("T"); // YYYY-MM-DD, HH:mm:ss.sssZ
+  const [hh, mm, ss] = [rest.slice(0, 2), rest.slice(3, 5), rest.slice(6, 8)];
+  return `${d}T${hh}:${mm}${ss === "00" ? "" : `:${ss}`}`;
 }
 
 /** datetime-local value (taken as UTC) to RFC 3339 with `Z`; null for empty/invalid. */

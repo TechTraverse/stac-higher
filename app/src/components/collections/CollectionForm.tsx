@@ -296,7 +296,7 @@ function CollectionFormInner({ existingCollection }: CollectionFormInnerProps) {
         </h1>
 
         <div className="grid gap-6 lg:grid-cols-[1fr_400px]">
-          <form onSubmit={handleSubmit(onSubmit)} className="space-y-6">
+          <form onSubmit={handleSubmit(onSubmit)} noValidate className="space-y-6">
             <Card>
               <CardHeader>
                 <CardTitle className="text-base">Basic Information</CardTitle>
@@ -416,18 +416,26 @@ function CollectionFormInner({ existingCollection }: CollectionFormInnerProps) {
                     <Input
                       id="temporal_start"
                       type="datetime-local"
-                      step={1}
                       {...register("temporal_start")}
                     />
+                    {errors.temporal_start && (
+                      <p className="text-xs text-destructive">
+                        {errors.temporal_start.message}
+                      </p>
+                    )}
                   </div>
                   <div className="space-y-2">
                     <Label htmlFor="temporal_end">End Date (UTC)</Label>
                     <Input
                       id="temporal_end"
                       type="datetime-local"
-                      step={1}
                       {...register("temporal_end")}
                     />
+                    {errors.temporal_end && (
+                      <p className="text-xs text-destructive">
+                        {errors.temporal_end.message}
+                      </p>
+                    )}
                     <p className="text-xs text-muted-foreground">
                       Times are UTC. Leave blank for ongoing collections
                     </p>
