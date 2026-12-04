@@ -87,7 +87,7 @@ function mergeTemporal(
   return { ...(latest ?? {}), ...edited, interval: [interval[0], ...rest] } as typeof edited;
 }
 
-function mergeAssets(
+export function mergeAssets(
   loaded: Record<string, StacAsset> | undefined,
   edited: Record<string, StacAsset> | undefined,
   latest: Record<string, StacAsset> | undefined,
@@ -121,7 +121,7 @@ function mergeAssets(
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
-function mergeExtensions(
+export function mergeExtensions(
   loaded: string[] | undefined,
   edited: string[] | undefined,
   latest: string[] | undefined,

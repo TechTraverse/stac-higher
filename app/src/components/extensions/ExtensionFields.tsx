@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { withTheme } from "@rjsf/core";
 import type { IChangeEvent } from "@rjsf/core";
@@ -17,6 +17,7 @@ import {
   type PreparedExtensionSchema,
 } from "@/lib/extensions/ref-resolve";
 import { RawJsonField } from "./RawJsonField";
+import { extensionSchemaKey } from "@/lib/extensions/panel-schema";
 
 const ThemedForm = withTheme(shadcnTheme);
 
@@ -41,7 +42,7 @@ async function fetchSchema(url: string): Promise<unknown> {
 
 function useExtensionSchema(url: string) {
   return useQuery<PreparedExtensionSchema>({
-    queryKey: ["extension-schema", url],
+    queryKey: extensionSchemaKey(url),
     // Remote $refs inside the schema (e.g. the projection extension's GeoJSON
     // geometry, I-67) are inlined or degraded before RJSF ever sees them.
     queryFn: async () => prepareExtensionSchema(await fetchSchema(url), fetchSchema),
@@ -54,13 +55,24 @@ interface ExtensionFieldProps {
   schemaUrl: string;
   value: Record<string, unknown>;
   onChange: (data: Record<string, unknown>) => void;
+  /**
+   * Called once when this panel's schema has loaded, before its form first
+   * renders, so the owner can seed `value` with every key the schema defines.
+   */
+  onSchema?: (url: string) => void;
 }
 
-function ExtensionFieldPanel({ schemaUrl, value, onChange }: ExtensionFieldProps) {
+function ExtensionFieldPanel({ schemaUrl, value, onChange, onSchema }: ExtensionFieldProps) {
   const { data: prepared, isLoading, error } = useExtensionSchema(schemaUrl);
   const schema = prepared?.schema;
 
   const [open, setOpen] = useState(true);
+  const [seeded, setSeeded] = useState(false);
+  useEffect(() => {
+    if (!prepared || seeded) return;
+    onSchema?.(schemaUrl);
+    setSeeded(true);
+  }, [prepared, seeded, onSchema, schemaUrl]);
 
   const title =
     (schema?.title as string)?.replace(/ Extension$/, "") ??
@@ -91,7 +103,7 @@ function ExtensionFieldPanel({ schemaUrl, value, onChange }: ExtensionFieldProps
               Failed to load schema:{" "}
               {error instanceof Error ? error.message : "Unknown error"}
             </p>
-          ) : schema ? (
+          ) : schema && seeded ? (
             <>
               {prepared && prepared.unresolved.length > 0 && (
                 <p className="text-xs text-muted-foreground mb-3">
@@ -124,12 +136,14 @@ interface ExtensionFieldsProps {
   schemaUrls: string[];
   value: Record<string, Record<string, unknown>>;
   onChange: (data: Record<string, Record<string, unknown>>) => void;
+  onSchema?: (url: string) => void;
 }
 
 export function ExtensionFields({
   schemaUrls,
   value,
   onChange,
+  onSchema,
 }: ExtensionFieldsProps) {
   if (schemaUrls.length === 0) return null;
 
@@ -139,6 +153,7 @@ export function ExtensionFields({
         <ExtensionFieldPanel
           key={url}
           schemaUrl={url}
+          onSchema={onSchema}
           value={value[url] ?? {}}
           onChange={(data) => onChange({ ...value, [url]: data })}
         />
