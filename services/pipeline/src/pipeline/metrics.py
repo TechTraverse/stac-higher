@@ -86,8 +86,11 @@ JOBS_IN_FLIGHT = Gauge(
 DISPATCH_DROPPED_PARTS = Counter(
     "pipeline_dispatch_dropped_parts_total",
     "Parts of an outbox event the dispatcher gave up on (#220): the event "
-    "drained without them. Alert on any increase; the cube appends dropped "
-    "here are not captured anywhere durable yet (#252).",
+    "drained without them. Counts cube appends skipped because the sink lookup "
+    "hit an unusable column/object/privilege (reason=permanent; per affected "
+    "insert event, not counted when the cube tables are simply absent) and "
+    "parts still failing after the retry budget (reason=final_handling). "
+    "Dropped cube appends are not captured durably yet (#252).",
     # part: process_runs | deliveries | cube_appends
     # reason: permanent (schema/object missing, skipped at once) |
     #         final_handling (still failing after the retry budget)

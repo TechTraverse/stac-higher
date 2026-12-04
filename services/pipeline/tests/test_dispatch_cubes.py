@@ -204,39 +204,88 @@ async def test_a_staged_insert_does_not_match():
     assert h.cubes.ledger == {}
 
 
-async def test_a_missing_cube_table_does_not_stall_deliveries(caplog):
-    """Plan decision 7 (kept for PERMANENT errors): the cube tables are missing
-    (pipeline newer than the DB). The events' deliveries go out on this very
-    handling, nothing is deferred, the lookup is not cached ("no sinks") so
-    the next event checks again, and each dropped cube append is logged."""
-    from psycopg.errors import UndefinedTable
-
+def _dropped_cube_counter():
     from pipeline.metrics import DISPATCH_DROPPED_PARTS
 
-    child = DISPATCH_DROPPED_PARTS.labels(part="cube_appends", reason="permanent")
+    return DISPATCH_DROPPED_PARTS.labels(part="cube_appends", reason="permanent")
+
+
+async def test_a_missing_cube_table_is_quiet_and_does_not_stall_deliveries(caplog):
+    """Plan decision 7 for an ABSENT table (42P01): no sink can exist, so
+    nothing is lost. N events in one claim -> one lookup, one warning, zero
+    counter; deliveries go out at once; the next claim looks again and heals."""
+    from psycopg.errors import UndefinedTable
+
+    child = _dropped_cube_counter()
     before = child._value.get()
     h = Harness()
     h.cubes.lookup_error = UndefinedTable('relation "stac_higher.cube_sinks" does not exist')
     h.deliver_to("d1")
-    h.add(_event(1, "a"), _item("a"))
-    h.add(_event(2, "b"), _item("b"))
-    with caplog.at_level("ERROR"):
+    for n, item in enumerate("abc", start=1):
+        h.add(_event(n, item), _item(item))
+    with caplog.at_level("WARNING"):
         await h.dispatch()
-    assert [i["item_id"] for i in h.deliveries[0][0]["items"]] == ["a", "b"]
-    assert h.repo.processed == [1, 2]
+    assert [i["item_id"] for i in h.deliveries[0][0]["items"]] == ["a", "b", "c"]
+    assert h.repo.processed == [1, 2, 3]
     assert h.repo.released == []
     assert h.cubes.ledger == {}
-    assert h.cubes.sink_calls == 2  # not cached: every event looks again
-    recs = [r for r in caplog.records if r.levelname == "ERROR"]
-    assert [r.event_id for r in recs] == [1, 2]
-    assert recs[0].dropped_parts == ["cube appends"]
-    assert recs[0].dispatched_parts == ["deliveries"]
-    assert child._value.get() - before == 2
-    # Heals when the tables appear: the next insert feeds the cube.
+    assert h.cubes.sink_calls == 1  # remembered for the rest of the claim
+    recs = [r for r in caplog.records if "cube" in r.getMessage()]
+    assert [r.levelname for r in recs] == ["WARNING"]
+    assert recs[0].sqlstate == "42P01" and recs[0].affected_events == 3
+    assert recs[0].exc_info is None
+    assert child._value.get() == before
+    # Not remembered across claims: the next claim looks again and heals.
     h.cubes.lookup_error = None
-    h.add(_event(3, "c"), _item("c"))
+    h.add(_event(4, "d"), _item("d"))
     await h.dispatch()
-    assert [r.item_id for r in h.cubes.rows("s1")] == ["c"]
+    assert h.cubes.sink_calls == 2
+    assert [r.item_id for r in h.cubes.rows("s1")] == ["d"]
+
+
+async def test_an_undefined_column_skips_appends_with_one_error_and_a_true_count(caplog):
+    """42703 can mean sinks exist and appends are really lost: one lookup and
+    one ERROR with traceback per claim, but the counter stays per event."""
+    from psycopg.errors import UndefinedColumn
+
+    child = _dropped_cube_counter()
+    before = child._value.get()
+    h = Harness()
+    h.cubes.lookup_error = UndefinedColumn('column "enabled" does not exist')
+    h.deliver_to("d1")
+    for n, item in enumerate("abc", start=1):
+        h.add(_event(n, item), _item(item))
+    with caplog.at_level("WARNING"):
+        await h.dispatch()
+    assert [i["item_id"] for i in h.deliveries[0][0]["items"]] == ["a", "b", "c"]
+    assert h.repo.processed == [1, 2, 3]
+    assert h.cubes.sink_calls == 1
+    recs = [r for r in caplog.records if "cube" in r.getMessage()]
+    assert [r.levelname for r in recs] == ["ERROR"]
+    assert recs[0].sqlstate == "42703" and recs[0].affected_events == 3
+    assert recs[0].exc_info is not None
+    assert child._value.get() - before == 3
+
+
+@pytest.mark.parametrize(
+    ("sqlstate", "permanent", "lossy"),
+    [
+        ("42P01", True, False),
+        ("3F000", True, False),
+        ("42703", True, True),
+        ("42704", True, True),
+        ("42501", True, True),
+        ("40001", False, False),  # serialization failure: temporary
+        (None, False, False),
+    ],
+)
+async def test_sqlstate_classifier(sqlstate, permanent, lossy):
+    from pipeline.dispatcher.loop import LOSSY_SCHEMA_SQLSTATES, _is_permanent_schema_error
+
+    exc = RuntimeError("x")
+    exc.sqlstate = sqlstate  # type: ignore[attr-defined]
+    assert _is_permanent_schema_error(exc) is permanent
+    assert (sqlstate in LOSSY_SCHEMA_SQLSTATES) is lossy
 
 
 async def test_a_sink_lookup_failure_defers_the_events_and_is_not_cached():

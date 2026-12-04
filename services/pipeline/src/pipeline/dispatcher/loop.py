@@ -115,11 +115,21 @@ class DispatchResult:
 #: part failing with one of these is skipped at once instead of deferred.
 #: Matched on the driver's ``sqlstate``, never on message text; everything not
 #: listed is treated as temporary.
-PERMANENT_SCHEMA_SQLSTATES = frozenset({"42P01", "42703", "42704", "3F000", "42501"})
+#:
+#: Two classes. ABSENT (42P01, 3F000): ``cube_sinks`` or its schema does not
+#: exist, so no sink can exist and nothing is lost: quiet. LOSSY (42703, 42704,
+#: 42501): the table may exist with sinks, so appends really are skipped.
+ABSENT_SCHEMA_SQLSTATES = frozenset({"42P01", "3F000"})
+LOSSY_SCHEMA_SQLSTATES = frozenset({"42703", "42704", "42501"})
+PERMANENT_SCHEMA_SQLSTATES = ABSENT_SCHEMA_SQLSTATES | LOSSY_SCHEMA_SQLSTATES
+
+
+def _sqlstate(exc: BaseException) -> str | None:
+    return getattr(exc, "sqlstate", None)
 
 
 def _is_permanent_schema_error(exc: BaseException) -> bool:
-    return getattr(exc, "sqlstate", None) in PERMANENT_SCHEMA_SQLSTATES
+    return _sqlstate(exc) in PERMANENT_SCHEMA_SQLSTATES
 
 
 def _first_staged_href(item: dict[str, Any]) -> str | None:
@@ -198,6 +208,12 @@ async def dispatch_once(
     # process sources; ledger rows keyed (sink, item) so a replace pair or a
     # repeated insert in one claim offers one row.
     sink_cache: dict[str, list[CubeSinkRef]] = {}
+    # A permanent cube-lookup failure is remembered for the rest of THIS claim
+    # only (never across claims, so it heals within one claim of the fix): the
+    # lookup then runs once per claim, not once per insert event. Events that
+    # skipped the cube part because of it are counted for one summary log.
+    cube_permanent: Exception | None = None
+    cube_skip_events = 0
     cube_entries: dict[tuple[str, str], LedgerEntry] = {}
     # Cube matching runs only with both hooks wired (tests may pass neither).
     cubes = cube_repo if enqueue_cube_appends is not None else None
@@ -373,6 +389,9 @@ async def dispatch_once(
             # checks again, so it heals when the tables appear.
             if cubes is not None and event.op == "insert":
                 try:
+                    if cube_permanent is not None:
+                        # Known unusable for this claim: no query, no new log.
+                        raise cube_permanent
                     if event.collection_id not in sink_cache:
                         sink_cache[event.collection_id] = (
                             await cubes.enabled_sinks_for_source(event.collection_id)
@@ -398,6 +417,7 @@ async def dispatch_once(
                     staged_cube = {}
                     if _is_permanent_schema_error(exc):
                         cube_skipped = exc
+                        cube_permanent = exc
                     else:
                         part_errors["cube appends"] = exc
             if part_errors:
@@ -444,25 +464,13 @@ async def dispatch_once(
                         },
                     )
             if cube_skipped is not None:
-                # Permanent: logged once per event that commits (not per
-                # deferred handling), counted, never cached.
-                DISPATCH_DROPPED_PARTS.labels(
-                    part="cube_appends", reason="permanent"
-                ).inc()
-                logger.error(
-                    "dispatch: cube tables unusable; this event's cube append"
-                    " is dropped (not captured durably, #252) and its other"
-                    " parts dispatch",
-                    exc_info=cube_skipped,
-                    extra={
-                        "event_id": event.id,
-                        "collection_id": event.collection_id,
-                        "item_id": event.item_id,
-                        "event_op": event.op,
-                        "dropped_parts": ["cube appends"],
-                        "dispatched_parts": sorted(ran_parts),
-                    },
-                )
+                # Permanent: counted only for an event that commits (not per
+                # deferred handling). The one log per claim is after the loop.
+                cube_skip_events += 1
+                if _sqlstate(cube_skipped) in LOSSY_SCHEMA_SQLSTATES:
+                    DISPATCH_DROPPED_PARTS.labels(
+                        part="cube_appends", reason="permanent"
+                    ).inc()
             # Commit point: nothing below can raise. Merge this event's
             # successfully computed parts into the claim's batches.
             for pm in staged_process:
@@ -541,6 +549,25 @@ async def dispatch_once(
                         "dispatch_attempts": event.dispatch_attempts,
                     },
                 )
+
+    if cube_skip_events and cube_permanent is not None:
+        state = _sqlstate(cube_permanent)
+        ident = {"sqlstate": state, "affected_events": cube_skip_events}
+        if state in LOSSY_SCHEMA_SQLSTATES:
+            logger.error(
+                "dispatch: cube sink lookup is unusable; the cube appends of"
+                " these insert events were skipped and are not captured"
+                " durably (#252); their other parts dispatched",
+                exc_info=cube_permanent,
+                extra=ident,
+            )
+        else:
+            # Table/schema absent: no sink can exist, so nothing was lost.
+            logger.warning(
+                "dispatch: cube tables not present (pipeline newer than the"
+                " DB?); no cube sinks checked for these insert events",
+                extra=ident,
+            )
 
     # Enqueue-before-drain (both queues): a raise here leaves the whole claim
     # unprocessed for a redrive — at-least-once, with finalize's ledger claim
