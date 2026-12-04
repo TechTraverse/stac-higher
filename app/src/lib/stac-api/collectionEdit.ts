@@ -58,8 +58,33 @@ function mergeExtent(
   if (!latest) return edited;
   const out = { ...latest };
   if (!sameJson(edited.spatial, loaded?.spatial)) out.spatial = edited.spatial;
-  if (!sameJson(edited.temporal, loaded?.temporal)) out.temporal = edited.temporal;
+  out.temporal = mergeTemporal(loaded?.temporal, edited.temporal, latest.temporal);
   return out;
+}
+
+/**
+ * Per bound of the first interval: a bound the user did not change keeps the
+ * stored string byte for byte (the form shows it without fractions, or blank
+ * when unparseable), a changed one takes the form's value.
+ */
+function mergeTemporal(
+  loaded: StacCollection["extent"]["temporal"] | undefined,
+  edited: StacCollection["extent"]["temporal"],
+  latest: StacCollection["extent"]["temporal"] | undefined,
+): StacCollection["extent"]["temporal"] {
+  if (sameJson(edited, loaded)) return latest ?? edited;
+  const mine = edited?.interval?.[0];
+  const before = loaded?.interval?.[0];
+  const stored = latest?.interval?.[0];
+  if (!mine || !stored) return edited;
+  const interval = [...(latest?.interval ?? [])];
+  interval[0] = [0, 1].map((i) =>
+    sameJson(mine[i], before?.[i]) ? (stored[i] ?? null) : mine[i],
+  ) as [string | null, string | null];
+  const rest = sameJson(edited.interval?.slice(1), loaded?.interval?.slice(1))
+    ? interval.slice(1)
+    : edited.interval.slice(1);
+  return { ...(latest ?? {}), ...edited, interval: [interval[0], ...rest] } as typeof edited;
 }
 
 function mergeAssets(
