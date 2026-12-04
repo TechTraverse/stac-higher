@@ -8,8 +8,69 @@ docs/superpowers/plans/2026-12-04-k10-postgres-admission.md, D1-D6). K-11 (#271)
 the chart does not own (families.<name>.placement: a node selector and tolerations, used verbatim instead of the
 derived label and taint); the same family block still drives its profiles, its ResourceFlavor, the placement
 policy, the scan placement and the ResourceQuota (plan docs/superpowers/plans/2026-12-04-k11-existing-node-pools.md,
+D1-D9). R-12 (#272): every name the runs plane puts outside the release namespace derives from the release
+namespace (stac-higher.runsPrefix, <namespace>-runs); the release in namespace stac-higher keeps today's names, so
+two releases in two namespaces of one cluster share no object (plan docs/superpowers/plans/2026-12-04-r12-multi-release.md,
 D1-D9).
 */}}
+
+{{/*
+R-12 (plan D1, D2): names derived from the release namespace. The legacy release is the one in namespace
+stac-higher (identity.namespace's default): it keeps every name it has today. Any other release prefixes
+<namespace>-runs; the uniform rule <namespace>-runs[-<x>] reproduces today's stac-higher-runs names in namespace
+stac-higher.
+*/}}
+{{- define "stac-higher.runsLegacy" -}}
+{{- if eq .Release.Namespace "stac-higher" -}}true{{- end -}}
+{{- end -}}
+{{- define "stac-higher.runsPrefix" -}}
+{{- printf "%s-runs" .Release.Namespace -}}
+{{- end -}}
+
+{{/* The runs namespace: processRuns.namespace, or <release namespace>-runs when it is "". */}}
+{{- define "stac-higher.runsNamespace" -}}
+{{- .Values.processRuns.namespace | default (include "stac-higher.runsPrefix" .) -}}
+{{- end -}}
+
+{{/* The runs NodeClass: processRuns.nodes.nodeClass.name, or <release namespace>-runs when it is "". */}}
+{{- define "stac-higher.runsNodeClassName" -}}
+{{- .Values.processRuns.nodes.nodeClass.name | default (include "stac-higher.runsPrefix" .) -}}
+{{- end -}}
+
+{{/*
+A name the legacy release spells stac-higher-runs[-<x>], with its leading stac-higher-runs replaced by
+stac-higher.runsPrefix. (dict "root" $ "name" <stac-higher-runs...>)
+*/}}
+{{- define "stac-higher.runsPrefixed" -}}
+{{- if not (hasPrefix "stac-higher-runs" .name) -}}
+{{- fail (printf "stac-higher.runsPrefixed: %q does not start with stac-higher-runs (a template bug)" .name) -}}
+{{- end -}}
+{{- printf "%s%s" (include "stac-higher.runsPrefix" .root) (trimPrefix "stac-higher-runs" .name) -}}
+{{- end -}}
+
+{{/*
+R-12 (plan D3): the guards that keep two releases' derived names apart. A release namespace containing -runs- or
+ending in -runs could derive another release's names (or be another release's runs namespace), so it is refused.
+Every derived name that is a DNS label or a label value is at most 63 characters, or the render fails naming it.
+*/}}
+{{- define "stac-higher.validateRunsNames" -}}
+{{- $ns := .Release.Namespace -}}
+{{- if or (contains "-runs-" $ns) (hasSuffix "-runs" $ns) -}}
+{{- fail (printf "release namespace %q contains \"-runs-\" or ends in \"-runs\": the runs plane's cluster-scoped names are <namespace>-runs-..., so this namespace could derive another release's names (docs/ISSUES.md I-190); install into a namespace without -runs" $ns) -}}
+{{- end -}}
+{{- $names := list (list "runs Namespace" (include "stac-higher.runsNamespace" .) "the release namespace (or set processRuns.namespace)") -}}
+{{- if and .Values.processRuns.clusterObjects .Values.processRuns.nodes.enabled -}}
+{{- $names = append $names (list "NodeClass" (include "stac-higher.runsNodeClassName" .) "the release namespace (or set processRuns.nodes.nodeClass.name)") -}}
+{{- range $name := include "stac-higher.runsFamiliesOrdered" . | fromJsonArray -}}
+{{- $names = append $names (list "NodePool" (include "stac-higher.runsPrefixed" (dict "root" $ "name" (printf "stac-higher-runs-%s" $name))) (printf "the release namespace or the family name processRuns.families.%s" $name)) -}}
+{{- end -}}
+{{- end -}}
+{{- range $n := $names -}}
+{{- if gt (len (index $n 1)) 63 -}}
+{{- fail (printf "%s %q is %d characters; the maximum is 63 (it is a DNS label or a label value): shorten %s" (index $n 0) (index $n 1) (len (index $n 1)) (index $n 2)) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 
 {{/* The runs taint and node label (fixed names, R-8 plan Global Constraints). */}}
 {{- define "stac-higher.runsTaintKey" -}}stac-higher.io/runs{{- end -}}
@@ -436,12 +497,14 @@ refused unless .privateMin is set, and then needs a prefix of at least .privateM
 {{- define "stac-higher.validateRuns" -}}
 {{- $v := .Values -}}
 {{- $pr := $v.processRuns -}}
-{{- if or (eq $pr.namespace .Release.Namespace) (eq $pr.namespace $v.identity.namespace) -}}
-{{- fail (printf "processRuns.namespace %q must differ from the release namespace %q: the runs namespace holds nothing but runs (docs/ISSUES.md I-184)" $pr.namespace .Release.Namespace) -}}
+{{- $runsNs := include "stac-higher.runsNamespace" . -}}
+{{- if or (eq $runsNs .Release.Namespace) (eq $runsNs $v.identity.namespace) -}}
+{{- fail (printf "processRuns.namespace %q must differ from the release namespace %q: the runs namespace holds nothing but runs (docs/ISSUES.md I-184)" $runsNs .Release.Namespace) -}}
 {{- end -}}
-{{- if or (hasPrefix "kube-" $pr.namespace) (has $pr.namespace (list "default" "kueue-system")) -}}
-{{- fail (printf "processRuns.namespace %q is a system namespace; the runs namespace gets a default-deny NetworkPolicy for every pod in it and holds nothing but runs" $pr.namespace) -}}
+{{- if or (hasPrefix "kube-" $runsNs) (has $runsNs (list "default" "kueue-system")) -}}
+{{- fail (printf "processRuns.namespace %q is a system namespace; the runs namespace gets a default-deny NetworkPolicy for every pod in it and holds nothing but runs" $runsNs) -}}
 {{- end -}}
+{{- include "stac-higher.validateRunsNames" . -}}
 {{- /* K-10: the chart owns the pipeline's admission settings; a pipeline in one mode against policies rendered for
 the other has every run refused at create. */ -}}
 {{- $penv := $v.pipeline.env | default dict -}}
@@ -861,7 +924,9 @@ policy, from the chart's byte-identical copy under files/<dir>/ (addendum A-R2; 
 postgres-admission.test.ts pin the bytes and the rendered objects), never retyped: the CEL text never passes
 through the template parser. Each document gets the chart's labels and its parameters: the runs namespace
 (LocalQueue metadata.namespace, every binding's namespaceSelector) and the pipeline identity (the one literal in
-the pod-update policy's match condition, replaced exactly once or the render fails).
+the pod-update policy's match condition, replaced exactly once or the render fails). R-12: each policy's and
+binding's name, and a binding's policyName, take the release's prefix (stac-higher.runsPrefixed), set on the parsed
+document.
 (dict "root" $ "file" <name> ["dir" <dir under files/ and infra/, default kueue/common>])
 */}}
 {{- define "stac-higher.runsCommonFile" -}}
@@ -891,10 +956,14 @@ the pod-update policy's match condition, replaced exactly once or the render fai
 ---
 {{- $_ := set $doc.metadata "labels" (merge (deepCopy ($doc.metadata.labels | default dict)) $labels) -}}
 {{- if eq $doc.kind "LocalQueue" -}}
-{{- $_ := set $doc.metadata "namespace" $v.processRuns.namespace -}}
+{{- $_ := set $doc.metadata "namespace" (include "stac-higher.runsNamespace" $r) -}}
+{{- end -}}
+{{- if has $doc.kind (list "ValidatingAdmissionPolicy" "ValidatingAdmissionPolicyBinding") -}}
+{{- $_ := set $doc.metadata "name" (include "stac-higher.runsPrefixed" (dict "root" $r "name" $doc.metadata.name)) -}}
 {{- end -}}
 {{- if eq $doc.kind "ValidatingAdmissionPolicyBinding" -}}
-{{- $_ := set $doc.spec.matchResources.namespaceSelector "matchLabels" (dict "kubernetes.io/metadata.name" $v.processRuns.namespace) -}}
+{{- $_ := set $doc.spec "policyName" (include "stac-higher.runsPrefixed" (dict "root" $r "name" $doc.spec.policyName)) -}}
+{{- $_ := set $doc.spec.matchResources.namespaceSelector "matchLabels" (dict "kubernetes.io/metadata.name" (include "stac-higher.runsNamespace" $r)) -}}
 {{- end }}
 {{ toYaml $doc }}
 {{- end -}}

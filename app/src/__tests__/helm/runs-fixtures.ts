@@ -1,5 +1,7 @@
 // R-8 (#144): the gpu-family scenario's GPU family and profile, shared by the helm render suites
 // (tests/values/gpu-family.yaml carries the same values for scripts/check-helm.sh).
+import { scenario } from "../../../../infra/helm/stac-higher/tests/render.mjs";
+
 /** The gpu-family scenario's GPU family and profile (inline here; tests/values/gpu-family.yaml carries the same). */
 export const GPU_FAMILY = {
   gpuResource: "nvidia.com/gpu",
@@ -70,4 +72,13 @@ export function shared(
     },
   };
   return { processRuns: mergeValues(runs, processRuns) };
+}
+
+// R-12 (#272): a release in another namespace (plan docs/superpowers/plans/2026-12-04-r12-multi-release.md).
+/**
+ * renderChart options for release `releaseName` in namespace `ns`: `identity.namespace: ns` is merged into `values`
+ * (the chart requires the two to match).
+ */
+export function release(ns: string, values: object = {}, releaseName = "stac-higher", valuesFiles: string[] = scenario("base")) {
+  return { valuesFiles, values: mergeValues(values, { identity: { namespace: ns } }), releaseName, namespace: ns };
 }

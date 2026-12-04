@@ -5,6 +5,7 @@ cluster sets nodes.enabled: false and applies the README's EC2NodeClass example.
 {{- if and $pr.clusterObjects $pr.nodes.enabled }}
 {{- $n := $pr.nodes -}}
 {{- $nc := $n.nodeClass -}}
+{{- $ncName := include "stac-higher.runsNodeClassName" . -}}
 {{- $fams := include "stac-higher.runsFamilies" . | fromJson -}}
 {{- $labels := include "stac-higher.labels" (dict "root" . "component" "process-runs") | fromYaml -}}
 {{- if $nc.create }}
@@ -15,7 +16,7 @@ cluster sets nodes.enabled: false and applies the README's EC2NodeClass example.
 apiVersion: eks.amazonaws.com/v1
 kind: NodeClass
 metadata:
-  name: {{ $nc.name }}
+  name: {{ $ncName }}
   labels:
     {{- toYaml $labels | nindent 4 }}
 spec:
@@ -47,7 +48,7 @@ spec:
 apiVersion: karpenter.sh/v1
 kind: NodePool
 metadata:
-  name: stac-higher-runs-{{ $name }}
+  name: {{ include "stac-higher.runsPrefixed" (dict "root" $ "name" (printf "stac-higher-runs-%s" $name)) }}
   labels:
     {{- toYaml $labels | nindent 4 }}
 spec:
@@ -59,7 +60,7 @@ spec:
       nodeClassRef:
         group: eks.amazonaws.com
         kind: NodeClass
-        name: {{ $nc.name }}
+        name: {{ $ncName }}
       taints:
         - key: {{ include "stac-higher.runsTaintKey" $ }}
           value: "true"

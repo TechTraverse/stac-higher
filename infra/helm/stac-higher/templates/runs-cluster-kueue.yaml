@@ -6,7 +6,7 @@ processRuns.admission: postgres this file renders only the admission policies, f
 (infra/kubernetes/postgres-admission/admission-policy.yaml, plan D4): no Kueue object at all. */ -}}
 {{- if .Values.processRuns.clusterObjects }}
 {{- $pg := eq .Values.processRuns.admission "postgres" -}}
-{{- $ns := .Values.processRuns.namespace -}}
+{{- $ns := include "stac-higher.runsNamespace" . -}}
 {{- $fams := include "stac-higher.runsFamilies" . | fromJson -}}
 {{- $order := include "stac-higher.runsFamiliesOrdered" . | fromJsonArray -}}
 {{- $labels := include "stac-higher.labels" (dict "root" . "component" "process-runs") | fromYaml -}}
