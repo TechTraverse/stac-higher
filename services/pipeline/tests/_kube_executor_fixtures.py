@@ -97,12 +97,15 @@ SCAN_PLACEMENT = {
 @pytest.fixture
 def pg_executor(fake, token_file, clock) -> KubernetesExecutor:
     """K-10: the executor with Postgres admitting runs, on a cluster with no
-    Kueue (its API answers 404)."""
+    Kueue (its API answers 404), against the postgres-mode Role (no Kueue
+    grants), so every postgres-mode test proves that Role sufficient."""
     import json
 
+    from _fake_kube import POSTGRES_ROLE_PATH, load_role_rules
     from pipeline.process.hardware import parse_scan_placement
 
     fake.kueue = False
+    fake.granted = load_role_rules(POSTGRES_ROLE_PATH)
     return KubernetesExecutor(
         api=KubeApi(KubeConfig(fake.url, token_file, None)),
         admission="postgres",

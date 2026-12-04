@@ -37,7 +37,7 @@ from test_kubernetes_rbac import (
     MAX_POD_DEADLINE_SECONDS,
     PLACEMENT_FIELDS,
     SECRET_TYPES,
-    kueue_mutated,
+    admitted_as,
     vap_job_violations,
     vap_pod_update_violations,
     vap_secret_violations,
@@ -142,6 +142,14 @@ def test_pods_ready_timeout_outlasts_the_executors_start_grace():
 COMMON = KUEUE / "common"
 KIND = KUEUE / "kind"
 K8S = REPO / "infra" / "kubernetes"
+#: K-10: the postgres admission mode's variants of the admission policy and the Role.
+POSTGRES_ADMISSION = K8S / "postgres-admission"
+POLICY_FILES = {
+    "kueue": COMMON / "admission-policy.yaml",
+    "postgres": POSTGRES_ADMISSION / "admission-policy.yaml",
+}
+#: The four validations that assume Kueue, absent from the postgres variant.
+KUEUE_ONLY_RULE_IDS = ("queue-label", "priority-class", "kueue-keys", "suspended")
 RBAC_TESTS = Path(__file__).resolve().parent / "test_kubernetes_rbac.py"
 
 
@@ -209,12 +217,13 @@ def test_the_runs_namespace_default_deny_is_what_the_executor_requires():
     assert km.isolation_problem(policy, DEFAULT_PROCESS_K8S_NAMESPACE) is None
 
 
-def _policies() -> list[dict]:
-    return _load(COMMON / "admission-policy.yaml")
+def _policies(mode: str = "kueue") -> list[dict]:
+    return _load(POLICY_FILES[mode])
 
 
-def test_the_admission_policies_cover_the_runs_namespace():
-    docs = _policies()
+@pytest.mark.parametrize("mode", rules.MODES)
+def test_the_admission_policies_cover_the_runs_namespace(mode):
+    docs = _policies(mode)
     assert {d["metadata"]["name"] for d in docs} == set(rules.POLICIES)
     for name in rules.POLICIES:
         policy = _one(docs, "ValidatingAdmissionPolicy", name)
@@ -297,20 +306,23 @@ def _pure_problems(function: str) -> set[str]:
     return found
 
 
-def test_the_cel_and_k5s_pure_rules_are_the_same_rules():
+@pytest.mark.parametrize("mode", rules.MODES)
+def test_the_cel_and_k5s_pure_rules_are_the_same_rules(mode):
     """K6-R21: the YAML's rule ids, _admission_rules' table and the problems
-    K-5's pure rules can report correspond exactly."""
-    docs = _policies()
+    K-5's pure rules can report correspond exactly (K-10: per admission mode,
+    each policy file against its mode's rule set)."""
+    docs = _policies(mode)
     yaml_ids = {
         rules.rule_id_of(v["message"])
         for name in rules.POLICIES
         for v in _one(docs, "ValidatingAdmissionPolicy", name)["spec"]["validations"]
     }
     assert None not in yaml_ids, "every validation message must start with [rule-id]"
-    assert yaml_ids == rules.RULE_IDS
+    assert yaml_ids == rules.rule_ids_for(mode)
     job_ids = {rules.rule_id_of(v["message"]) for v in _one(
         docs, "ValidatingAdmissionPolicy", rules.JOB_POLICY)["spec"]["validations"]}
-    assert job_ids == {i for r in rules.JOB_RULES for i in r.rule_ids}
+    assert job_ids == {i for r in rules.rules_for(mode) for i in r.rule_ids}
+    assert rules.rule_ids_for("kueue") | rules.rule_ids_for("postgres") == rules.RULE_IDS
     assert _pure_problems("vap_job_violations") == {
         p for r in rules.JOB_RULES for p in r.problems}
     assert _pure_problems("vap_pod_update_violations") == {
@@ -362,9 +374,9 @@ def test_the_placement_and_host_rules_name_every_field_the_twin_forbids():
                 assert f"'{default}'" in by_id[rule_id], field
 
 
-def _built_job() -> dict:
+def _built_job(mode: str = "kueue") -> dict:
     ctx = km.JobContext(DEFAULT_PROCESS_K8S_NAMESPACE, DEFAULT_PROCESS_K8S_DEFAULT_QUEUE,
-                        DEFAULT_PROCESS_K8S_RUN_SERVICE_ACCOUNT, {})
+                        DEFAULT_PROCESS_K8S_RUN_SERVICE_ACCOUNT, {}, admission=mode)
     return km.build_job(spec(), name=NAME, ctx=ctx, pull_secret=None)
 
 
@@ -378,12 +390,16 @@ def test_each_secret_mutation_breaks_exactly_its_rule(rule):
     assert vap_secret_violations(secret) == [rule.problem]
 
 
-@pytest.mark.parametrize("rule", rules.JOB_RULES, ids=lambda r: r.rule_id)
-def test_each_job_mutation_breaks_exactly_its_rule(rule):
-    job = _built_job()
-    assert vap_job_violations(kueue_mutated(job)) == []
+@pytest.mark.parametrize(
+    ("mode", "rule"),
+    [(mode, rule) for mode in rules.MODES for rule in rules.rules_for(mode)],
+    ids=lambda v: v if isinstance(v, str) else v.rule_id,
+)
+def test_each_job_mutation_breaks_exactly_its_rule(mode, rule):
+    job = _built_job(mode)
+    assert vap_job_violations(admitted_as(job, mode), mode) == []
     rule.mutate(job)
-    assert vap_job_violations(kueue_mutated(job)) == rule.problems
+    assert vap_job_violations(admitted_as(job, mode), mode) == rule.problems
 
 
 @pytest.mark.parametrize("rule", rules.POD_UPDATE_RULES, ids=lambda r: r.rule_id)
@@ -527,3 +543,96 @@ def test_the_webhook_list_is_well_formed():
     assert {"mpod.kb.io", "vpod.kb.io", "mdeployment.kb.io", "vjob.kb.io"} <= set(expected)
     assert all(expected[n] == "narrowed"
                for n in ("mpod.kb.io", "vpod.kb.io", "mdeployment.kb.io", "vstatefulset.kb.io"))
+
+
+# -- K-10: the postgres admission mode's policy and Role variants ------------------
+
+
+def _validations(docs: list[dict]) -> list[dict]:
+    return _one(docs, "ValidatingAdmissionPolicy", rules.JOB_POLICY)["spec"]["validations"]
+
+
+def test_the_postgres_policy_is_the_kueue_policy_without_its_kueue_rules():
+    """Plan D4: the same three policies and bindings; the Job policy differs
+    only in its validations: the four Kueue rules go, [no-kueue-keys] takes
+    [kueue-keys]' place, every other rule ([no-owner] and the shape rules
+    included) stays, in order."""
+    kueue, postgres = _policies("kueue"), _policies("postgres")
+    assert [(d["kind"], d["metadata"]["name"]) for d in postgres] == [
+        (d["kind"], d["metadata"]["name"]) for d in kueue]
+    for want, got in zip(kueue, postgres, strict=True):
+        if (want["kind"], want["metadata"]["name"]) != (
+                "ValidatingAdmissionPolicy", rules.JOB_POLICY):
+            assert got == want, got["metadata"]["name"]
+            continue
+        assert {k: v for k, v in got["spec"].items() if k != "validations"} == {
+            k: v for k, v in want["spec"].items() if k != "validations"}
+        assert {k: v for k, v in got.items() if k != "spec"} == {
+            k: v for k, v in want.items() if k != "spec"}
+        expected, replaced = [], False
+        for validation in want["spec"]["validations"]:
+            rule_id = rules.rule_id_of(validation["message"])
+            if rule_id == "kueue-keys":
+                expected.append("no-kueue-keys")
+                replaced = True
+            elif rule_id not in KUEUE_ONLY_RULE_IDS:
+                expected.append(validation)
+        assert replaced
+        got_validations = got["spec"]["validations"]
+        assert len(got_validations) == len(expected)
+        for have, wanted in zip(got_validations, expected, strict=True):
+            if wanted == "no-kueue-keys":
+                assert rules.rule_id_of(have["message"]) == "no-kueue-keys"
+                assert have["reason"] == "Invalid"
+            else:
+                assert have == wanted
+    ids = {rules.rule_id_of(v["message"]) for v in _validations(postgres)}
+    assert ids.isdisjoint(KUEUE_ONLY_RULE_IDS)
+    assert {"no-owner", "run-labels", "service-account", "deadlines"} <= ids
+
+
+def test_the_postgres_policy_and_the_rule_table_agree():
+    """Every rule id in the postgres file has postgres among its modes in
+    _admission_rules, and every rule there with postgres is in the file."""
+    in_file = {rules.rule_id_of(v["message"])
+               for name in rules.POLICIES
+               for v in _one(_policies("postgres"), "ValidatingAdmissionPolicy", name)[
+                   "spec"]["validations"]}
+    assert in_file == rules.rule_ids_for("postgres")
+    assert {i for r in rules.JOB_RULES if "postgres" in r.modes for i in r.rule_ids} == {
+        i for i in in_file if i in {j for r in rules.JOB_RULES for j in r.rule_ids}}
+    assert {r.rule_id for r in rules.JOB_RULES if r.modes == ("kueue",)} == set(
+        KUEUE_ONLY_RULE_IDS)
+    assert {r.rule_id for r in rules.JOB_RULES if r.modes == ("postgres",)} == {
+        "no-kueue-keys"}
+
+
+def test_the_no_kueue_keys_rule_is_the_twins():
+    """[no-kueue-keys]' key pattern is the pure twin's, with no allowlist,
+    over the Job's and its pod template's labels and annotations."""
+    [cel] = [v["expression"] for v in _validations(_policies("postgres"))
+             if rules.rule_id_of(v["message"]) == "no-kueue-keys"]
+    patterns = re.findall(r"matches\('([^']*)'\)", cel)
+    assert set(patterns) == {KUEUE_KEY.pattern.replace("\\", "\\\\")}
+    assert len(patterns) == 4
+    for field in ("object.metadata.labels", "object.metadata.annotations",
+                  "object.spec.template.metadata.labels",
+                  "object.spec.template.metadata.annotations"):
+        assert f"{field}.all(k," in cel, field
+    assert " in [" not in cel
+    built = _built_job("postgres")
+    assert vap_job_violations(built, "postgres") == []
+    assert "kueue.x-k8s.io" not in json.dumps(built)
+
+
+def test_the_postgres_role_is_the_role_without_its_kueue_grants():
+    """Scope change to D6: in postgres mode the pipeline's Role carries no
+    Kueue grant (the necessity test runs in both modes); everything else,
+    the name and namespace included, is the Role's."""
+    kueue = _one(_load(K8S / "pipeline-role.yaml"), "Role")
+    postgres = _one(_load(POSTGRES_ADMISSION / "pipeline-role.yaml"), "Role")
+    assert {k: v for k, v in postgres.items() if k != "rules"} == {
+        k: v for k, v in kueue.items() if k != "rules"}
+    kueue_rules = [r for r in kueue["rules"] if "kueue.x-k8s.io" in r["apiGroups"]]
+    assert kueue_rules and all(r["apiGroups"] == ["kueue.x-k8s.io"] for r in kueue_rules)
+    assert postgres["rules"] == [r for r in kueue["rules"] if r not in kueue_rules]

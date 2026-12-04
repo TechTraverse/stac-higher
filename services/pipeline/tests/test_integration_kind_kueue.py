@@ -571,8 +571,8 @@ def test_each_secret_rule_refuses_its_violation(rule):
         err.status, err.server_message)
 
 
-@pytest.mark.parametrize("rule", rules.JOB_RULES,
-                         ids=[f"{r.rule_id}-{i}" for i, r in enumerate(rules.JOB_RULES)])
+@pytest.mark.parametrize("rule", rules.rules_for("kueue"),
+                         ids=[f"{r.rule_id}-{i}" for i, r in enumerate(rules.rules_for("kueue"))])
 def test_each_job_rule_refuses_its_violation(rule):
     """K6-R21: the CEL catches what its pure twin catches (same mutation).
     The API server names the first failing rule in policy order; a violation

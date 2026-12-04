@@ -8,7 +8,9 @@
 # openapi2jsonschema.py (pinned, sha256-checked), deletes the v1beta1 schemas
 # (Kueue v0.20 no longer serves v1beta1, so a v1beta1 manifest must fail), and
 # runs kubeconform -strict. Built-in kinds (NetworkPolicy, the admission
-# policy, RBAC) validate against Kubernetes 1.34's own schemas. CEL inside the
+# policy, RBAC) validate against Kubernetes 1.34's own schemas. kubeconform
+# walks a directory recursively, so infra/kubernetes includes K-10's
+# postgres-admission/ variants (admission policy and Role). CEL inside the
 # admission policy cannot be checked statically: the kind leg is its test.
 #
 # --schemas-only: stop after writing the schemas to <work-dir>/schemas
