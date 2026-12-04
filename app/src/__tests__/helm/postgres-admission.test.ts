@@ -319,60 +319,148 @@ describe.skipIf(!helmReady())("postgres admission: the runs namespace's Resource
     expect(q.metadata).toMatchObject({ name: "stac-higher-runs", namespace: FIXTURE.namespace });
     return q.spec.hard;
   };
-  /** Families' quota + scans × (1 CPU, scan_limits.memory_mb) + extractMaxRunning × standard's maxima. */
-  function expected(families: { cpu: number; memoryGi: number }[], std: any, scans: number, extract: number) {
-    const cpu = families.reduce((n, q) => n + q.cpu, 0) + scans + extract * std.cpu.max;
-    const mi = families.reduce((n, q) => n + q.memoryGi * 1024, 0) + scans * IMAGE_POLICY.scan_limits.memory_mb + extract * std.memory_mb.max;
-    return { cpu: String(cpu), memory: `${mi}Mi` };
+  const cpuOf = (q: string) => (q.endsWith("m") ? Number(q.slice(0, -1)) / 1000 : Number(q));
+  const miOf = (q: string) => {
+    expect(q).toMatch(/^\d+Mi$/);
+    return Number(q.slice(0, -2));
+  };
+  /**
+   * The most the pipeline admits at once, from the RENDERED documents: every profile's capacity × its maxima, plus
+   * the scans (IMAGE_SCAN_CONCURRENCY × 1 CPU and scan_limits.memory_mb) and the exempt extractors
+   * (PROCESS_EXTRACT_MAX_RUNNING × standard's maxima). GPUs per extended resource; pods by count.
+   */
+  function admittedMaximum(docs: Doc[]) {
+    const doc = profilesOf(docs);
+    const env = pipelineEnv(docs);
+    const policy = JSON.parse(configMap(docs, "config-files").data["image-policy.json"]);
+    const scans = Number(env.IMAGE_SCAN_CONCURRENCY ?? PIPELINE_SCAN_CONCURRENCY);
+    const extract = Number(env.PROCESS_EXTRACT_MAX_RUNNING);
+    const std = profile(doc, "standard");
+    let cpu = scans + extract * std.cpu.max;
+    let mi = scans * policy.scan_limits.memory_mb + extract * std.memory_mb.max;
+    let pods = scans + extract;
+    const gpus: Record<string, number> = {};
+    for (const p of doc.profiles) {
+      const { capacity, extended_resources } = p.backend.kubernetes;
+      cpu += capacity * p.cpu.max;
+      mi += capacity * p.memory_mb.max;
+      pods += capacity;
+      for (const [res, field] of Object.entries(extended_resources ?? {})) {
+        if (field === "gpu_count") gpus[res] = (gpus[res] ?? 0) + capacity * p.gpu_count.max;
+      }
+    }
+    return { cpu, mi, pods, gpus };
   }
+  /** The quota holds the admitted maximum, for every resource it names and every GPU resource. */
+  function expectBackstop(docs: Doc[], what: string) {
+    const h = hard(docs);
+    const want = admittedMaximum(docs);
+    expect(cpuOf(h["requests.cpu"]), what).toBeGreaterThanOrEqual(want.cpu);
+    expect(cpuOf(h["limits.cpu"]), what).toBeGreaterThanOrEqual(want.cpu);
+    expect(miOf(h["requests.memory"]), what).toBeGreaterThanOrEqual(want.mi);
+    expect(miOf(h["limits.memory"]), what).toBeGreaterThanOrEqual(want.mi);
+    expect(Number(h.pods), what).toBeGreaterThanOrEqual(want.pods);
+    for (const [res, n] of Object.entries(want.gpus)) expect(Number(h[`requests.${res}`]), `${what} ${res}`).toBeGreaterThanOrEqual(n);
+    return { h, want };
+  }
+  /** check-helm.sh's scenarios (kind-kueue's profile set names a queue; kind-postgres is its postgres twin). */
+  const CHECK_HELM = (): [string, string[]][] => [
+    ["base", scenario("base")],
+    ["existing-secrets", scenario("existing-secrets")],
+    ["irsa", scenario("irsa")],
+    ["digests-mirror", scenario("digests-mirror")],
+    ["existing-irsa", [...scenario("existing-secrets"), join(VALUES_DIR, "irsa.yaml")]],
+    ["r5", [join(VALUES_DIR, "r5-helm-values.yaml"), join(VALUES_DIR, "r5-deployment.yaml")]],
+    ["demo-seed", scenario("demo-seed")],
+    ["example", [join(REPO_DIR, "infra/examples/aws-eks/values.yaml")]],
+    ["kind-postgres", scenario("kind-postgres")],
+    ["cluster-owned", scenario("cluster-owned")],
+    ["gpu-family", scenario("gpu-family")],
+    ["nodes-external", scenario("nodes-external")],
+  ];
   const STD = EKS_CPU.profiles.find((p: any) => p.id === "standard");
 
   it("pins the pipeline's scan concurrency default", () => {
     expect(PIPELINE_SCAN_CONCURRENCY).toBe(1);
   });
 
-  it("holds every family's quota plus the scans' and the exempt extractors' headroom", () => {
-    const want = expected([DEFAULT_QUOTA], STD, PIPELINE_SCAN_CONCURRENCY, 4);
-    expect(want).toEqual({ cpu: "33", memory: "135168Mi" }); // 16 + 1 + 4 × 4; 64 Gi + 4096 + 4 × 16384 Mi
-    expect(hard(render(pg()))).toEqual({
-      "requests.cpu": want.cpu, "limits.cpu": want.cpu, "requests.memory": want.memory, "limits.memory": want.memory,
-    });
+  it("is at least the admitted maximum in every check-helm scenario in postgres mode", () => {
+    for (const [name, files] of CHECK_HELM()) {
+      const r = renderChart({ valuesFiles: files, values: PG });
+      expect(r.ok, `${name}: ${r.stderr}`).toBe(true);
+      expectBackstop(r.docs, name);
+    }
   });
 
-  it("adds each GPU family's quota and one requests.<gpuResource> per GPU resource", () => {
-    const want = expected([DEFAULT_QUOTA, GPU_FAMILY.quota], STD, 1, 4);
-    expect(hard(render(gpuValues()))).toEqual({
-      "requests.cpu": want.cpu, "limits.cpu": want.cpu, "requests.memory": want.memory, "limits.memory": want.memory,
-      "requests.nvidia.com/gpu": String(GPU_FAMILY.quota.gpus),
+  it("equals the admitted maximum on the defaults: no tighter scheduler (16 + 16 + 1 + 16 CPUs)", () => {
+    const { h, want } = expectBackstop(render(pg()), "defaults");
+    // standard 4 × 4 CPU, cpu-large 2 × 8 CPU, one scan, four standard extractors.
+    expect(want).toEqual({ cpu: 49, mi: 4 * 16384 + 2 * 32768 + IMAGE_POLICY.scan_limits.memory_mb + 4 * 16384, pods: 11, gpus: {} });
+    expect(h).toEqual({
+      "requests.cpu": "49", "limits.cpu": "49", "requests.memory": "200704Mi", "limits.memory": "200704Mi", pods: "11",
     });
-    const two = { ...GPU_FAMILY, quota: { cpu: 8, memoryGi: 32, gpus: 3 } };
-    const docs = render(gpuValues({ families: { "gpu-l4": GPU_FAMILY, "gpu-l4b": two } }));
-    expect(hard(docs)["requests.nvidia.com/gpu"]).toBe("5");
+    expect(STD.cpu.max).toBe(4);
+  });
+
+  it("follows an explicit capacity, which needs no fit against the family quota", () => {
+    const docs = render(pg({ processRuns: { families: { "cpu-default": { capacity: 50 } } } }));
+    const { h } = expectBackstop(docs, "capacity 50");
+    expect(h).toMatchObject({ "requests.cpu": String(50 * 4 + 50 * 8 + 1 + 4 * 4), pods: String(50 + 50 + 1 + 4) });
+    // The family quota is not read for an explicit capacity on nodes the chart does not render.
+    const tiny = { capacity: 2, quota: { cpu: 1, memoryGi: 1, gpus: 0 } };
+    const r = renderChart(base(pg({ processRuns: { families: { "cpu-default": tiny }, nodes: { enabled: false } } })));
+    expect(r.ok, r.stderr).toBe(true);
+    expectBackstop(r.docs, "tiny quota");
+    // With the chart's NodePools the quota still bounds one run (the NodePool limits are built from it).
+    fails(pg({ processRuns: { families: { "cpu-default": tiny } } }), "processRuns.families.cpu-default.quota");
+  });
+
+  it("holds each GPU resource's admitted maximum", () => {
+    for (const docs of [render(gpuValues()), render(PG, "gpu-family")]) {
+      const { h, want } = expectBackstop(docs, "gpu");
+      expect(Object.keys(want.gpus)).toEqual(["nvidia.com/gpu"]);
+      expect(h["requests.nvidia.com/gpu"]).toBe(String(want.gpus["nvidia.com/gpu"]));
+    }
+    const big = { ...GPU_FAMILY, capacity: 3 };
+    const two = { ...GPU_FAMILY, quota: { cpu: 64, memoryGi: 256, gpus: 4 } };
+    const twoGpus = { ...GPU_PROFILE, id: "gpu-l4x2", gpu_count: { min: 1, max: 2, default: 1 } };
+    const docs = render(pg({
+      config: { hardwareProfiles: { version: 1, profiles: [...EKS_CPU.profiles, GPU_PROFILE, twoGpus] } },
+      processRuns: { families: { "gpu-l4": big, "gpu-l4b": two }, profileFamilies: { "gpu-l4": "gpu-l4", "gpu-l4x2": "gpu-l4b" } },
+    }));
+    expectBackstop(docs, "two GPU families");
+    // gpu-l4: capacity 3 × 1; gpu-l4x2: derived floor(min(64/16, 256 Gi/64 Gi, 4/2)) = 2, × 2.
+    expect(hard(docs)["requests.nvidia.com/gpu"]).toBe(String(3 * 1 + 2 * 2));
   });
 
   it("follows extractMaxRunning, pipeline.env's IMAGE_SCAN_CONCURRENCY and the image policy", () => {
-    const want = expected([DEFAULT_QUOTA], STD, 3, 2);
     const docs = render(pg({ processRuns: { extractMaxRunning: 2 }, pipeline: { env: { IMAGE_SCAN_CONCURRENCY: "3" } } }));
-    expect(hard(docs)).toMatchObject({ "requests.cpu": want.cpu, "requests.memory": want.memory });
+    const { h, want } = expectBackstop(docs, "extract 2, scans 3");
+    expect(cpuOf(h["requests.cpu"])).toBe(want.cpu);
+    expect(Number(h.pods)).toBe(4 + 2 + 3 + 2);
     const policy = { ...IMAGE_POLICY, scan_limits: { ...IMAGE_POLICY.scan_limits, memory_mb: 2048 } };
-    expect(hard(render(pg({ config: { imagePolicy: policy } })))["requests.memory"]).toBe(`${64 * 1024 + 2048 + 4 * 16384}Mi`);
+    const smaller = render(pg({ config: { imagePolicy: policy } }));
+    expect(miOf(hard(smaller)["requests.memory"])).toBe(admittedMaximum(smaller).mi);
     fails(pg({ pipeline: { env: { IMAGE_SCAN_CONCURRENCY: "0" } } }), "pipeline.env.IMAGE_SCAN_CONCURRENCY");
   });
 
   it("a fractional CPU total is written in millicores", () => {
     const doc = structuredClone(EKS_CPU);
     doc.profiles.find((p: any) => p.id === "standard").cpu = { min: 0.25, max: 0.5, default: 0.5 };
-    const h = hard(render(pg({ config: { hardwareProfiles: doc }, processRuns: { extractMaxRunning: 3 } })));
-    expect(h["requests.cpu"]).toBe("18500m"); // 16 + 1 + 3 × 0.5
-    expect(h["limits.cpu"]).toBe("18500m");
+    const docs = render(pg({ config: { hardwareProfiles: doc }, processRuns: { extractMaxRunning: 3 } }));
+    const h = hard(docs);
+    // standard: floor(min(16 / 0.5, 64 Gi / 16 Gi)) = 4 runs × 0.5; cpu-large 2 × 8; one scan; 3 extractors × 0.5.
+    expect(h["requests.cpu"]).toBe("20500m");
+    expect(h["limits.cpu"]).toBe("20500m");
+    expect(cpuOf(h["requests.cpu"])).toBe(admittedMaximum(docs).cpu);
   });
 
-  it("kind-postgres holds the kind quota, one scan and four standard extractors", () => {
-    const std = KIND_JSON.profiles.find((p: any) => p.id === "standard");
-    const want = expected([{ cpu: 1, memoryGi: 4 }], std, 1, 4);
-    expect(want).toEqual({ cpu: "6", memory: "12288Mi" });
-    expect(hard(render({}, "kind-postgres"))).toEqual({
-      "requests.cpu": "6", "limits.cpu": "6", "requests.memory": "12288Mi", "limits.memory": "12288Mi",
+  it("kind-postgres holds standard's one slot, one scan and four standard extractors", () => {
+    const docs = render({}, "kind-postgres");
+    const { h, want } = expectBackstop(docs, "kind-postgres");
+    expect(want).toEqual({ cpu: 1 + 1 + 4, mi: 1024 + IMAGE_POLICY.scan_limits.memory_mb + 4 * 1024, pods: 6, gpus: {} });
+    expect(h).toEqual({
+      "requests.cpu": "6", "limits.cpu": "6", "requests.memory": "9216Mi", "limits.memory": "9216Mi", pods: "6",
     });
   });
 

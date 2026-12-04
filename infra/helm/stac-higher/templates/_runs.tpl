@@ -482,18 +482,22 @@ silently; other backend keys are kept. In postgres admission mode the block also
 {{- end -}}
 
 {{/*
-K-10 review: the hard limits of the runs namespace's ResourceQuota in postgres admission mode, the cluster-side
-bound on what the pipeline identity can have running at once (docs/ISSUES.md I-184, I-197). requests and limits
-of cpu and memory are each the sum over enabled families of quota, plus the image scans' headroom (the pipeline's
-IMAGE_SCAN_CONCURRENCY, pipeline.env's or its default 1, times 1 CPU and the image policy's
-scan_limits.memory_mb) plus the exempt extractors' headroom (processRuns.extractMaxRunning times the default
-profile's cpu.max and memory_mb.max: extractor runs on "standard" sit outside its capacity, K-4). One
-requests.<gpuResource> per GPU resource: the sum of its families' quota.gpus. cpu in whole CPUs or millicores,
-memory in Mi. (root) -> JSON object of quantity strings
+K-10 review: the hard limits of the runs namespace's ResourceQuota in postgres admission mode, a backstop equal to
+the most the pipeline admits at once (docs/ISSUES.md I-184, I-197), never a second, tighter scheduler. Every
+profile of the rendered document (each is mapped to an enabled family) contributes its capacity times its maxima;
+image scans add IMAGE_SCAN_CONCURRENCY (pipeline.env's, else the pipeline's default 1) times 1 CPU and the image
+policy's scan_limits.memory_mb; exempt extractors add processRuns.extractMaxRunning times the "standard" profile's
+cpu.max and memory_mb.max (extractor runs sit outside its capacity, K-4).
+  requests/limits.cpu, requests/limits.memory: those sums (cpu in whole CPUs or millicores, memory in Mi)
+  requests.<gpuResource>: per GPU resource, its GPU profiles' capacity times gpu_count.max
+  pods: every profile's capacity, plus extractMaxRunning, plus the scan concurrency
+The family quota is not read here: it is what a capacity is derived from and the NodePool limits.
+(root) -> JSON object of quantity strings
 */}}
 {{- define "stac-higher.runsQuotaHard" -}}
 {{- $v := .Values -}}
 {{- $fams := include "stac-higher.runsFamilies" . | fromJson -}}
+{{- $of := include "stac-higher.runsProfileFamilies" . | fromJson -}}
 {{- $penv := $v.pipeline.env | default dict -}}
 {{- /* services/pipeline/src/pipeline/config.py DEFAULT_IMAGE_SCAN_CONCURRENCY (postgres-admission.test.ts pins it). */ -}}
 {{- $scans := 1 -}}
@@ -505,7 +509,7 @@ memory in Mi. (root) -> JSON object of quantity strings
 {{- end -}}
 {{- $policy := include "stac-higher.imagePolicyJson" . | fromJson -}}
 {{- $scanMb := ($policy.scan_limits | default dict).memory_mb | default 0 -}}
-{{- $doc := include "stac-higher.runsProfileSource" . | fromJson -}}
+{{- $doc := include "stac-higher.runsProfileDoc" . | fromJson -}}
 {{- $std := dict -}}
 {{- range $p := $doc.profiles -}}
 {{- if eq $p.id "standard" -}}
@@ -518,20 +522,24 @@ memory in Mi. (root) -> JSON object of quantity strings
 {{- $extract := int $v.processRuns.extractMaxRunning -}}
 {{- $milli := 0 -}}
 {{- $mi := 0 -}}
+{{- $pods := 0 -}}
 {{- $gpus := dict -}}
-{{- range $name := keys $fams | sortAlpha -}}
-{{- $f := get $fams $name -}}
-{{- $milli = add $milli (int (round (mulf (float64 $f.quota.cpu) 1000) 0)) -}}
-{{- $mi = add $mi (int (round (mulf (float64 $f.quota.memoryGi) 1024) 0)) -}}
-{{- if $f.gpuResource -}}
-{{- $_ := set $gpus $f.gpuResource (add (get $gpus $f.gpuResource | default 0) (int $f.quota.gpus)) -}}
+{{- range $p := $doc.profiles -}}
+{{- $cap := int $p.backend.kubernetes.capacity -}}
+{{- $milli = add $milli (mul $cap (int (round (mulf (float64 $p.cpu.max) 1000) 0))) -}}
+{{- $mi = add $mi (mul $cap (int (round (float64 $p.memory_mb.max) 0))) -}}
+{{- $pods = add $pods $cap -}}
+{{- if not (kindIs "invalid" $p.gpu_count) -}}
+{{- $res := (get $fams (get $of $p.id)).gpuResource -}}
+{{- $_ := set $gpus $res (add (get $gpus $res | default 0) (mul $cap (int (round (float64 $p.gpu_count.max) 0)))) -}}
 {{- end -}}
 {{- end -}}
 {{- $milli = add $milli (mul $scans 1000) (mul $extract (int (round (mulf (float64 $std.cpu.max) 1000) 0))) -}}
 {{- $mi = add $mi (mul $scans (int (round (float64 $scanMb) 0))) (mul $extract (int (round (float64 $std.memory_mb.max) 0))) -}}
+{{- $pods = add $pods $scans $extract -}}
 {{- $cpu := ternary (printf "%d" (div $milli 1000)) (printf "%dm" $milli) (eq (mod $milli 1000) 0) -}}
 {{- $mem := printf "%dMi" $mi -}}
-{{- $hard := dict "requests.cpu" $cpu "limits.cpu" $cpu "requests.memory" $mem "limits.memory" $mem -}}
+{{- $hard := dict "requests.cpu" $cpu "limits.cpu" $cpu "requests.memory" $mem "limits.memory" $mem "pods" (printf "%d" $pods) -}}
 {{- range $res := keys $gpus | sortAlpha -}}
 {{- $_ := set $hard (printf "requests.%s" $res) (printf "%d" (int (get $gpus $res))) -}}
 {{- end -}}
@@ -541,18 +549,26 @@ memory in Mi. (root) -> JSON object of quantity strings
 {{/*
 R8-R5 / K6-R11: every profile's maxima fit its family's quota (a run whose maximum exceeds the quota pends
 forever), and an image scan (1 CPU, the image policy's scan_limits.memory_mb) fits the default family.
+K-10 review: in postgres admission mode the quota is Kueue's no longer; it is what a derived capacity comes from
+(runsProfileCapacity fails first when a maximum does not fit it) and the NodePool limits. So for a family with an
+explicit capacity, whose nodes the chart does not render (processRuns.clusterObjects and processRuns.nodes.enabled
+not both true), these checks would guard nothing but the explicit capacity and are skipped: that capacity is the
+operator's statement of what their node pool holds.
 */}}
 {{- define "stac-higher.validateRunsProfiles" -}}
 {{- $fams := include "stac-higher.runsFamilies" . | fromJson -}}
 {{- $of := include "stac-higher.runsProfileFamilies" . | fromJson -}}
 {{- $doc := include "stac-higher.runsProfileSource" . | fromJson -}}
+{{- $pg := eq .Values.processRuns.admission "postgres" -}}
+{{- $nodes := and .Values.processRuns.clusterObjects .Values.processRuns.nodes.enabled -}}
 {{- range $p := $doc.profiles -}}
 {{- $name := get $of $p.id -}}
 {{- $q := (get $fams $name).quota -}}
 {{- $key := printf "processRuns.families.%s.quota" $name -}}
-{{- if eq $.Values.processRuns.admission "postgres" -}}
+{{- if $pg -}}
 {{- $_ := include "stac-higher.runsProfileCapacity" (dict "name" $name "family" (get $fams $name) "profile" $p) -}}
 {{- end -}}
+{{- if or (not $pg) $nodes (not (hasKey (get $fams $name) "capacity")) -}}
 {{- if gt (float64 $p.cpu.max) (float64 $q.cpu) -}}
 {{- fail (printf "%s.cpu (%d) is below profile %q's cpu.max (%v): its largest run could never be admitted" $key (int $q.cpu) $p.id $p.cpu.max) -}}
 {{- end -}}
@@ -563,10 +579,11 @@ forever), and an image scan (1 CPU, the image policy's scan_limits.memory_mb) fi
 {{- fail (printf "%s.gpus (%d) is below profile %q's gpu_count.max (%v): its largest run could never be admitted" $key (int $q.gpus) $p.id $p.gpu_count.max) -}}
 {{- end -}}
 {{- end -}}
+{{- end -}}
 {{- $def := .Values.processRuns.defaultFamily -}}
 {{- $policy := include "stac-higher.imagePolicyJson" . | fromJson -}}
 {{- $scanMb := (($policy.scan_limits | default dict).memory_mb | default 0) -}}
-{{- if gt (float64 $scanMb) (float64 (mul (int (get $fams $def).quota.memoryGi) 1024)) -}}
+{{- if and (or (not $pg) $nodes (not (hasKey (get $fams $def) "capacity"))) (gt (float64 $scanMb) (float64 (mul (int (get $fams $def).quota.memoryGi) 1024))) -}}
 {{- fail (printf "processRuns.families.%s.quota.memoryGi (%d Gi) is below config.imagePolicy scan_limits.memory_mb (%v MiB): image scans run on the default family and could never be admitted" $def (int (get $fams $def).quota.memoryGi) $scanMb) -}}
 {{- end -}}
 {{- end -}}
