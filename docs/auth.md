@@ -236,7 +236,8 @@ The permission guard (`src/lib/authz/guard.ts`, called from
   platform surface: extensions CRUD, connections CRUD + `test` +
   host-key reset, ingest/deliver associations (+ `backfill`, `redeliver`),
   notification channels CRUD, alert `ack`/`resolve`, collection settings
-  PUT, presigned-upload minting (`POST /api/uploads`), and the ADR 0008
+  PUT, presigned-upload minting (`POST /api/uploads`; canonical mode — body with
+  `item` — is browser-session only and group/archived-checked, #214), and the ADR 0008
   catalog BFF (`/api/catalog/[...path]` transaction writes). The audited
   action enum is `create | update | delete | test | backfill | redeliver |
   ack | resolve`. Anonymous → `401`, insufficient role → `403`, both with

@@ -50,7 +50,9 @@ enforcement: [ADR 0015](decisions/0015-proxy-write-policy.md); auth details:
 ### 1. Mint a staged upload session
 
 `POST /api/uploads` with a body **without `item`** selects staged mode (a
-body with `item` is the unchanged trusted-UI canonical mode, ADR 0005):
+body with `item` is the trusted-UI canonical mode, ADR 0005 — browser sessions
+only: a bearer-token caller gets `403 canonical_uploads_session_only`, and
+even a session must pass the owning-group and not-archived checks):
 
 ```sh
 curl -s http://localhost:4321/api/uploads \

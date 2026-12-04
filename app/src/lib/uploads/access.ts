@@ -10,7 +10,10 @@
  * existence is scoped, matching the connections/associations convention.
  */
 import type { CanonicalIdentity } from "@/lib/auth/types";
+import { authzError } from "@/lib/authz/guard";
 import { isAdmin } from "@/lib/authz/permissions";
+import type { CollectionSettings } from "@/lib/collections/settings";
+import { jsonResponse } from "@/lib/http/response";
 import type { StagedUpload } from "./storage";
 
 const UUID_PATTERN =
@@ -31,4 +34,45 @@ export function canSeeStagedUpload(
     return true;
   }
   return upload.createdBy === identity.sub;
+}
+
+/**
+ * Mint-time preconditions shared by both modes of `POST /api/uploads`, checked
+ * BEFORE any presigned URL is issued. Returns the refusal `Response`, or
+ * `null` when the caller may proceed:
+ *   1. owning-group membership (admins and unowned collections exempt, ADR 0003) → 403
+ *   2. `externally_writable` — only when `requireExternallyWritable` (staged
+ *      push; a missing settings row = false) → 403
+ *   3. not `archived` (ADR 0011: no new bytes) → 409
+ */
+export function checkUploadPreconditions(
+  identity: CanonicalIdentity,
+  settings: CollectionSettings,
+  collection: string,
+  opts: { requireExternallyWritable: boolean },
+): Response | null {
+  if (
+    settings.groupId !== null &&
+    !isAdmin(identity) &&
+    !identity.groups.includes(settings.groupId)
+  ) {
+    return authzError(
+      403,
+      "forbidden",
+      "This collection is owned by a group you are not a member of",
+    );
+  }
+  if (opts.requireExternallyWritable && !settings.externallyWritable) {
+    return jsonResponse(403, {
+      error: `Collection "${collection}" does not accept external pushes (enable externally_writable in its Settings tab first)`,
+      code: "not_externally_writable",
+    });
+  }
+  if (settings.archived) {
+    return jsonResponse(409, {
+      error: `Collection "${collection}" is archived and takes no item writes`,
+      code: "collection_archived",
+    });
+  }
+  return null;
 }
