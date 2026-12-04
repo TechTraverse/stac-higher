@@ -394,6 +394,13 @@ def vap_job_violations(job: dict, mode: str = "kueue") -> list[str]:
             or pod_deadline is None or pod_deadline > MAX_POD_DEADLINE_SECONDS
             or pod.get("terminationGracePeriodSeconds", 30) > MAX_GRACE_SECONDS):
         problems.append("deadlines")
+    job_spec = job["spec"]
+    if (job_spec.get("parallelism"), job_spec.get("completions"),
+            job_spec.get("backoffLimit")) != (1, 1, 0):
+        problems.append("single pod")
+    # K-10 review: in postgres mode nothing would unsuspend it.
+    if not kueue and job_spec.get("suspend") not in (None, False):
+        problems.append("not suspended")
     # N1: Kueue does not suspend (or give a Workload to) a Job whose
     # controller owner is a Job it manages; such a Job would run outside the
     # quota. The executor's Jobs have no owner and are suspended by Kueue.

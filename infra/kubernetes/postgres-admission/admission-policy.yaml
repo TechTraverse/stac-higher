@@ -4,11 +4,13 @@
 #
 # infra/kueue/common/admission-policy.yaml with four validations removed,
 # because they assume Kueue: [queue-label], [priority-class], [kueue-keys]
-# and [suspended]. [no-kueue-keys] takes [kueue-keys]' place: a run Job
-# carries no label or annotation in Kueue's domains at all. Everything else
-# is identical, object names included: the same three policies and
-# bindings, every shape rule, [no-owner], the pod-update and Secret rules.
-# test_kueue_manifests.py proves the two files differ only so.
+# and [suspended]. Two take their places: [no-kueue-keys] [kueue-keys]'
+# (a run Job carries no label or annotation in Kueue's domains at all) and
+# [not-suspended] [suspended]' (nothing here would ever unsuspend a Job).
+# Everything else is identical, object names included: the same three
+# policies and bindings, every shape rule ([single-pod] among them),
+# [no-owner] (its message worded for this mode), the pod-update and Secret
+# rules. test_kueue_manifests.py proves the two files differ only so.
 #
 # A mismatch between the pipeline's mode and the cluster's is refused at
 # create, either way round: a postgres-mode Job (no queue label) fails the
@@ -218,12 +220,31 @@ spec:
          variables.pod.terminationGracePeriodSeconds <= 30)
       message: "[deadlines] A run Job and its pods must carry activeDeadlineSeconds within the platform's maximum, and a termination grace of at most 30 s."
       reason: Invalid
+    # One run is one pod, run once: what the executor builds, and what bounds
+    # what one Job can ask of the cluster (no parallel pods, no retries).
+    - expression: >-
+        !variables.create ||
+        (has(object.spec.parallelism) && object.spec.parallelism == 1 &&
+         has(object.spec.completions) && object.spec.completions == 1 &&
+         has(object.spec.backoffLimit) && object.spec.backoffLimit == 0)
+      message: "[single-pod] A run Job must run one pod, once: parallelism 1, completions 1, backoffLimit 0."
+      reason: Invalid
+    # The pipeline admitted the run before it created the Job: a suspended
+    # Job would wait for an admission nothing here gives. Mutating webhooks
+    # run before this policy, so a Kueue installed with
+    # manageJobsWithoutQueueName: true (or another controller suspending
+    # Jobs at create) is refused here, naming the rule, not left waiting.
+    - expression: >-
+        !variables.create ||
+        !has(object.spec.suspend) || object.spec.suspend == false
+      message: "[not-suspended] A run Job must not be suspended: the pipeline admitted it already (a Kueue with manageJobsWithoutQueueName: true, or another controller, suspends queue-less Jobs here)."
+      reason: Invalid
     # The executor never sets an owner; an owned Job would be the owner's
     # to delete, outside the pipeline's reap.
     - expression: >-
         !variables.create || !has(object.metadata.ownerReferences) ||
         size(object.metadata.ownerReferences) == 0
-      message: "[no-owner] A run Job may not have an owner (an owned Job escapes Kueue)."
+      message: "[no-owner] A run Job may not have an owner (an owned Job is its owner's to delete, outside the pipeline's reap)."
       reason: Invalid
 ---
 apiVersion: admissionregistration.k8s.io/v1

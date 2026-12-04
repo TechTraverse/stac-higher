@@ -64,9 +64,12 @@ in `postgres-admission/` take the place of their Kueue-mode counterparts:
 - **`postgres-admission/admission-policy.yaml` replaces
   `infra/kueue/common/admission-policy.yaml`.** The same three policies and
   bindings, minus the four rules that assume Kueue (`[queue-label]`,
-  `[priority-class]`, `[kueue-keys]`, `[suspended]`), plus `[no-kueue-keys]`:
-  no label or annotation in Kueue's domains on a run Job or its pods. Every
-  shape rule and `[no-owner]` stay. A pipeline and cluster in different modes
+  `[priority-class]`, `[kueue-keys]`, `[suspended]`), plus `[no-kueue-keys]`
+  (no label or annotation in Kueue's domains on a run Job or its pods) and
+  `[not-suspended]` (a run Job arrives unsuspended: a Kueue installed with
+  `manageJobsWithoutQueueName: true`, or another controller suspending Jobs
+  at create, is refused naming the rule). Every shape rule, `[single-pod]`
+  and `[no-owner]` stay (`[no-owner]`'s message worded for this mode). A pipeline and cluster in different modes
   fail the first Job at create, either way round, with the rule's id.
 
 So in this mode: apply `namespace.yaml`, this directory's top-level files,

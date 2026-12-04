@@ -7,7 +7,8 @@ K-10: the same table serves both admission modes. Each rule records the
 modes whose policy carries it: ``kueue`` is the file above,
 ``postgres`` is ``infra/kubernetes/postgres-admission/admission-policy.yaml``
 (the same policies without ``[queue-label]``, ``[priority-class]``,
-``[kueue-keys]`` and ``[suspended]``, plus ``[no-kueue-keys]``).
+``[kueue-keys]`` and ``[suspended]``, plus ``[no-kueue-keys]`` and
+``[not-suspended]``).
 :func:`rules_for` and :func:`rule_ids_for` select a mode's rule set; there
 is no second copy of any rule.
 
@@ -126,6 +127,24 @@ def _liveness_probe(job: dict) -> None:
 def _pre_stop_hook(job: dict) -> None:
     _pod(job)["containers"][0]["lifecycle"] = {
         "preStop": {"tcpSocket": {"host": "10.0.0.1", "port": 5432}}}
+
+
+def _parallel_pods(job: dict) -> None:
+    job["spec"]["parallelism"] = 2
+
+
+def _many_completions(job: dict) -> None:
+    job["spec"]["completions"] = 3
+
+
+def _retried_pod(job: dict) -> None:
+    job["spec"]["backoffLimit"] = 2
+
+
+def _suspended_at_create(job: dict) -> None:
+    # K-10: what a Kueue managing queue-less Jobs (or another controller)
+    # does to a postgres-mode Job before validation.
+    job["spec"]["suspend"] = True
 
 
 def _over_long_job_deadline(job: dict) -> None:
@@ -298,6 +317,13 @@ JOB_RULES: tuple[JobRule, ...] = (
     JobRule("deadlines", "deadlines", _no_job_deadline),
     JobRule("deadlines", "deadlines", _over_long_job_deadline),
     JobRule("deadlines", "deadlines", _long_grace),
+    # K-10 review: one pod, run once, in both modes (the API server defaults
+    # an absent field before admission, so the violations set values).
+    JobRule("single-pod", "single pod", _parallel_pods),
+    JobRule("single-pod", "single pod", _many_completions),
+    JobRule("single-pod", "single pod", _retried_pod),
+    # K-10 review: where Postgres admits, a suspended Job would never run.
+    JobRule("not-suspended", "not suspended", _suspended_at_create, modes=POSTGRES_ONLY),
     JobRule("no-probes", "probes", _liveness_probe),
     JobRule("no-probes", "probes", _pre_stop_hook),
     # Owned by a run Job but not its controller: Kueue still suspends it.

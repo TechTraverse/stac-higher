@@ -14,7 +14,7 @@ directory: no Kueue install, no `common/` or `kind/` objects. Its admission
 policy and the pipeline's Role are replaced by the variants in
 `infra/kubernetes/postgres-admission/` (the same policies without
 `[queue-label]`, `[priority-class]`, `[kueue-keys]` and `[suspended]`, plus
-`[no-kueue-keys]`; the Role without its Kueue grant). See
+`[no-kueue-keys]` and `[not-suspended]`; the Role without its Kueue grant). See
 `infra/kubernetes/README.md`, "Postgres admission mode", and spec §7.5.
 `scripts/kind-up.sh <out-dir> postgres` is that setup on kind.
 
@@ -74,7 +74,8 @@ requests equal to limits for cpu and memory; only memory-backed, sized
 `emptyDir` volumes; no probes or lifecycle hooks (a kubelet request from the
 node escapes NetworkPolicy); `activeDeadlineSeconds` on the Job (≤ 87 000 s)
 and its pods (≤ 86 400 s, the platform's maximum timeout) and a termination
-grace ≤ 30 s; no owner reference, and suspended on arrival (Kueue's mutating
+grace ≤ 30 s; one pod run once (`parallelism` 1, `completions` 1,
+`backoffLimit` 0: `[single-pod]`); no owner reference, and suspended on arrival (Kueue's mutating
 webhook, which runs first, suspends every queue-labelled Job except one whose
 controller owner is a Job Kueue manages; such a Job would escape the quota);
 no label or annotation in Kueue's domains but the Job's queue-name and

@@ -552,11 +552,18 @@ def _validations(docs: list[dict]) -> list[dict]:
     return _one(docs, "ValidatingAdmissionPolicy", rules.JOB_POLICY)["spec"]["validations"]
 
 
+#: The postgres variant's own rules, each in the place of a Kueue rule (K-10
+#: review): Kueue rule id -> the postgres rule id that replaces it.
+POSTGRES_REPLACEMENTS = {"kueue-keys": "no-kueue-keys", "suspended": "not-suspended"}
+
+
 def test_the_postgres_policy_is_the_kueue_policy_without_its_kueue_rules():
     """Plan D4: the same three policies and bindings; the Job policy differs
     only in its validations: the four Kueue rules go, [no-kueue-keys] takes
-    [kueue-keys]' place, every other rule ([no-owner] and the shape rules
-    included) stays, in order."""
+    [kueue-keys]' place and [not-suspended] [suspended]'s, every other rule
+    ([no-owner], [single-pod] and the shape rules included) stays, in order,
+    with the same id and expression (its message may be worded for the
+    mode, K-10 review)."""
     kueue, postgres = _policies("kueue"), _policies("postgres")
     assert [(d["kind"], d["metadata"]["name"]) for d in postgres] == [
         (d["kind"], d["metadata"]["name"]) for d in kueue]
@@ -569,26 +576,33 @@ def test_the_postgres_policy_is_the_kueue_policy_without_its_kueue_rules():
             k: v for k, v in want["spec"].items() if k != "validations"}
         assert {k: v for k, v in got.items() if k != "spec"} == {
             k: v for k, v in want.items() if k != "spec"}
-        expected, replaced = [], False
+        expected, replaced = [], set()
         for validation in want["spec"]["validations"]:
             rule_id = rules.rule_id_of(validation["message"])
-            if rule_id == "kueue-keys":
-                expected.append("no-kueue-keys")
-                replaced = True
+            if rule_id in POSTGRES_REPLACEMENTS:
+                expected.append(POSTGRES_REPLACEMENTS[rule_id])
+                replaced.add(rule_id)
             elif rule_id not in KUEUE_ONLY_RULE_IDS:
                 expected.append(validation)
-        assert replaced
+        assert replaced == set(POSTGRES_REPLACEMENTS)
         got_validations = got["spec"]["validations"]
         assert len(got_validations) == len(expected)
         for have, wanted in zip(got_validations, expected, strict=True):
-            if wanted == "no-kueue-keys":
-                assert rules.rule_id_of(have["message"]) == "no-kueue-keys"
+            if isinstance(wanted, str):
+                assert rules.rule_id_of(have["message"]) == wanted
                 assert have["reason"] == "Invalid"
             else:
-                assert have == wanted
+                assert rules.rule_id_of(have["message"]) == rules.rule_id_of(wanted["message"])
+                assert have["expression"] == wanted["expression"], wanted["message"]
+                assert {k: v for k, v in have.items() if k != "message"} == {
+                    k: v for k, v in wanted.items() if k != "message"}
     ids = {rules.rule_id_of(v["message"]) for v in _validations(postgres)}
     assert ids.isdisjoint(KUEUE_ONLY_RULE_IDS)
-    assert {"no-owner", "run-labels", "service-account", "deadlines"} <= ids
+    assert {"no-owner", "run-labels", "service-account", "deadlines", "single-pod"} <= ids
+    # K-10 review: the postgres [no-owner] does not speak of Kueue.
+    [no_owner] = [v["message"] for v in _validations(postgres)
+                  if rules.rule_id_of(v["message"]) == "no-owner"]
+    assert "Kueue" not in no_owner
 
 
 def test_the_postgres_policy_and_the_rule_table_agree():
@@ -603,8 +617,8 @@ def test_the_postgres_policy_and_the_rule_table_agree():
         i for i in in_file if i in {j for r in rules.JOB_RULES for j in r.rule_ids}}
     assert {r.rule_id for r in rules.JOB_RULES if r.modes == ("kueue",)} == set(
         KUEUE_ONLY_RULE_IDS)
-    assert {r.rule_id for r in rules.JOB_RULES if r.modes == ("postgres",)} == {
-        "no-kueue-keys"}
+    assert {r.rule_id for r in rules.JOB_RULES if r.modes == ("postgres",)} == set(
+        POSTGRES_REPLACEMENTS.values())
 
 
 def test_the_no_kueue_keys_rule_is_the_twins():
@@ -637,3 +651,27 @@ def test_the_postgres_role_is_the_role_without_its_kueue_grants():
                    if any(group == "kueue.x-k8s.io" for group in r["apiGroups"])]
     assert kueue_rules and all(r["apiGroups"] == ["kueue.x-k8s.io"] for r in kueue_rules)
     assert postgres["rules"] == [r for r in kueue["rules"] if r not in kueue_rules]
+
+
+@pytest.mark.parametrize("mode", rules.MODES)
+def test_the_single_pod_rule_is_the_executors_job_shape(mode):
+    """K-10 review: [single-pod] (both modes) requires exactly the three
+    fields build_job sets, each present, at build_job's values."""
+    [cel] = [v["expression"] for v in _validations(_policies(mode))
+             if rules.rule_id_of(v["message"]) == "single-pod"]
+    built = _built_job(mode)["spec"]
+    for field, value in (("parallelism", 1), ("completions", 1), ("backoffLimit", 0)):
+        assert f"has(object.spec.{field}) && object.spec.{field} == {value}" in cel, field
+        assert built[field] == value, field
+    assert sorted(re.findall(r"object\.spec\.(\w+) ==", cel)) == sorted(
+        ["parallelism", "completions", "backoffLimit"])
+
+
+def test_the_not_suspended_rule_admits_what_the_executor_builds():
+    """K-10 review: [not-suspended] (postgres only) refuses spec.suspend true
+    and admits a Job with no suspend field, as build_job makes it."""
+    [cel] = [v["expression"] for v in _validations(_policies("postgres"))
+             if rules.rule_id_of(v["message"]) == "not-suspended"]
+    assert "!has(object.spec.suspend) || object.spec.suspend == false" in cel
+    assert "suspend" not in _built_job("postgres")["spec"]
+    assert "not-suspended" not in rules.rule_ids_for("kueue")
