@@ -17,21 +17,33 @@ export const MAX_COLLECTION_PAGES = 20;
  * collections listing. Going back through `stacFetch` (with the path relative
  * to the base) keeps proxy routing and the endpoint rules intact.
  */
-function nextPath(link: StacLink, baseUrl: string): string | null {
+function nextPath(
+  link: StacLink,
+  baseUrl: string,
+  currentPath: string,
+): string | null {
   const method = (link as { method?: string }).method;
   if (method && method.toUpperCase() !== "GET") return null;
   if ((link as { body?: unknown }).body !== undefined) return null;
   try {
     const base = new URL(baseUrl.replace(/\/+$/, "") + "/");
-    const next = new URL(link.href);
+    // Relative hrefs resolve against the page they came from.
+    const next = new URL(
+      link.href,
+      `${baseUrl.replace(/\/+$/, "")}${currentPath}`,
+    );
     if (next.origin !== base.origin) return null;
     if (!next.pathname.startsWith(base.pathname)) return null;
     const path = `/${next.pathname.slice(base.pathname.length)}${next.search}`;
-    return path.startsWith("/collections") ? path : null;
+    return next.pathname.slice(base.pathname.length) === "collections"
+      ? path
+      : null;
   } catch {
     return null;
   }
 }
+
+const asList = (c: unknown): StacCollection[] => (Array.isArray(c) ? c : []);
 
 /**
  * All collections, following `rel: "next"` links (STAC API servers page this
@@ -41,33 +53,47 @@ function nextPath(link: StacLink, baseUrl: string): string | null {
  */
 export async function getCollections(
   endpointUrl?: string,
+  signal?: AbortSignal,
 ): Promise<StacCollectionsResponse> {
   const baseUrl = endpointUrl ?? $builtInCatalog.get()?.url ?? "";
   const firstPath = `/collections?limit=${COLLECTIONS_PAGE_LIMIT}`;
   const first = await stacFetch<StacCollectionsResponse>(firstPath, {
     endpointUrl,
+    signal,
   });
 
-  const collections = [...first.collections];
+  const collections = [...asList(first.collections)];
   const seen = new Set([firstPath]);
   let page = first;
+  let currentPath = firstPath;
   let pages = 1;
   let truncated = false;
   for (;;) {
     const link = page.links?.find((l) => l.rel === "next");
     if (!link) break;
-    const path = nextPath(link, baseUrl);
+    const path = nextPath(link, baseUrl, currentPath);
     if (!path || seen.has(path) || pages >= MAX_COLLECTION_PAGES) {
       truncated = true;
       break;
     }
     seen.add(path);
-    page = await stacFetch<StacCollectionsResponse>(path, { endpointUrl });
+    try {
+      page = await stacFetch<StacCollectionsResponse>(path, {
+        endpointUrl,
+        signal,
+      });
+    } catch (err) {
+      // Cancellation propagates; any other later-page failure keeps what we have.
+      if (signal?.aborted) throw err;
+      truncated = true;
+      break;
+    }
     pages++;
-    collections.push(...page.collections);
+    currentPath = path;
+    collections.push(...asList(page.collections));
   }
 
-  if (pages === 1 && !truncated) return first;
+  if (pages === 1 && !truncated && Array.isArray(first.collections)) return first;
   return {
     ...first,
     collections,

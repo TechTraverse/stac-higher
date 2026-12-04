@@ -12,7 +12,7 @@ import type { StacCollection } from "@/lib/stac-api/types";
 export function useCollections(endpointUrl: string) {
   return useQuery({
     queryKey: stacKeys.collections(endpointUrl),
-    queryFn: () => getCollections(endpointUrl),
+    queryFn: ({ signal }) => getCollections(endpointUrl, signal),
     enabled: !!endpointUrl,
   });
 }

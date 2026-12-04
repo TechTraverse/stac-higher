@@ -189,4 +189,97 @@ describe("getCollections paging", () => {
       expect(h["X-Proxy-Target"].startsWith(`${EXTERNAL.url}/collections`)).toBe(true);
     }
   });
+
+  it("treats a missing collections array as empty on every page", async () => {
+    const { getCollections } = await importCollections();
+    serve(() => json({ links: [] }));
+    expect((await getCollections()).collections).toEqual([]);
+    serve((url) =>
+      url.includes("offset=")
+        ? json({ links: [] })
+        : json({
+            collections: [col(0)],
+            links: [{ rel: "next", href: `${BUILT_IN}/collections?offset=1` }],
+          }),
+    );
+    const res = await getCollections();
+    expect(res.collections).toHaveLength(1);
+  });
+
+  it("resolves a relative next href against the current page", async () => {
+    const { getCollections } = await importCollections();
+    serve((url) =>
+      url.includes("offset=")
+        ? json({ collections: [col(1)], links: [] })
+        : json({
+            collections: [col(0)],
+            links: [{ rel: "next", href: "/collections?offset=1" }],
+          }),
+    );
+    const res = await getCollections();
+    expect(res.collections).toHaveLength(2);
+    expect(res.truncated).toBeFalsy();
+  });
+
+  it("only follows exactly /collections, not sub-resources", async () => {
+    const { getCollections } = await importCollections();
+    serve(() =>
+      json({
+        collections: [col(0)],
+        links: [{ rel: "next", href: `${BUILT_IN}/collections/c0/items` }],
+      }),
+    );
+    const res = await getCollections();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(res.truncated).toBe(true);
+  });
+
+  it("keeps fetched pages and flags truncated when a later page fails", async () => {
+    const { getCollections } = await importCollections();
+    serve((url) =>
+      url.includes("offset=")
+        ? new Response("boom", { status: 500 })
+        : json({
+            collections: [col(0)],
+            links: [{ rel: "next", href: `${BUILT_IN}/collections?offset=1` }],
+          }),
+    );
+    const res = await getCollections();
+    expect(res.collections).toHaveLength(1);
+    expect(res.truncated).toBe(true);
+  });
+
+  it("still fails when the first page fails", async () => {
+    const { getCollections } = await importCollections();
+    serve(() => new Response("boom", { status: 500 }));
+    await expect(getCollections()).rejects.toThrow();
+  });
+
+  it("passes the abort signal to every request and does not swallow aborts", async () => {
+    const { getCollections } = await importCollections();
+    const ctl = new AbortController();
+    serve((url) =>
+      json({
+        collections: [col(0)],
+        links: url.includes("offset=")
+          ? []
+          : [{ rel: "next", href: `${BUILT_IN}/collections?offset=1` }],
+      }),
+    );
+    await getCollections(undefined, ctl.signal);
+    for (const [, init] of fetchMock.mock.calls) {
+      expect((init as RequestInit).signal).toBe(ctl.signal);
+    }
+    serve((url) => {
+      if (url.includes("offset=")) {
+        ctl.abort();
+        throw new DOMException("aborted", "AbortError");
+      }
+      return json({
+        collections: [col(0)],
+        links: [{ rel: "next", href: `${BUILT_IN}/collections?offset=1` }],
+      });
+    });
+    await expect(getCollections(undefined, ctl.signal)).rejects.toThrow();
+  });
 });
