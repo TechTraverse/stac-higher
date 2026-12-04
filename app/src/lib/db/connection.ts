@@ -46,6 +46,35 @@ export function poolConfigFromEnv(
   return config;
 }
 
+function logConnectionError(err: unknown): void {
+  // The message only: never the config or the URL, which may carry a password.
+  const msg = err instanceof Error ? err.message : String(err);
+  console.error(`[db] connection error: ${msg}`);
+}
+
+/**
+ * Build a pool whose connection errors are logged instead of crashing the
+ * process (#219). An `error` event with no listener is thrown by Node, and the
+ * database raises one on a connection it drops (restart, failover,
+ * pg_terminate_backend). Two listeners are needed:
+ *  - `pool.on("error")` covers IDLE connections: pg-pool forwards their errors
+ *    to the pool.
+ *  - a per-connection listener, attached once when the connection opens,
+ *    covers CHECKED-OUT connections (`getClient()`): pg-pool removes its own
+ *    listener on checkout, so a connection dropped between two queries of a
+ *    transaction would otherwise emit with nobody listening.
+ * Logging is all either listener does: pg-pool discards the broken connection
+ * itself, and a query in flight still rejects to its caller.
+ */
+export function createPool(config: pg.PoolConfig): pg.Pool {
+  const pool = new pg.Pool(config);
+  pool.on("error", logConnectionError);
+  pool.on("connect", (client) => {
+    client.on("error", logConnectionError);
+  });
+  return pool;
+}
+
 let pool: pg.Pool | null = null;
 
 // Built at first use, not module load: DATABASE_URL and PGSSLROOTCERT are read
@@ -54,7 +83,7 @@ let pool: pg.Pool | null = null;
 // the first query with a clear message instead of breaking module import.
 function getPool(): pg.Pool {
   if (!pool) {
-    pool = new pg.Pool(poolConfigFromEnv());
+    pool = createPool(poolConfigFromEnv());
   }
   return pool;
 }
