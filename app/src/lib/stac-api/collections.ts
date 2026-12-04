@@ -1,5 +1,6 @@
 import { $builtInCatalog } from "@/stores/catalogStore";
-import { stacFetch } from "./client";
+import { PROXY_SIGN_IN_MESSAGE, stacFetch } from "./client";
+import { StacApiError } from "./types";
 import type {
   StacCollection,
   StacCollectionsResponse,
@@ -87,6 +88,10 @@ export async function getCollections(
         });
       } catch (err) {
         if (signal?.aborted) throw err;
+        // Signed out: not transient, and a partial list would hide it.
+        if (err instanceof StacApiError && err.message === PROXY_SIGN_IN_MESSAGE) {
+          throw err;
+        }
         if (attempt === 1) {
           // Path only: the query string is a paging cursor, never a credential.
           console.warn(

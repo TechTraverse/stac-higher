@@ -53,6 +53,35 @@ describe("proxy API route: login required (#212)", () => {
     expect(mockFetch).not.toHaveBeenCalled();
   });
 
+  it("marks its own 401 with X-Proxy-Login-Required", async () => {
+    const res = await ALL(makeContext(makeRequest(headers), ANONYMOUS));
+    expect(res.headers.get("X-Proxy-Login-Required")).toBe("1");
+  });
+
+  it("never forwards the caller's Authorization or Cookie upstream", async () => {
+    mockFetch.mockResolvedValue(new Response("{}", { status: 200 }));
+    const req = makeRequest({
+      ...headers,
+      Authorization: "Bearer app-jwt",
+      Cookie: "session=abc",
+      Accept: "application/json",
+    });
+    // bearer-authenticated caller (oidc, locals.bearerToken set)
+    await ALL({
+      request: req,
+      locals: { auth: SIGNED_IN, bearerToken: "app-jwt" },
+    } as never);
+    // session caller
+    await ALL(makeContext(req, SIGNED_IN));
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+    for (const [, init] of mockFetch.mock.calls) {
+      const h = new Headers((init as RequestInit).headers);
+      expect(h.get("authorization")).toBeNull();
+      expect(h.get("cookie")).toBeNull();
+      expect(h.get("accept")).toBe("application/json");
+    }
+  });
+
   it("returns 401 when locals.auth is missing", async () => {
     const res = await ALL({ request: makeRequest(headers), locals: {} } as never);
     expect(res.status).toBe(401);

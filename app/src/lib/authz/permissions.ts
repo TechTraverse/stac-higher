@@ -5,7 +5,8 @@
  * the claims-mapping layer — this module never reads tokens or cookies.
  *
  * §7 capability table, as it applies to today's Astro API surface:
- *   - Reads stay open (anonymous catalog/extension reads keep working;
+ *   - Reads stay open (anonymous built-in catalog/extension reads keep working; `/api/proxy` and
+ *     the preview/resolve-schema utilities require a login in-route;
  *     DEFAULT_PUBLIC stays true this phase — visibility is additive later).
  *   - Mutations require operator | admin.
  *   - Audit log viewing: operator (own groups) | admin (all) — enforced in

@@ -2,10 +2,15 @@ import type { APIRoute } from "astro";
 import { timingSafeEqual } from "node:crypto";
 import { authzError } from "@/lib/authz/guard";
 import { forwardUpstream } from "@/lib/http/forward";
+import { LOGIN_REQUIRED_HEADER } from "@/lib/http/login-required";
 import { jsonResponse } from "@/lib/http/response";
 import { DEFAULT_MAX_BYTES } from "@/lib/http/safe-fetch";
 
-const FORWARDED_REQUEST_HEADERS = ["content-type", "accept", "authorization"];
+// Never forward `authorization` or `cookie`: in oidc mode the caller's
+// `Authorization: Bearer <app JWT>` is what authenticated them to THIS app, and
+// sending it to a caller-chosen host would leak a credential this app consumed.
+// No in-app client sends upstream credentials through the proxy.
+const FORWARDED_REQUEST_HEADERS = ["content-type", "accept"];
 const FORWARDED_RESPONSE_HEADERS = [
   "content-type",
   "cache-control",
@@ -30,7 +35,11 @@ export const ALL: APIRoute = async ({ request, locals }) => {
   // local dev and the e2e suite are unaffected. Checked first so nothing is
   // parsed or fetched for an anonymous caller.
   if (!locals.auth?.authenticated) {
-    return authzError(401, "unauthenticated", "Authentication required");
+    const res = authzError(401, "unauthenticated", "Authentication required");
+    // Only this route sets this; the client trusts it (upstream response
+    // headers are an allowlist and never include it).
+    res.headers.set(LOGIN_REQUIRED_HEADER, "1");
+    return res;
   }
 
   // Layer 1: reject explicitly cross-site browser calls. Sec-Fetch-Site is set

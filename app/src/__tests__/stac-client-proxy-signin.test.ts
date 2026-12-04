@@ -27,10 +27,10 @@ vi.mock("@/stores/catalogStore", () => ({
   },
 }));
 
-const json = (data: unknown, status: number) =>
+const json = (data: unknown, status: number, extra: Record<string, string> = {}) =>
   new Response(JSON.stringify(data), {
     status,
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...extra },
   });
 
 async function failure(): Promise<StacApiError> {
@@ -47,7 +47,9 @@ beforeEach(() => mockFetch.mockReset());
 describe("external catalog read through /api/proxy while signed out (#212)", () => {
   it("turns the app's 401 into a sign-in message", async () => {
     mockFetch.mockResolvedValue(
-      json({ error: "Authentication required", code: "unauthenticated" }, 401),
+      json({ error: "Authentication required", code: "unauthenticated" }, 401, {
+        "X-Proxy-Login-Required": "1",
+      }),
     );
     const err = await failure();
     expect(err).toBeInstanceOf(StacApiError);
@@ -62,7 +64,15 @@ describe("external catalog read through /api/proxy while signed out (#212)", () 
     expect(err.message).toMatch(/STAC API error: 502/);
   });
 
-  it("isLoginRequired ignores a 401 without the app's code", async () => {
+  it("an upstream 401 body claiming unauthenticated does not trigger the message", async () => {
+    mockFetch.mockResolvedValue(
+      json({ error: "x", code: "unauthenticated" }, 401),
+    );
+    const err = await failure();
+    expect(err.message).toMatch(/STAC API error: 401/);
+  });
+
+  it("isLoginRequired ignores a 401 without the proxy's header", async () => {
     expect(await isLoginRequired(json({ error: "Unauthorized" }, 401))).toBe(false);
     expect(await isLoginRequired(new Response("x", { status: 401 }))).toBe(false);
   });

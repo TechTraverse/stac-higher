@@ -860,7 +860,9 @@ accident. `POST /search` is exempt — STAC's item search is a read that speaks
 POST, which is also why `/api/proxy` cannot simply be narrowed to GET/HEAD.
 
 **Still open (deliberately):** `/api/proxy` is `export const ALL` — it will
-forward any method to the declared endpoint, ungated and unaudited. Nothing in
+forward any method to the declared endpoint. It is login-gated but not
+role-gated or audited: any signed-in account, even with no roles, can send
+POST/PUT/DELETE to the hosts it allows. Nothing in
 the app sends a write through it any more, but the capability is there for
 anything that can reach the route same-origin (`Sec-Fetch-Site: cross-site` is
 rejected and `PROXY_AUTH_TOKEN` can lock it down; `safeFetch` blocks
@@ -873,7 +875,8 @@ is no longer a public relay. Any signed-in user can still reach any public host
 through it, and anything on `SAFE_FETCH_ALLOW_HOSTS` (in the local stack, the
 catalog's write API): its `X-Proxy-Endpoint` check compares two
 caller-controlled headers (and is a plain prefix match), so it is not a gate.
-Restricting targets to registered catalogs would close that and is not done. `safeFetch` also checks the address it resolved, then lets `fetch`
+Restricting targets to registered catalogs would close that and is not done.
+Tracked in: GitHub #265. `safeFetch` also checks the address it resolved, then lets `fetch`
 resolve the name again, so DNS rebinding is not closed (pinning the connect
 address needs an undici dispatcher, a new dependency). `POST
 /api/extensions/preview` and `/resolve-schema` require a login too (401).

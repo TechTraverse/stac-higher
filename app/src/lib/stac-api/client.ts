@@ -1,5 +1,6 @@
 import { $builtInCatalog, $catalogs } from "@/stores/catalogStore";
 import type { StacCatalog } from "@/stores/catalogStore";
+import { LOGIN_REQUIRED_HEADER } from "@/lib/http/login-required";
 import { StacApiError } from "./types";
 
 interface FetchOptions {
@@ -29,15 +30,13 @@ function isReadShapedPost(method: string, path: string): boolean {
 
 export const PROXY_SIGN_IN_MESSAGE = "Sign in to browse external catalogs";
 
-/** True for the app's own 401 (`code: "unauthenticated"`), not an upstream's. */
+/** True for the proxy's own login-required 401 (marked by a header only the
+ * proxy route sets), never an upstream's body. */
 export async function isLoginRequired(response: Response): Promise<boolean> {
-  if (response.status !== 401) return false;
-  try {
-    const body = (await response.clone().json()) as { code?: unknown };
-    return body.code === "unauthenticated";
-  } catch {
-    return false;
-  }
+  return (
+    response.status === 401 &&
+    response.headers.get(LOGIN_REQUIRED_HEADER) === "1"
+  );
 }
 
 export async function stacFetch<T>(

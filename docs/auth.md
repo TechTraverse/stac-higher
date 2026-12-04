@@ -9,7 +9,7 @@ dev, unit tests, and e2e working with zero IdP setup.
 | Mode | When | Behavior |
 |---|---|---|
 | `bypass` | Default in dev when no OIDC env is set, or `AUTH_MODE=bypass` | Every request resolves to a static dev identity (default: an `operator` in `earth-observation`). No IdP involved. Refused in production builds unless `AUTH_BYPASS_FORCE=true` (loud warning). |
-| `oidc` | Any OIDC env present, `AUTH_MODE=oidc`, or any production build | Real login against the configured issuer (Keycloak in compose). Anonymous requests keep working — nothing is gated on login in Phase 1. |
+| `oidc` | Any OIDC env present, `AUTH_MODE=oidc`, or any production build | Real login against the configured issuer (Keycloak in compose). Anonymous requests keep working for the built-in catalog reads and pages; the generic `/api/proxy`, `POST /api/extensions/preview` and `/resolve-schema` require a login (see "Login-only utilities"). |
 
 ## Environment variables
 
@@ -250,8 +250,8 @@ The permission guard (`src/lib/authz/guard.ts`, called from
   (personal read-watermark, member+).
 - **Login-only utilities**: `/api/proxy` (every method), `POST /api/extensions/preview` and
   `/api/extensions/resolve-schema` fetch a caller-supplied URL server-side, so
-  they answer `401` to anonymous callers (any authenticated role is enough; the
-  guard does not gate them, the routes check `locals.auth`). `resolve-schema`
+  they answer `401` to anonymous callers (any signed-in account is enough, even one with no roles; the
+  guard does not gate them, the routes check `locals.auth`). That is only as strong as the identity provider's registration policy: if anyone can register, anyone can sign in and use these. `/api/proxy` never forwards the caller's `Authorization` or `Cookie` upstream, and its own 401 carries `X-Proxy-Login-Required: 1`, which is how the client tells it from an upstream catalog's 401. `resolve-schema`
   is also called by the extension panels on the item and collection forms,
   whose pages have no login gate: an anonymous visitor sees the panel's
   error line "Sign in to load this extension's fields" instead of the fields. `/api/proxy` is the

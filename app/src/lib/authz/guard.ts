@@ -16,7 +16,8 @@
  *
  * Compatibility (Phase 1 hard constraint): in dev-bypass mode the static
  * identity is an operator, so local dev, unit tests, and the e2e suite keep
- * working without logging in. Reads are never gated.
+ * working without logging in. Reads are never gated here (the login-only
+ * utilities, `/api/proxy` among them, check `locals.auth` in-route).
  *
  * This is a plain function (no `astro:middleware` import) so unit tests can
  * exercise it directly with a structural context.
