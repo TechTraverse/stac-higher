@@ -20,6 +20,16 @@ export interface CatalogTransaction {
   resourceId: string | null;
 }
 
+/** Decode one path segment for the audit id (the route decodes the same way);
+ * a malformed escape keeps the raw text. */
+function decodeSegment(seg: string): string {
+  try {
+    return decodeURIComponent(seg);
+  } catch {
+    return seg;
+  }
+}
+
 /**
  * Classify a catalog-relative path (e.g. `collections/c1/items/i1`) as a
  * transaction, or null for everything else (reads, /search, arbitrary paths).
@@ -43,21 +53,21 @@ export function matchCatalogTransaction(
       return {
         action: "update",
         resourceType: "catalog_collection",
-        resourceId: collection[1],
+        resourceId: decodeSegment(collection[1]),
       };
     }
     if (m === "DELETE") {
       return {
         action: "delete",
         resourceType: "catalog_collection",
-        resourceId: collection[1],
+        resourceId: decodeSegment(collection[1]),
       };
     }
   }
 
   const item = path.match(/^collections\/([^/]+)\/items\/([^/]+)$/);
   if (item) {
-    const resourceId = `${item[1]}/${item[2]}`;
+    const resourceId = `${decodeSegment(item[1])}/${decodeSegment(item[2])}`;
     if (m === "PUT" || m === "PATCH") {
       return { action: "update", resourceType: "catalog_item", resourceId };
     }

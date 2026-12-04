@@ -67,6 +67,22 @@ function sessionAs(roles: CanonicalRole[], groups: string[]) {
 // Default session caller: an admin, so the older tests stay ownership-neutral.
 const ADMIN_LOCALS = sessionAs(["admin"], []);
 
+/** `params.path` as Astro 7 derives it: `decodeURI` applied until stable. */
+function astroParam(pathname: string): string {
+  let cur = pathname;
+  for (let i = 0; i < 10; i++) {
+    let next: string;
+    try {
+      next = decodeURI(cur);
+    } catch {
+      break;
+    }
+    if (next === cur) break;
+    cur = next;
+  }
+  return cur;
+}
+
 type RouteHandler = (ctx: never) => Promise<Response> | Response;
 
 function call(
@@ -76,18 +92,30 @@ function call(
     method = "POST",
     body,
     locals = ADMIN_LOCALS,
-  }: { method?: string; body?: unknown; locals?: Record<string, unknown> } = {},
+    rawBody,
+  }: {
+    method?: string;
+    body?: unknown;
+    locals?: Record<string, unknown>;
+    /** Exact bytes to send (body is then only a "has a body" marker). */
+    rawBody?: BodyInit;
+  } = {},
 ) {
   const url = new URL(`http://localhost:4321/api/catalog/${path}`);
   const request = new Request(url, {
     method,
     headers: body !== undefined ? { "Content-Type": "application/json" } : {},
-    body: body !== undefined ? JSON.stringify(body) : undefined,
+    body:
+      body === undefined
+        ? undefined
+        : rawBody !== undefined
+          ? rawBody
+          : JSON.stringify(body),
   });
   return handler({
     url,
     request,
-    params: { path },
+    params: { path: astroParam(url.pathname.slice("/api/catalog/".length)) },
     cookies: { get: () => undefined, set: () => {}, delete: () => {} },
     locals,
   } as never);
@@ -438,39 +466,66 @@ describe("session ownership rule (#213)", () => {
 
 describe("id integrity: checked id === forwarded id (#213 follow-up)", () => {
   const forwardedUrl = () => vi.mocked(safeFetch).mock.calls[0][0] as string;
-  const owned = () =>
-    makeCollectionSettings({ collectionId: "B", groupId: "group-b" });
 
   it.each([
     "collections/B%3Fx",
     "collections/B%23x",
     "collections/B%2Fx",
-    "collections/B?x",
-    "collections/B#x",
     "collections/B%5Cx",
-    "collections/B\\x",
-    "collections/B%25x",
-    "collections/..",
-    "collections/.",
-    "collections/A/items/..",
-    "collections/A/items/.",
     "collections/..%2FB",
-    "collections/B\u0000x",
+    "collections/B%00x",
+    "collections/B%1Fx",
+    "collections/B%ZZ", // malformed escape
   ])("refuses unsafe id segment %s (400, nothing forwarded)", async (path) => {
-    const method = "DELETE";
-    const res = await call(deleteRoute, path, { method });
+    const res = await call(deleteRoute, path, { method: "DELETE" });
     expect(res.status).toBe(400);
+    expect((await res.json()).code).toBe("invalid_id");
     expect(safeFetch).not.toHaveBeenCalled();
   });
 
-  it("the ownership check sees the id that is forwarded (encoded per segment)", async () => {
-    vi.mocked(getCollectionSettings).mockResolvedValue(owned());
-    const res = await call(deleteRoute, "collections/B", {
+  // WHATWG URL parsing collapses `.`/`..`/`%2E%2E` segments before the route
+  // sees them, so the only way to name such an id is double encoding, which is
+  // then just a literal id.
+  it("treats %252E%252E as the literal id '%2E%2E' (dot segments cannot arrive raw)", async () => {
+    await call(deleteRoute, "collections/%252E%252E", { method: "DELETE" });
+    expect(getCollectionSettings).toHaveBeenCalledWith("%2E%2E");
+    expect(vi.mocked(safeFetch).mock.calls[0][0]).toBe(
+      `${builtinCatalogUrl()}/collections/%252E%252E`,
+    );
+  });
+
+  it("accepts reserved characters: 'a:b' arrives as a%3Ab, is checked as a:b, forwarded encoded", async () => {
+    vi.mocked(getCollectionSettings).mockResolvedValue(
+      makeCollectionSettings({ collectionId: "a:b", groupId: "group-b" }),
+    );
+    const res = await call(deleteRoute, `collections/${encodeURIComponent("a:b")}`, {
+      method: "DELETE",
+      locals: sessionAs(["operator"], ["group-b"]),
+    });
+    expect(res.status).toBe(201);
+    expect(getCollectionSettings).toHaveBeenCalledWith("a:b");
+    expect(forwardedUrl()).toBe(`${builtinCatalogUrl()}/collections/a%3Ab`);
+    expect(markAssetGcTolerant).toHaveBeenCalledWith(
+      expect.objectContaining({ collectionId: "a:b" }),
+    );
+  });
+
+  it("does not decode twice: %253F is the literal id '%3F'", async () => {
+    await call(deleteRoute, "collections/%253F", { method: "DELETE" });
+    expect(getCollectionSettings).toHaveBeenCalledWith("%3F");
+    expect(forwardedUrl()).toBe(`${builtinCatalogUrl()}/collections/%253F`);
+  });
+
+  it("ownership is evaluated on the decoded id", async () => {
+    vi.mocked(getCollectionSettings).mockImplementation(async (id: string) =>
+      makeCollectionSettings({ collectionId: id, groupId: id === "a:b" ? "group-b" : null }),
+    );
+    const res = await call(deleteRoute, "collections/a%3Ab", {
       method: "DELETE",
       locals: sessionAs(["operator"], ["group-a"]),
     });
     expect(res.status).toBe(403);
-    expect(getCollectionSettings).toHaveBeenCalledWith("B");
+    expect(safeFetch).not.toHaveBeenCalled();
   });
 
   it("builds the upstream URL from validated ids with encodeURIComponent", async () => {
@@ -490,9 +545,46 @@ describe("body target must match the path (#213 follow-up)", () => {
   });
 
   it("refuses a collection PUT/PATCH whose body id differs", async () => {
-    for (const [h, m] of [[putRoute, "PUT"]] as const) {
-      const res = await call(h, "collections/c1", { method: m, body: { id: "other" } });
+    for (const method of ["PUT", "PATCH"]) {
+      const res = await call(putRoute, "collections/c1", { method, body: { id: "other" } });
       expect(res.status).toBe(400);
+      expect((await res.json()).code).toBe("target_mismatch");
+    }
+    expect(safeFetch).not.toHaveBeenCalled();
+  });
+
+  it("collection PUT must carry the URL id; PATCH may omit it", async () => {
+    expect((await call(putRoute, "collections/c1", { method: "PUT", body: { title: "t" } })).status).toBe(400);
+    vi.mocked(safeFetch).mockResolvedValue(upstream() as never);
+    expect((await call(putRoute, "collections/c1", { method: "PATCH", body: { title: "t" } })).status).toBe(201);
+  });
+
+  it("refuses a collection JSON Patch on /id", async () => {
+    const res = await call(putRoute, "collections/c1", {
+      method: "PATCH",
+      body: [{ op: "replace", path: "/id", value: "other" }],
+    });
+    expect(res.status).toBe(400);
+    expect(safeFetch).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["not JSON", "{nope"],
+    ["NaN literal", '{"id":"c1","x":NaN}'],
+    ["Infinity literal", '{"id":"c1","x":Infinity}'],
+    ["BOM-led", "\uFEFF{\"id\":\"c1\"}"],
+    ["invalid UTF-8", new Uint8Array([0x7b, 0xff, 0x7d])],
+    ["UTF-16LE", new Uint8Array([...'{"id":"other"}'].flatMap((c) => [c.charCodeAt(0), 0]))],
+  ] as const)("refuses an unparseable write body (%s) instead of forwarding it", async (_n, raw) => {
+    for (const [h, method, path] of [
+      [putRoute, "PUT", "collections/c1"],
+      [putRoute, "PATCH", "collections/c1"],
+      [postRoute, "POST", "collections/c1/items"],
+      [putRoute, "PUT", "collections/c1/items/i1"],
+    ] as const) {
+      const res = await call(h, path, { method, body: {}, rawBody: raw as BodyInit });
+      expect(res.status).toBe(400);
+      expect((await res.json()).code).toBe("invalid_body");
     }
     expect(safeFetch).not.toHaveBeenCalled();
   });
@@ -533,7 +625,7 @@ describe("body target must match the path (#213 follow-up)", () => {
       return (await call(h, path, { method, body })).status;
     };
     expect(await ok(putRoute, "collections/c1", "PUT", { id: "c1" })).toBe(201);
-    expect(await ok(putRoute, "collections/c1", "PUT", { title: "t" })).toBe(201);
+    expect(await ok(putRoute, "collections/c1", "PATCH", { title: "t" })).toBe(201);
     expect(await ok(putRoute, "collections/c1/items/i1", "PUT", feature({ id: "i1", collection: "c1" }))).toBe(201);
     expect(await ok(putRoute, "collections/c1/items/i1", "PATCH", { properties: { a: 1 } })).toBe(201);
     expect(await ok(putRoute, "collections/c1/items/i1", "PATCH", [{ op: "add", path: "/properties/a", value: 1 }])).toBe(201);

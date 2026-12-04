@@ -187,12 +187,19 @@ mark is written. This is checked **fail closed**: unreadable settings give
 `503`. The `externally_writable` precondition and the no-collection-create rule
 remain bearer-only; the archived item-write check stays best-effort.
 
-The checked id is also the forwarded id: each id segment is refused (400) if
-empty, `.`/`..`, or containing `/ ? # % \` or control characters, and the
-upstream URL is rebuilt with `encodeURIComponent` per segment. Body targets must
-match the URL (collection PUT/PATCH `id`; item `collection`, and `id` on item
-PUT/PATCH; JSON Patch ops on `/id`, `/collection` or the whole document are
-refused), otherwise 400. Applies to session and bearer callers alike.
+The checked id is also the forwarded id: each id segment is taken from the raw
+(still-encoded) request path, decoded exactly once, and refused (400
+`invalid_id`) if empty, `.`/`..`, malformed, or containing `/ \ ? #` or control
+characters. Every other character, including `: @ & = + $ , ; %`, is a legal
+literal id character. Ownership, settings lookups, GC marks and body checks use
+the decoded id, the permission guard audits the same decoded id, and the
+upstream URL is rebuilt with `encodeURIComponent` per segment. Write bodies for
+an existing target must be strict UTF-8 JSON (400 `invalid_body` otherwise — the
+catalog's Python parser accepts forms JS rejects, e.g. UTF-16 or `NaN`). Body
+targets must match the URL (400 `target_mismatch`): collection PUT must carry
+`id` equal to the URL id (PATCH may omit it); item `collection`, and `id` on item
+PUT/PATCH, if present, must match; JSON Patch ops on `/id`, `/collection` or the
+whole document are refused. Applies to session and bearer callers alike.
 
 **Enforced-stack operator step (Phase 7, ADR 0015):** the auth-enforced
 overlay's proxy write policy exempts app-mediated writes via the

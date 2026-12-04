@@ -83,18 +83,27 @@ function pathIds(path: string): { collection: string; item: string | null } | nu
 }
 
 /**
- * An id segment is safe to check AND forward only if URL machinery cannot
- * reinterpret it: Astro hands `params.path` over `decodeURI`-decoded (so
- * `%2E%2E` → `..` and `%5C` → `\`, while `%3F`/`%23`/`%2F` stay encoded), and
- * the catalog would decode the forwarded URL again. Refuse empty, `.`/`..`,
- * and anything containing `/ ? # % \` or a control character; STAC ids are
- * otherwise free-form strings (no id pattern exists in the app), so spaces,
- * unicode, `:` etc. remain legal.
+ * Ids are decoded ONCE here and everything after — ownership check, settings
+ * lookups, GC marks, body comparison — works on the decoded value; the
+ * upstream URL is rebuilt with `encodeURIComponent(decoded)`. The raw
+ * (still-encoded) pathname is the source, not Astro's `params.path`, because
+ * Astro `decodeURI`s repeatedly (so `%253F` would arrive as `%3F`) and leaves
+ * reserved characters encoded: decoding that again would conflate ids. The
+ * permission guard reads the same raw pathname. A decoded id is refused if
+ * empty, `.`/`..`, or containing `/ \ ? #` or a control character; every
+ * other character (`: @ & = + $ , ; %`, spaces, unicode) is a legal literal
+ * id character, because `encodeURIComponent` on the way out is lossless.
  */
 // eslint-disable-next-line no-control-regex
-const UNSAFE_ID = /[\u0000-\u001f\u007f/?#%\\]/;
-function isSafeIdSegment(seg: string): boolean {
-  return seg !== "" && seg !== "." && seg !== ".." && !UNSAFE_ID.test(seg);
+const UNSAFE_ID = /[\u0000-\u001f\u007f/\\?#]/;
+function decodeIdSegment(raw: string): string | null {
+  let id: string;
+  try {
+    id = decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
+  return id === "" || id === "." || id === ".." || UNSAFE_ID.test(id) ? null : id;
 }
 
 /** Why a write body names a different target than the path, or null. */
@@ -118,7 +127,12 @@ function bodyTargetMismatch(
   }
   const body = doc as Record<string, unknown>;
   if (resourceType === "catalog_collection") {
-    if (body.id !== undefined && body.id !== ids.collection) {
+    // The catalog may act on the BODY id, so a full-document PUT must name
+    // the URL's collection; merge-patch (PATCH) may omit it.
+    if (
+      (method === "PUT" && body.id !== ids.collection) ||
+      (body.id !== undefined && body.id !== ids.collection)
+    ) {
       return `Body id must match the collection in the URL ("${ids.collection}")`;
     }
     return null;
@@ -137,7 +151,14 @@ function bodyTargetMismatch(
 }
 
 const handler: APIRoute = async ({ params, request, cookies, locals }) => {
-  const path = (params.path ?? "").replace(/\/+$/, "");
+  // Raw (still-encoded) pathname — the permission guard classifies the same
+  // string; Astro's `params.path` is the fallback for non-standard mounts.
+  const rawPathname = new URL(request.url).pathname;
+  const path = (
+    rawPathname.startsWith("/api/catalog/")
+      ? rawPathname.slice("/api/catalog/".length)
+      : (params.path ?? "")
+  ).replace(/\/+$/, "");
   const method = request.method.toUpperCase();
   const txn = matchCatalogTransaction(method, path);
   if (!txn) {
@@ -146,15 +167,22 @@ const handler: APIRoute = async ({ params, request, cookies, locals }) => {
     });
   }
 
-  const ids = pathIds(path);
-  if (ids && ![ids.collection, ids.item ?? "x"].every(isSafeIdSegment)) {
-    return jsonResponse(400, {
-      error:
-        "Collection and item ids in the URL must not be '.', '..', or contain '/', '?', '#', '%', '\\' or control characters",
-    });
+  const rawIds = pathIds(path);
+  let ids: { collection: string; item: string | null } | null = null;
+  if (rawIds) {
+    const collection = decodeIdSegment(rawIds.collection);
+    const item = rawIds.item === null ? null : decodeIdSegment(rawIds.item);
+    if (collection === null || (rawIds.item !== null && item === null)) {
+      return jsonResponse(400, {
+        error:
+          "Collection and item ids in the URL must not be empty, '.', '..', or contain '/', '\\', '?', '#' or control characters",
+        code: "invalid_id",
+      });
+    }
+    ids = { collection, item };
   }
-  // The upstream URL is rebuilt from the VALIDATED ids, so the id that was
-  // ownership-checked is exactly the id the catalog acts on.
+  // The upstream URL is rebuilt from the decoded, VALIDATED ids, so the id
+  // that was ownership-checked is exactly the id the catalog acts on.
   const upstreamPath = ids
     ? `collections/${encodeURIComponent(ids.collection)}` +
       (txn.resourceType === "catalog_item"
@@ -241,6 +269,7 @@ const handler: APIRoute = async ({ params, request, cookies, locals }) => {
       return jsonResponse(503, {
         error:
           "Collection settings are unavailable — catalog writes are refused until ownership can be checked",
+        code: "settings_unavailable",
       });
     }
     // Archived = "delete the data, keep the record" (ADR 0009/0011): the
@@ -312,16 +341,30 @@ const handler: APIRoute = async ({ params, request, cookies, locals }) => {
     // bytes are forwarded — the parse is analysis only.
     let doc: unknown;
     try {
-      doc = JSON.parse(new TextDecoder().decode(body));
+      // Strict: UTF-8 only (fatal), BOM kept so it fails JSON.parse. The
+      // catalog's Python parser accepts bodies JS rejects (UTF-16, NaN), so
+      // for a write to an existing target an unparseable body must be
+      // refused — never forwarded unexamined.
+      doc = JSON.parse(
+        new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(body),
+      );
     } catch {
       doc = undefined;
+      if (ids && body.byteLength > 0) {
+        return jsonResponse(400, {
+          error: "Request body must be valid UTF-8 JSON",
+          code: "invalid_body",
+        });
+      }
     }
     // Z-2 (ADR 0022): `_cube` is reserved in every collection — it is a cube
     // repository's prefix, and a repository can outlive its sink row, so the
     // reservation does not depend on one (and cannot race a sink PUT).
     if (ids) {
       const mismatch = bodyTargetMismatch(doc, method, ids, txn.resourceType);
-      if (mismatch) return jsonResponse(400, { error: mismatch });
+      if (mismatch) {
+        return jsonResponse(400, { error: mismatch, code: "target_mismatch" });
+      }
     }
     if (isItemWrite && ids && writtenItemIds(ids.item, doc).some(isCubeItemId)) {
       return jsonResponse(422, {
