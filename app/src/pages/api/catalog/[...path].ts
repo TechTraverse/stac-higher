@@ -150,15 +150,20 @@ function bodyTargetMismatch(
   return null;
 }
 
-const handler: APIRoute = async ({ params, request, cookies, locals }) => {
-  // Raw (still-encoded) pathname via `rawCatalogPath` — the SAME function the
-  // permission guard classifies with (guard.ts `gatedPathname`), so forwarded
-  // ≡ gated + audited. Astro's `params.path` is only a fallback for mounts
-  // outside /api/catalog/, where the guard does not gate this route either.
-  const path = (rawCatalogPath(request.url) ?? params.path ?? "").replace(
-    /\/+$/,
-    "",
-  );
+const handler: APIRoute = async ({ request, cookies, locals }) => {
+  // Raw (still-encoded) pathname via `rawCatalogPath` — the SAME string the
+  // permission guard classifies (guard.ts `gatedPathname`), so forwarded ≡
+  // gated + audited. There is deliberately NO fallback to Astro's decoded
+  // `params.path`: a request whose raw pathname is not literally under
+  // /api/catalog/ (e.g. an encoded prefix such as /api/%63atalog/) would be
+  // classified by the guard on a different view, so it is refused here.
+  const rawPath = rawCatalogPath(request.url);
+  if (rawPath === null) {
+    return jsonResponse(404, {
+      error: "Not a built-in-catalog transaction endpoint",
+    });
+  }
+  const path = rawPath.replace(/\/+$/, "");
   const method = request.method.toUpperCase();
   const txn = matchCatalogTransaction(method, path);
   if (!txn) {

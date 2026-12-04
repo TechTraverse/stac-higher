@@ -672,3 +672,25 @@ describe("guard and route agree on the same request (forwarded ≡ gated + audit
     expect((audit?.detail as { path: string }).path).toBe(`/api/catalog/${path}`);
   });
 });
+
+describe("no fallback to the decoded path", () => {
+  // The guard only classifies the raw pathname when it is literally under
+  // /api/catalog/; the route must refuse anything else rather than classify
+  // Astro's decoded `params.path` (a second view the guard never saw).
+  it.each(["/api/%63atalog/collections/c1", "/API/catalog/collections/c1"])(
+    "refuses DELETE %s without forwarding",
+    async (pathname) => {
+      const url = new URL(`http://localhost:4321${pathname}`);
+      const request = new Request(url, { method: "DELETE" });
+      const res = await deleteRoute({
+        url,
+        request,
+        params: { path: "collections/c1" },
+        cookies: { get: () => undefined, set: () => {}, delete: () => {} },
+        locals: ADMIN_LOCALS,
+      } as never);
+      expect(res.status).toBe(404);
+      expect(safeFetch).not.toHaveBeenCalled();
+    },
+  );
+});
