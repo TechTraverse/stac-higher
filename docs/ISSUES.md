@@ -1192,6 +1192,13 @@ A `processRuns` family may name a node pool the chart does not own
 (`families.<name>.placement`: a node selector and tolerations used
 verbatim, K-11; chart README "Two ways to place a family"). What then rests
 with the pool's owner, not the chart:
+- **Kueue mode places by order plus taint.** Kueue matches a pod only
+  against the label keys of the flavor it tries, so a non-default explicit
+  family's flavor comes first in the ClusterQueue and must have a
+  `NoSchedule` or `NoExecute` taint (one of the family's tolerations): its
+  own runs are assigned it first, everything else skips it (I-195). A pool
+  whose only taints are `PreferNoSchedule` can be a non-default family in
+  postgres mode only.
 - **Nothing about the pool is checked.** The chart cannot see the cluster:
   not that any node carries the selector's labels, not that the taints match
   the tolerations, not how many runs the pool holds. A placement that matches
@@ -2742,10 +2749,14 @@ names no family's nodes is refused at create; one that names a family whose
 nodes cannot run scans leaves them waiting for a node. A family with an
 explicit `placement` (K-11, I-198) follows the same rule: the default
 family's flavor carries its tolerations and Kueue injects them into a scan;
-any other such family's tolerations are its flavor's `nodeTaints`, so a scan
-never spills onto it, unless none of its tolerations has the effect
-`NoSchedule` or `NoExecute` (Kueue ignores `PreferNoSchedule` taints when it
-assigns a flavor).
+any other such family's tolerations are its flavor's `nodeTaints`. Kueue
+matches a pod's node selector only against the label keys of the flavor it
+is trying (proven on the kind leg: an explicit family's run was assigned the
+label-less `cpu-default` flavor listed before its own), so such flavors come
+first in the ClusterQueue, before the default, and each must carry a
+`NoSchedule` or `NoExecute` taint (the render refuses one without; Kueue
+ignores `PreferNoSchedule`): its own runs are assigned it, scans and other
+families' runs skip it on the taint.
 
 ### I-196 · What the `isolated` level still allows 🟡
 

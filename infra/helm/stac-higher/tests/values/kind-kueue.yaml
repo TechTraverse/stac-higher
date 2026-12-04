@@ -5,7 +5,8 @@
 # K-11 (#271, plan D8): a second family, existing-pool, placed explicitly as on a node pool the chart does not own:
 # the kind node's own label and two tolerations of taints no node has, keys outside stac-higher.io. No profile maps
 # to it, so kind.json and the profiles stay on cpu-default; the kind tests (tests/_kind.py) read its placement from
-# this file and run a Job on it, and its flavor's nodeTaints keep every kind.json run off it (test_kueue_manifests.py).
+# this file and run a Job on it. Its flavor comes first in the ClusterQueue (Kueue matches a pod only against a
+# flavor's own label keys) and its nodeTaints keep every kind.json run off it (test_kueue_manifests.py).
 processRuns:
   families:
     cpu-default:

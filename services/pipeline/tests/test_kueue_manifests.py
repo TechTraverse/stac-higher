@@ -476,6 +476,11 @@ def test_the_kind_existing_pool_flavor_takes_only_runs_that_tolerate_it():
     flavors = {d["metadata"]["name"]: d.get("spec") or {}
                for d in _load(KIND / "resourceflavors.yaml")}
     assert sorted(flavors) == ["cpu-default", "existing-pool"]
+    # Kueue matches a pod only against the label keys of the flavor it tries:
+    # the explicit, tainted flavor comes first, or its own runs would be
+    # assigned cpu-default (which labels nothing).
+    [group] = _cluster_queue()["spec"]["resourceGroups"]
+    assert [f["name"] for f in group["flavors"]] == ["existing-pool", "cpu-default"]
     pool = flavors["existing-pool"]
     assert pool.get("nodeTaints") and "tolerations" not in pool, pool
     assert {t["effect"] for t in pool["nodeTaints"]} <= {"NoSchedule", "NoExecute"}, pool

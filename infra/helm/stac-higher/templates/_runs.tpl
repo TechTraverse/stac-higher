@@ -82,6 +82,30 @@ and nodePool (validateRuns refuses them stated beside it, plan D2).
 {{- toJson $out -}}
 {{- end -}}
 
+{{/*
+K-11: the ClusterQueue's flavor order (JSON array). Kueue tries a ClusterQueue's flavors in order and matches a
+pod's node selector only against the label keys of the flavor it is trying, so a flavor that labels nothing the
+pod constrains fits it unless its nodeTaints are untolerated. The explicit families other than the default come
+first (validateRuns requires each to have a NoSchedule or NoExecute toleration, its flavor's nodeTaint): their own
+runs fit them first, while scans and other families' runs do not tolerate them and fall through. Then the default
+family and the other derived families, as runsFamiliesOrdered orders them; with no such explicit family the order
+is runsFamiliesOrdered's.
+*/}}
+{{- define "stac-higher.runsQueueOrder" -}}
+{{- $fams := include "stac-higher.runsFamilies" . | fromJson -}}
+{{- $def := .Values.processRuns.defaultFamily -}}
+{{- $first := list -}}
+{{- $rest := list -}}
+{{- range $name := include "stac-higher.runsFamiliesOrdered" . | fromJsonArray -}}
+{{- if and (hasKey (get $fams $name) "placement") (ne $name $def) -}}
+{{- $first = append $first $name -}}
+{{- else -}}
+{{- $rest = append $rest $name -}}
+{{- end -}}
+{{- end -}}
+{{- concat $first $rest | toJson -}}
+{{- end -}}
+
 {{/* The ClusterQueue's covered resources: cpu, memory, then each distinct gpuResource, sorted (JSON array). */}}
 {{- define "stac-higher.runsCoveredResources" -}}
 {{- $gpus := list -}}
@@ -338,6 +362,17 @@ told apart by its own placement (checked after the loop). */ -}}
 {{- end -}}
 {{- if and (eq $pr.admission "postgres") (not (hasKey $f "capacity")) -}}
 {{- fail (printf "%s.capacity is required with placement in postgres admission mode: how many runs of each of its profiles the pool holds" $key) -}}
+{{- end -}}
+{{- if and (ne $pr.admission "postgres") (ne $name $pr.defaultFamily) -}}
+{{- $tainted := false -}}
+{{- range $t := $f.placement.tolerations | default list -}}
+{{- if has $t.effect (list "NoSchedule" "NoExecute") -}}
+{{- $tainted = true -}}
+{{- end -}}
+{{- end -}}
+{{- if not $tainted -}}
+{{- fail (printf "%s.placement.tolerations needs a NoSchedule or NoExecute toleration in kueue admission mode (a family other than processRuns.defaultFamily): it becomes the family's ResourceFlavor nodeTaint, and without one Kueue would assign the family's flavor, first in the ClusterQueue, to image scans and other families' runs (Kueue matches a pod only against a flavor's own node labels)" $key) -}}
+{{- end -}}
 {{- end -}}
 {{- else -}}
 {{- if and (not $f.dedicatedNodes) (or $many $nodes) -}}

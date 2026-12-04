@@ -20,14 +20,17 @@ spec:
   resourceGroups:
     - coveredResources: ["cpu", "memory"]
       flavors:
-        - name: cpu-default
+        # K-11: the existing-pool family's flavor (resourceflavors.yaml), its own CPU.
+        # First: Kueue matches a pod only against the label keys of the flavor it
+        # tries, so its own runs must reach it before cpu-default (which labels
+        # nothing); its nodeTaints send every other pod on to cpu-default.
+        - name: existing-pool
           resources:
             - name: cpu
               nominalQuota: "1"
             - name: memory
               nominalQuota: 4Gi
-        # K-11: the existing-pool family's flavor (resourceflavors.yaml), its own CPU.
-        - name: existing-pool
+        - name: cpu-default
           resources:
             - name: cpu
               nominalQuota: "1"

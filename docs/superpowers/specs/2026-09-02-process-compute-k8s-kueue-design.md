@@ -559,7 +559,10 @@ Kubernetes too. Any value other than `kueue` or `postgres` fails startup.
   §7.3) it is that family's placement as given; in kueue mode the default
   flavor carries the family's tolerations so Kueue injects them, and any
   other explicit family's tolerations are its flavor's `nodeTaints`, so a
-  scan is never assigned it.
+  scan is never assigned it. Because Kueue matches a pod only against the
+  label keys of the flavor it tries, those other explicit flavors come
+  first in the ClusterQueue and each must carry a `NoSchedule` or
+  `NoExecute` taint (I-195).
 - **Admission policies.** `infra/kubernetes/postgres-admission/admission-policy.yaml`
   holds the same three policies and bindings as
   `infra/kueue/common/admission-policy.yaml`, without the four rules that

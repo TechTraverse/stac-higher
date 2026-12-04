@@ -57,7 +57,9 @@ spec:
 {{- end }}
 {{- /* The ClusterQueue: only the runs namespace's LocalQueues; quota per family (nominalQuota = the family's quota;
 the NodePool's limits add headroom, R8-R7). Every flavor lists every covered resource, GPU quota "0" on a CPU
-family; the default family first, so a scan is placed there when it fits. */ -}}
+family. Order: K-11's explicit families other than the default first (each tainted, so only its own runs are
+assigned it: Kueue matches a pod against a flavor's own node labels only), then the default family, so a scan is
+placed there when it fits, then the other derived families (stac-higher.runsQueueOrder). */ -}}
 {{- $covered := include "stac-higher.runsCoveredResources" . | fromJsonArray }}
 ---
 apiVersion: kueue.x-k8s.io/v1beta2
@@ -77,7 +79,7 @@ spec:
   resourceGroups:
     - coveredResources: {{ toJson $covered }}
       flavors:
-        {{- range $name := $order }}
+        {{- range $name := include "stac-higher.runsQueueOrder" $ | fromJsonArray }}
         {{- $q := (get $fams $name).quota }}
         - name: {{ $name }}
           resources:

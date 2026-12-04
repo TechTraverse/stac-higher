@@ -382,7 +382,10 @@ def test_an_evicted_pod_is_lost_not_failed():
 def test_an_existing_pool_run_is_admitted_on_its_own_flavor():
     """K-11 (#271, plan D5, D8): Kueue assigns a run of the existing-pool
     family that family's flavor (its nodeLabels match the run's selector,
-    its nodeTaints are tolerated), never cpu-default's, and the run exits 0."""
+    its nodeTaints are tolerated), never cpu-default's, and the run exits 0.
+    Kueue matches a pod only against the label keys of the flavor it tries,
+    and cpu-default labels nothing, so existing-pool comes first in the
+    ClusterQueue; its nodeTaints send every other run on to cpu-default."""
     ex = _kind.executor()
     handle = ex.submit(code_spec(printing(10), profile=_kind.existing_pool_profile()))
     with _kind.reaping(ex, handle):

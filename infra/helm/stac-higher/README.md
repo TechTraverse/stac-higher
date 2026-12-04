@@ -729,7 +729,9 @@ The render refuses: a family with `placement` that also states
 `runtimeClass`, `quota` and `capacity` are allowed beside it); any enabled
 family with `placement` while the chart renders NodePools
 (`processRuns.nodes.enabled` with `clusterObjects`); in postgres mode, such a
-family without `capacity`; and two enabled families with the same placement
+family without `capacity`; in kueue mode, such a family other than the
+default without a `NoSchedule` or `NoExecute` toleration (its flavor's taint,
+"Image scans" below); and two enabled families with the same placement
 (node selector, tolerations in any order, runtime class), which would be two
 flavors with the same labels. `dedicatedNodes: true` is required only when
 more than one family has no `placement`. `values.yaml` states all three
@@ -779,19 +781,26 @@ carries the default family's placement (above). In kueue mode its pod has no
 node selector and no toleration. Each dedicated family's ResourceFlavor
 therefore tolerates the runs taint (`stac-higher.io/runs=true:NoSchedule`)
 and Kueue injects the flavor's label and toleration when it admits the
-scan; the default family is the ClusterQueue's first flavor. Only
+scan; the default family is the first flavor in the ClusterQueue that
+admits a pod without tolerations. Only
 `extraTaints` (a GPU taint) are flavor `nodeTaints`, so a scan or a CPU
 profile is never assigned a GPU flavor (`docs/ISSUES.md` I-195). A family
 with `placement` has its `nodeSelector` as its flavor's `nodeLabels`. The
 default family's flavor carries its `tolerations`, which Kueue injects into
 a scan, so the scan lands on that pool. Any other such family's flavor
 carries its tolerations as `nodeTaints` (`key`, `effect`, and `value` for an
-`Equal` toleration) and injects none: only workloads that tolerate them, its
-own profiles' runs, are assigned it, and a scan never spills onto it when
-the default flavor is full. Kueue ignores `PreferNoSchedule` taints there,
-so a family whose tolerations are all `PreferNoSchedule` keeps no scan off
-its flavor. In postgres mode the scan placement is the default family's
-block, explicit or derived.
+`Equal` toleration) and injects none. Kueue tries a ClusterQueue's flavors
+in order and matches a pod's node selector only against the label keys of
+the flavor it is trying, so a flavor that labels nothing the pod constrains
+fits the pod unless its taints are untolerated. Hence order plus taint, in
+kueue mode: such families' flavors come first in the ClusterQueue (then the
+default family, then the other derived families), so their own runs are
+assigned them before the default flavor; and each must have at least one
+`NoSchedule` or `NoExecute` toleration (Kueue ignores `PreferNoSchedule`
+taints), so scans and other families' runs, which do not tolerate its
+taints, skip it and fall through to the default. In postgres mode the scan
+placement is the default family's block, explicit or derived, and no taint
+is required.
 
 **Runs nodes (EKS Auto Mode).** The NodeClass sets `podPidsLimit` (4096;
 I-180) and `networkPolicy: DefaultDeny` (pods no policy selects are denied,
