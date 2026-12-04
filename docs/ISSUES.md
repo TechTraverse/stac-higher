@@ -2726,8 +2726,10 @@ with the same kind and name. What remains shared or unchecked:
   fixed names and `identity.namespace` make it so) and on the render's
   guards: a release namespace containing `-runs-` or ending in `-runs`, a
   family name containing `-runs-`, and a derived name past 63 characters are
-  refused. An explicit `processRuns.namespace` or `nodes.nodeClass.name` is
-  the operator's to keep unique: the chart cannot see other releases (no
+  refused, and so is an explicit `processRuns.namespace` ending in `-runs`
+  unless it is `<release namespace>-runs` or `stac-higher-runs`. Any other
+  explicit `processRuns.namespace`, and an explicit `nodes.nodeClass.name`,
+  is the operator's to keep unique: the chart cannot see other releases (no
   `lookup`).
 - **The release in namespace `stac-higher` keeps the bare Kueue names**
   `process-runs`, `interactive`, `triggered` and family-named

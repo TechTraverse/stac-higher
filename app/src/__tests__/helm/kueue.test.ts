@@ -199,13 +199,13 @@ describe.skipIf(!helmReady())("Kueue objects and admission policies", () => {
   });
 
   it("the common objects follow the namespace and the pipeline identity", () => {
-    const docs = render({ processRuns: { namespace: "other-runs" }, identity: { serviceAccounts: { pipeline: "p2" } } });
+    const docs = render({ processRuns: { namespace: "other-jobs" }, identity: { serviceAccounts: { pipeline: "p2" } } });
     const lq = docs.find((d) => d.kind === "LocalQueue");
-    expect(lq.metadata.namespace).toBe("other-runs");
+    expect(lq.metadata.namespace).toBe("other-jobs");
     for (const b of docs.filter((d) => d.kind === "ValidatingAdmissionPolicyBinding")) {
-      expect(b.spec.matchResources.namespaceSelector.matchLabels, b.metadata.name).toEqual({ "kubernetes.io/metadata.name": "other-runs" });
+      expect(b.spec.matchResources.namespaceSelector.matchLabels, b.metadata.name).toEqual({ "kubernetes.io/metadata.name": "other-jobs" });
     }
-    expect(docs.find((d) => d.kind === "ClusterQueue").spec.namespaceSelector.matchLabels).toEqual({ "kubernetes.io/metadata.name": "other-runs" });
+    expect(docs.find((d) => d.kind === "ClusterQueue").spec.namespaceSelector.matchLabels).toEqual({ "kubernetes.io/metadata.name": "other-jobs" });
     const upd = docs.find((d) => d.kind === "ValidatingAdmissionPolicy" && d.metadata.name === "stac-higher-runs-pod-updates");
     expect(upd.spec.matchConditions[0].expression).toBe("request.userInfo.username == 'system:serviceaccount:stac-higher:p2'");
     // (The NodeClass is also named stac-higher-runs by default; that is a name, not the namespace.)

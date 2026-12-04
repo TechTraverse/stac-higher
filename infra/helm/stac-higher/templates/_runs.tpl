@@ -74,7 +74,9 @@ family names containing -runs-). (dict "root" $ "name" <legacy name>)
 {{/*
 R-12 (plan D3): the guards that keep two releases' derived names apart. A release namespace containing -runs- or
 ending in -runs could derive another release's names (or be another release's runs namespace), so it is refused.
-A family name containing -runs- could equal another release's prefixed name, so it is refused. Every derived name
+An explicit processRuns.namespace ending in -runs is refused unless it is this release's own <namespace>-runs or
+stac-higher-runs (the name an earlier chart gave every release, kept on upgrade): any other would be another
+release's derived runs namespace. A family name containing -runs- could equal another release's prefixed name, so it is refused. Every derived name
 that is a DNS label or a label value is at most 63 characters, or the render fails naming it: the runs namespace, and
 with processRuns.clusterObjects the NodeClass and NodePools (with processRuns.nodes.enabled) and, in kueue admission
 mode, the ClusterQueue, the WorkloadPriorityClasses and the ResourceFlavors (a derived family's also its label value).
@@ -83,6 +85,11 @@ mode, the ClusterQueue, the WorkloadPriorityClasses and the ResourceFlavors (a d
 {{- $ns := .Release.Namespace -}}
 {{- if or (contains "-runs-" $ns) (hasSuffix "-runs" $ns) -}}
 {{- fail (printf "release namespace %q contains \"-runs-\" or ends in \"-runs\": the runs plane's cluster-scoped names are <namespace>-runs-..., so this namespace could derive another release's names (docs/ISSUES.md I-190); install into a namespace without -runs" $ns) -}}
+{{- end -}}
+{{- $explicitNs := .Values.processRuns.namespace -}}
+{{- $ownRuns := include "stac-higher.runsPrefix" . -}}
+{{- if and $explicitNs (hasSuffix "-runs" $explicitNs) (ne $explicitNs $ownRuns) (ne $explicitNs "stac-higher-runs") -}}
+{{- fail (printf "processRuns.namespace %q ends in \"-runs\" but is neither %q (<release namespace>-runs, this release's derived runs namespace) nor \"stac-higher-runs\" (the name an earlier chart gave every release): it would be another release's derived runs namespace (<namespace>-runs, docs/ISSUES.md I-190); use one of those two, or a name that does not end in -runs" $explicitNs $ownRuns) -}}
 {{- end -}}
 {{- range $name := keys (include "stac-higher.runsFamilies" . | fromJson) | sortAlpha -}}
 {{- if contains "-runs-" $name -}}

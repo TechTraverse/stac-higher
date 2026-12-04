@@ -586,6 +586,36 @@ def test_the_narrowing_cli_takes_one_namespace_per_release(tmp_path, capsys):
         narrower.main(["x", str(manifests), str(tmp_path / "bad.yaml"), "--namespace", "Bad_NS"])
 
 
+def test_the_narrowing_cli_names_the_default_namespace_on_stderr(tmp_path, capsys):
+    """R-12 follow-up: without --namespace the script says, on stderr only, that
+    it used the default and how to pass others; an explicit --namespace says
+    nothing of the kind. stdout and the output file are as before."""
+    manifests = tmp_path / "manifests.yaml"
+    manifests.write_text(SAMPLE)
+    narrower = _narrower()
+
+    default = tmp_path / "default.yaml"
+    assert narrower.main(["x", str(manifests), str(default)]) == 0
+    out, err = capsys.readouterr()
+    assert err.splitlines() == [
+        "kueue-narrow-webhooks: no --namespace given, narrowing to the default "
+        f"{DEFAULT_PROCESS_K8S_NAMESPACE}; give --namespace once per kueue-mode "
+        "release's runs namespace for others"
+    ]
+    assert out == (
+        f"kueue-narrow-webhooks: 1 webhooks narrowed to {DEFAULT_PROCESS_K8S_NAMESPACE}, "
+        "1 on Kueue's own API left as released\n"
+    )
+
+    explicit = tmp_path / "explicit.yaml"
+    assert narrower.main(["x", str(manifests), str(explicit),
+                          "--namespace", DEFAULT_PROCESS_K8S_NAMESPACE]) == 0
+    out_explicit, err_explicit = capsys.readouterr()
+    assert err_explicit == ""
+    assert out_explicit == out
+    assert explicit.read_text() == default.read_text()
+
+
 def test_the_webhook_list_is_well_formed():
     expected = _narrower().read_expected(str(KUEUE / "webhooks.txt"))
     assert expected and set(expected.values()) <= {"narrowed", "kueue-only"}

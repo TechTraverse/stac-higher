@@ -112,7 +112,7 @@ demoDestination:
 # The process-runs plane (R-8): the runs namespace and its objects, Kueue's objects, the runs NodeClass and
 # NodePools. Names outside the release namespace derive from it (README "Several releases in one cluster").
 processRuns:
-  namespace: "" # "" -> <release namespace>-runs (stac-higher-runs in namespace stac-higher); K-5: -> PROCESS_K8S_NAMESPACE (pipeline); must differ from the release namespace
+  namespace: "" # "" -> <release namespace>-runs (stac-higher-runs in namespace stac-higher); K-5: -> PROCESS_K8S_NAMESPACE (pipeline); must differ from the release namespace; ending in -runs, must be <release namespace>-runs or stac-higher-runs
   createNamespace: true # render the Namespace (Pod Security restricted); false: the cluster team creates it with those labels
   networkMax: isolated # -> PROCESS_NETWORK_MAX (shared ConfigMap: app + pipeline)
   credentialGraceSeconds: 300 # -> PROCESS_CREDENTIAL_GRACE_SECONDS (shared ConfigMap: app + pipeline)
