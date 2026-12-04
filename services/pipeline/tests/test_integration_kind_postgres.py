@@ -24,7 +24,12 @@ What only this mode shows on a real API server:
 - the claim, not Kueue, holds a second run on a one-slot profile as
   *Waiting for capacity* (``pending_capacity``) until the first one's verdict
   frees the slot, then it starts (claim -> executor -> Reconciler, against
-  the pgstac service the leg runs)."""
+  the pgstac service the leg runs);
+- K-10 review: a run no node can take reads *waiting for a node* and then
+  ``lost`` once the executor's wait for a node passes, and ``discard_lost``
+  removes its Job; a run past the chart's ResourceQuota on the runs
+  namespace never gets a pod and is ``lost`` the same way; cancelling a run
+  that never started deletes its Job."""
 
 from __future__ import annotations
 
@@ -350,3 +355,76 @@ async def test_a_second_run_on_a_one_slot_profile_waits_then_starts(one_slot):
     finally:
         for handle in handles:
             await asyncio.to_thread(ex.reap, handle)
+
+
+# -- K-10 review: no node, no pod, and the ResourceQuota ---------------------------
+
+
+def test_a_run_no_node_can_take_is_lost_after_the_wait_for_a_node():
+    """Without Kueue's waitForPodsReady the executor bounds the wait itself:
+    a run asking for more CPUs than the node has (within the runs
+    ResourceQuota, so its pod exists) reads *waiting for a node* with the
+    scheduler's words, then ``lost`` naming them once node_wait_seconds have
+    passed since its Job was created; discard_lost (what the Reconciler calls
+    before the requeue) deletes the Job so it can never start later."""
+    ex = _kind.no_node_executor()
+    cpu = _kind.unschedulable_cpu()
+    handle = ex.submit(code_spec("pass", cpu=cpu))
+    with _kind.reaping(ex, handle):
+        seen: list = []
+        state = _kind.wait_state(ex, handle, {"lost", "exited", "running"}, seen=seen,
+                                 timeout=_kind.NODE_WAIT_TEST_SECONDS + 60)
+        pod = _kind.pod_of(handle)
+        observe("postgres-no-node", cpu=cpu, seen=seen, state=state,
+                pod_conditions=_kind.condition_summary(pod))
+        assert state.phase == "lost", (state, seen)
+        prefix = f"{kx.NO_NODE_PREFIX} {_kind.NODE_WAIT_TEST_SECONDS} s: "
+        assert state.detail and state.detail.startswith(prefix), state
+        assert "Insufficient cpu" in state.detail, state
+        assert any(phase == "pending_capacity" and detail
+                   and detail.startswith(kx.WAITING_FOR_NODE_PREFIX)
+                   for phase, detail in seen), seen
+        ex.discard_lost(handle)
+        _kind.wait_for(lambda: _kind.job_of(handle), lambda job: job is None,
+                       what="the lost run's Job deleted", timeout=90)
+        assert ex.status(handle).phase == "lost"
+
+
+def test_a_run_past_the_resourcequota_gets_no_pod_and_is_lost():
+    """The chart's ResourceQuota on the runs namespace (postgres mode) is the
+    cluster-side bound: a Job whose pod asks for more than it holds is
+    created, its pod is refused (the Job controller retries in vain), and
+    the run reads ``lost`` with the no-pod words once node_wait_seconds have
+    passed."""
+    hard, _used = _kind.runs_quota_cpu()
+    ex = _kind.no_node_executor()
+    cpu = int(hard) + 1
+    handle = ex.submit(code_spec("pass", cpu=cpu))
+    with _kind.reaping(ex, handle):
+        state = _kind.wait_state(ex, handle, {"lost", "exited", "running"},
+                                 timeout=_kind.NODE_WAIT_TEST_SECONDS + 60)
+        events = (kget("events") or {}).get("items") or []
+        refusals = [e.get("message") for e in events
+                    if (e.get("involvedObject") or {}).get("name") == handle.id
+                    and e.get("reason") == "FailedCreate"]
+        observe("postgres-no-pod", cpu=cpu, quota_cpu=hard, state=state, refusals=refusals)
+        assert (state.phase, state.detail) == (
+            "lost", kx.no_pod_detail(_kind.NODE_WAIT_TEST_SECONDS)), state
+        assert _kind.pod_of(handle) is None
+        assert any("exceeded quota" in (m or "") for m in refusals), refusals
+
+
+def test_cancel_of_a_run_that_never_started_deletes_it():
+    """The kueue module's queued-run cancel, without Kueue: a run waiting for
+    a node has no started pod, so cancel deletes its Job (and the pod with
+    it) instead of lowering a deadline."""
+    ex = _kind.executor()
+    handle = ex.submit(code_spec("pass", cpu=_kind.unschedulable_cpu()))
+    with _kind.reaping(ex, handle):
+        _kind.wait_state(ex, handle, {"pending_capacity"}, timeout=60)
+        ex.cancel(handle)
+        _kind.wait_for(lambda: (_kind.job_of(handle), _kind.pod_of(handle)),
+                       lambda objs: objs == (None, None),
+                       what="the never-started run's Job and pod gone", timeout=90)
+        state = ex.status(handle)
+        assert (state.phase, state.detail) == ("lost", kx.JOB_GONE_DETAIL), state

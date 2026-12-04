@@ -307,6 +307,62 @@ def diagnose_log_loss(handle: RunHandle) -> str:
             "I-178)")
 
 
+# -- capacity on the node and in the runs namespace (K-10 review) --------------
+
+#: The ResourceQuota the chart renders on the runs namespace in postgres mode
+#: (templates/runs-quota.yaml; scripts/kind-up.sh applies it).
+RUNS_QUOTA = "stac-higher-runs"
+
+
+def cpu_quantity(raw: object) -> float:
+    """A Kubernetes cpu quantity (``4``, ``3900m``, ``0.5``) in CPUs."""
+    text = str(raw)
+    return int(text[:-1]) / 1000 if text.endswith("m") else float(text)
+
+
+def node_allocatable_cpu() -> float:
+    """The single kind node's allocatable CPUs (admin)."""
+    nodes = (kget("nodes", namespace=None) or {}).get("items") or []
+    assert len(nodes) == 1, [n["metadata"]["name"] for n in nodes]
+    return cpu_quantity(nodes[0]["status"]["allocatable"]["cpu"])
+
+
+def runs_quota_cpu() -> tuple[float, float]:
+    """(hard, used) ``requests.cpu`` of the runs namespace's ResourceQuota."""
+    quota = kget("resourcequota", RUNS_QUOTA)
+    assert quota is not None, (
+        f"no ResourceQuota {RUNS_QUOTA} in {NAMESPACE}: scripts/kind-up.sh applies the chart's in "
+        "postgres mode")
+    status = quota.get("status") or {}
+    hard = (status.get("hard") or quota["spec"]["hard"])["requests.cpu"]
+    used = (status.get("used") or {}).get("requests.cpu", "0")
+    return cpu_quantity(hard), cpu_quantity(used)
+
+
+def unschedulable_cpu() -> int:
+    """A cpu request no node can hold (more than the node's allocatable) that
+    the runs namespace's ResourceQuota still admits: the pod is created and
+    stays Unschedulable. The chart's kind values give the quota 6 CPUs (the
+    family's 1, one scan's, four extractors'); the kind leg's runner node has
+    fewer."""
+    request = int(node_allocatable_cpu()) + 1
+    hard, used = runs_quota_cpu()
+    assert request <= hard - used, (
+        f"the kind node's {node_allocatable_cpu()} CPUs leave no request between the node and "
+        f"the runs ResourceQuota ({hard} hard, {used} used): an unschedulable run needs one")
+    return request
+
+
+def no_node_executor(**overrides: str) -> Executor:
+    """The worker's executor with a short wait for a node (``node_wait_seconds``
+    is a constructor field, not a setting)."""
+    return dataclasses.replace(executor(**overrides), node_wait_seconds=NODE_WAIT_TEST_SECONDS)
+
+
+#: The postgres kind module's wait for a node (the executor's default is 300 s).
+NODE_WAIT_TEST_SECONDS = 20
+
+
 # -- cleanup -------------------------------------------------------------------
 
 
