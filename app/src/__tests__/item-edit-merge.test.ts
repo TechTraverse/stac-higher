@@ -324,3 +324,80 @@ describe("extension list changes", () => {
     expect(saved.stac_extensions).toEqual([EO, "https://stac-extensions.github.io/sat/v1.0.0/schema.json"]);
   });
 });
+
+describe("extension panel output is filtered (live 500, #229)", () => {
+  const AUTH = "https://stac-extensions.github.io/authentication/v1.1.0/schema.json";
+  const stored = (): StacItem => {
+    const item = original();
+    item.stac_extensions = [EO, AUTH];
+    item.properties = {
+      datetime: "2024-01-15T12:34:56Z",
+      title: "Original",
+      mystery: "m",
+      "eo:cloud_cover": 20,
+      "eo:custom": "c",
+    };
+    return item;
+  };
+  // What the RJSF panels emitted in the browser: the whole schema envelope.
+  const dirtyPanels = (f: ItemFormData) => {
+    f.extension_properties![EO] = {
+      ...f.extension_properties![EO],
+      type: "Feature",
+      stac_extensions: [],
+      properties: { "auth:schemes": {} },
+      "eo:bands": [{}],
+    };
+    f.extension_properties![AUTH] = { "auth:schemes": {}, id: "x", links: [] };
+  };
+
+  it("keeps only the properties an extension owns", () => {
+    const saved = submit(stored(), (f) => {
+      f.properties!.find((p) => p.key === "title")!.value = "Edited";
+      dirtyPanels(f);
+    });
+    expect(saved.properties).toEqual({
+      datetime: "2024-01-15T12:34:56Z",
+      title: "Edited",
+      mystery: "m",
+      "eo:cloud_cover": 20,
+      "eo:custom": "c",
+    });
+  });
+
+  it("an edit to an owned extension property still saves", () => {
+    const saved = submit(stored(), (f) => {
+      dirtyPanels(f);
+      f.extension_properties![EO]["eo:cloud_cover"] = 7;
+    });
+    expect(saved.properties["eo:cloud_cover"]).toBe(7);
+    expect(saved.properties).not.toHaveProperty("properties");
+  });
+
+  it("never writes item-level keys, even for an extension with an unknown prefix", () => {
+    const unknown = "https://example.com/custom.json";
+    const item = stored();
+    const built = formToStacItem(
+      {
+        ...itemFormSchema.parse(stacItemToForm(item)),
+        stac_extensions: [unknown],
+        extension_properties: {
+          [unknown]: { type: "Feature", properties: {}, id: "x", geometry: null, "acme:level": 2 },
+        },
+      },
+      "col",
+    );
+    expect(built.properties["acme:level"]).toBe(2);
+    for (const bad of ["type", "properties", "id", "geometry", "stac_extensions"]) {
+      expect(built.properties).not.toHaveProperty(bad);
+    }
+  });
+
+  it("an empty default the user never typed is not added, a stored one stays", () => {
+    const withBands = stored();
+    withBands.properties["eo:bands"] = [];
+    const saved = submit(stored(), dirtyPanels);
+    expect(saved.properties).not.toHaveProperty("eo:bands");
+    expect(submit(withBands, dirtyPanels).properties["eo:bands"]).toEqual([]);
+  });
+});

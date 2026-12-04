@@ -104,6 +104,34 @@ export function extensionOwnedProperties(
   );
 }
 
+/**
+ * What a panel may write into `item.properties`. RJSF hands back the whole
+ * form data, which can carry schema-envelope keys (`type`, `properties`,
+ * `stac_extensions`, ...) that must never reach the item (pgstac 500s on a
+ * nested `properties`). A known prefix keeps only `<prefix>:*`; an extension
+ * whose prefix is unknown (even after the registry loaded) keeps only
+ * namespaced keys (containing ":"), so item-level names, which have none, can
+ * never get through.
+ */
+export function panelProperties(
+  url: string,
+  panel: Record<string, unknown>,
+  registry: RegistryEntry[] = [],
+): Record<string, unknown> {
+  const prefix = extensionPrefix(url, registry);
+  return Object.fromEntries(
+    Object.entries(panel).filter(([key]) =>
+      prefix ? key.startsWith(`${prefix}:`) : key.includes(":"),
+    ),
+  );
+}
+
+/** `{}`, `[]`, `[{}]`: the blank defaults a schema form fills in unprompted. */
+function isBlankDefault(value: unknown): boolean {
+  if (Array.isArray(value)) return value.every((v) => isBlankDefault(v));
+  return typeof value === "object" && value !== null && Object.keys(value).length === 0;
+}
+
 /** Whether any of the item's extensions claims this property key. */
 export function isExtensionProperty(
   urls: string[],
@@ -237,6 +265,14 @@ export function mergeItemEdit({
   const properties: Record<string, unknown> = { ...latest.properties };
   for (const key of new Set([...Object.keys(loaded.properties), ...Object.keys(edited.properties)])) {
     if (!sameJson(edited.properties[key], loaded.properties[key])) {
+      // A blank default the panel filled in for a property the item never had
+      // (or only had blank): not an edit.
+      if (
+        isBlankDefault(edited.properties[key]) &&
+        (!(key in loaded.properties) || isBlankDefault(loaded.properties[key]))
+      ) {
+        continue;
+      }
       setOrDelete(properties, key, edited.properties[key]);
     }
   }

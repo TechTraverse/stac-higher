@@ -17,6 +17,8 @@ import {
   reconcileExtensions,
   localInputToUtc,
   mergeItemEdit,
+  panelProperties,
+  type RegistryEntry,
   utcToLocalInput,
 } from "@/lib/stac-api/itemEdit";
 import { AppShell } from "@/components/layout/AppShell";
@@ -42,6 +44,7 @@ export function formToStacItem(
   data: ItemFormData,
   collectionId: string,
   stacVersion = "1.0.0",
+  registry: RegistryEntry[] = [],
 ): StacItem {
   const assets: Record<string, { href: string; type?: string; title?: string; description?: string; roles?: string[] }> = {};
   data.assets?.forEach(({ key, asset }) => {
@@ -70,7 +73,7 @@ export function formToStacItem(
   (data.stac_extensions ?? []).forEach((url) => {
     const props = data.extension_properties?.[url];
     if (props && typeof props === "object") {
-      Object.assign(extProps, props);
+      Object.assign(extProps, panelProperties(url, props, registry));
     }
   });
 
@@ -229,10 +232,11 @@ function ItemFormInner({ collectionId, existingItem }: ItemFormInnerProps) {
     watchAll,
     collectionId,
     existingItem?.stac_version,
+    registry,
   );
 
   const onSubmit = async (data: ItemFormData) => {
-    const item = formToStacItem(data, collectionId, existingItem?.stac_version);
+    const item = formToStacItem(data, collectionId, existingItem?.stac_version, registry);
 
     if (existingItem) {
       // A full-document PUT: re-read the stored item and merge, so links, a
