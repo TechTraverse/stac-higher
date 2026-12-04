@@ -35,7 +35,8 @@ export const onRequest = defineMiddleware(async (context, next) => {
     pathname.startsWith("/api/alerts") ||
     pathname.startsWith("/api/channels") ||
     pathname.startsWith("/api/processes") ||
-    pathname.startsWith("/api/monitoring")
+    pathname.startsWith("/api/monitoring") ||
+    pathname.startsWith("/api/uploads")
   ) {
     await runMigrations();
   }

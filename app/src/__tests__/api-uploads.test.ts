@@ -170,5 +170,35 @@ describe("POST /api/uploads", () => {
       expect(extra.auditDetail).toMatchObject({ collection: "sentinel-2" });
       expect(extra.auditDetail).not.toHaveProperty("item", expect.anything());
     });
+
+    it("400s unsafe collection/item/filename BEFORE any database call", async () => {
+      for (const body of [
+        { ...validBody, collection: "a\u0000b" },
+        { ...validBody, item: "a/b" },
+        { ...validBody, files: [{ filename: "..", contentType: "image/tiff" }] },
+      ]) {
+        const res = await call(opIn(), body);
+        expect(res.status).toBe(400);
+      }
+      expect(mockSettings).not.toHaveBeenCalled();
+    });
+
+    it("does not record unvalidated values in the audit detail of a rejected request", async () => {
+      const extra: { auditDetail?: Record<string, unknown> } = {};
+      await call(opIn(), { ...validBody, collection: "a\u0000b" }, extra);
+      expect(extra.auditDetail).toBeUndefined();
+    });
+
+    it("answers unexpected errors with a generic 500 (detail only in the log), both modes", async () => {
+      const log = vi.spyOn(console, "error").mockImplementation(() => {});
+      mockSettings.mockRejectedValue(new Error("password authentication failed for user x"));
+      for (const body of [validBody, { collection: "sentinel-2", files: validBody.files }]) {
+        const res = await call(opIn(), body);
+        expect(res.status).toBe(500);
+        expect(JSON.stringify(await res.json())).not.toContain("password");
+      }
+      expect(log.mock.calls.flat().join(" ")).toContain("password authentication failed");
+      log.mockRestore();
+    });
   });
 });

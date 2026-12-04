@@ -3,7 +3,8 @@
  *
  * TWO modes, selected by the body (Phase 7 spec §4.1):
  *
- * - CANONICAL (body has `item`; ROADMAP Phase 3 / ADR 0005, unchanged): the
+ * - CANONICAL (body has `item`; ROADMAP Phase 3 / ADR 0005, amended
+ *   2026-12-03 by PR #248): the
  *   trusted UI path. The item form calls this before submit; bytes go
  *   straight to canonical storage (`assets/{collection}/{item}/{filename}`)
  *   and the returned `/api/assets/...` href resolves immediately. Browser
@@ -80,21 +81,26 @@ export const POST: APIRoute = async ({ request, locals }) => {
 
   const { collection, item, files } = parsed.data;
 
+  // Validate every identity segment and filename BEFORE any database call
+  // (a bad value must be a 400, never a driver error) and before anything is
+  // recorded in the audit row.
+  let filenames: string[];
+  try {
+    assertSafeSegment(collection, "collection");
+    if (item !== undefined) assertSafeSegment(item, "item id");
+    filenames = files.map((f) => sanitizeFilename(f.filename));
+  } catch (err) {
+    if (err instanceof StorageKeyError) {
+      return jsonResponse(400, { error: err.message });
+    }
+    throw err;
+  }
+
   // The audit row identifies the target (#214); merged by the guard.
   locals.auditDetail = { collection, ...(item !== undefined ? { item } : {}) };
 
   // ------------------------------------------------------------------ staged
   if (item === undefined) {
-    let filenames: string[];
-    try {
-      assertSafeSegment(collection, "collection");
-      filenames = files.map((f) => sanitizeFilename(f.filename));
-    } catch (err) {
-      if (err instanceof StorageKeyError) {
-        return jsonResponse(400, { error: err.message });
-      }
-      throw err;
-    }
     if (new Set(filenames).size !== filenames.length) {
       return jsonResponse(400, {
         error: "Duplicate filenames in one upload session (after sanitizing)",
@@ -141,9 +147,10 @@ export const POST: APIRoute = async ({ request, locals }) => {
         expires_at: session.expiresAt,
       });
     } catch (err) {
-      const message =
-        err instanceof Error ? err.message : "Failed to mint staged upload";
-      return jsonResponse(500, { error: message });
+      console.error(
+        `[uploads] staged mint failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return jsonResponse(500, { error: "Failed to mint staged upload" });
     }
   }
 
@@ -180,7 +187,9 @@ export const POST: APIRoute = async ({ request, locals }) => {
     if (err instanceof StorageKeyError) {
       return jsonResponse(400, { error: err.message });
     }
-    const message = err instanceof Error ? err.message : "Failed to presign upload";
-    return jsonResponse(500, { error: message });
+    console.error(
+      `[uploads] canonical presign failed: ${err instanceof Error ? err.message : String(err)}`,
+    );
+    return jsonResponse(500, { error: "Failed to presign upload" });
   }
 };
