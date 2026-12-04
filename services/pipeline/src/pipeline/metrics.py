@@ -41,6 +41,7 @@ __all__ = [
     "DELIVERIES",
     "DELIVERY_BYTES",
     "DELIVERY_SECONDS",
+    "DISPATCH_DROPPED_PARTS",
     "FINALIZE_BYTES",
     "FINALIZE_ITEMS",
     "GC_FAILURES",
@@ -84,6 +85,20 @@ JOBS_IN_FLIGHT = Gauge(
     registry=REGISTRY,
 )
 
+DISPATCH_DROPPED_PARTS = Counter(
+    "pipeline_dispatch_dropped_parts_total",
+    "Parts of an outbox event the dispatcher gave up on (#220): the event "
+    "drained without them. Counts cube appends skipped because the sink lookup "
+    "hit an unusable column/object/privilege (reason=permanent; per affected "
+    "insert event, not counted when the cube tables are simply absent) and "
+    "parts still failing after the retry budget (reason=final_handling). "
+    "Dropped cube appends are not captured durably yet (#252).",
+    # part: process_runs | deliveries | cube_appends
+    # reason: permanent (schema/object missing, skipped at once) |
+    #         final_handling (still failing after the retry budget)
+    ["part", "reason"],
+    registry=REGISTRY,
+)
 INGEST_EVENTS = Counter(
     "pipeline_ingest_events_total",
     "Ingest stage events (files settled by DISCOVER, items itemized, terminal failures)",

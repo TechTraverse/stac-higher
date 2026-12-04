@@ -199,10 +199,10 @@ async def test_enqueue_happens_before_mark_processed():
 # --------------------------------------------------------------------------- #
 
 
-async def test_poison_event_isolated_and_drained():
+async def test_failing_event_isolated_and_deferred():
     """One event whose item fetch raises must not abort the batch: the healthy
-    event still dispatches and BOTH events drain (the poison one dead-letters
-    into the logs instead of busy-looping the claim)."""
+    event still dispatches; the failing one is deferred for retry (#220), not
+    drained, and never busy-loops the claim."""
 
     class _PoisonRepo(FakeDispatchRepo):
         async def get_item(self, collection_id, item_id):
@@ -221,7 +221,8 @@ async def test_poison_event_isolated_and_drained():
     enqueue, captured = _collector()
     matches = (await dispatch_once(repo, enqueue, **_deps())).matches
     assert [m.item_id for m in matches] == ["ok"]
-    assert sorted(repo.processed) == [1, 2]
+    assert repo.processed == [2]  # #220: an unexpected error defers, not drains
+    assert repo.released == [([1], VISIBILITY_RETRY_SECONDS)]
     assert len(captured) == 1
 
 
@@ -559,3 +560,172 @@ async def test_delete_gc_mark_failure_drains_at_attempt_cap():
     assert result.claimed == 1
     assert repo.processed == [2]
     assert repo.released == []
+
+
+# --------------------------------------------------------------------------- #
+# #220: an unexpected error defers the event; only bad data drains
+# --------------------------------------------------------------------------- #
+
+
+class _FlakyRepo(FakeDispatchRepo):
+    """Raises from get_item for ``flaky_item`` while ``healthy`` is False."""
+
+    healthy: bool = False
+    flaky_item: str = "flaky"
+
+    async def get_item(self, collection_id, item_id):
+        if item_id == self.flaky_item and not self.healthy:
+            raise TimeoutError("pool timeout")
+        return await super().get_item(collection_id, item_id)
+
+
+async def test_temporary_error_defers_event_and_others_still_dispatch():
+    repo = _FlakyRepo(
+        events=[
+            ItemEvent(id=1, collection_id="c", item_id="flaky", op="insert"),
+            ItemEvent(id=2, collection_id="c", item_id="ok", op="insert"),
+        ],
+        associations={"c": [DeliverAssociation("a1", "c", {"path_template": "{filename}"})]},
+        items={("c", "flaky"): _item("flaky"), ("c", "ok"): _item("ok")},
+    )
+    enqueue, captured = _collector()
+    result = await dispatch_once(repo, enqueue, **_deps())
+    assert [m.item_id for m in result.matches] == ["ok"]
+    assert repo.processed == [2]  # the flaky event is NOT drained
+    assert repo.released == [([1], VISIBILITY_RETRY_SECONDS)]
+    assert [i["item_id"] for b in captured[0] for i in b["items"]] == ["ok"]
+
+
+async def test_deferred_event_retries_without_duplicate_enqueue():
+    """A late failure (the cube-free tail of the event) must not leave the
+    event's partial work in the batches: it is enqueued once, on the retry."""
+
+    class _LateFailRepo(FakeDispatchRepo):
+        fail = True
+
+        async def list_deliver_associations(self, collection_id):
+            # Process-source work for this event is already computed when this
+            # raises; none of it may be enqueued for the deferred event.
+            if self.fail:
+                self.fail = False
+                raise TimeoutError("pool timeout")
+            return await super().list_deliver_associations(collection_id)
+
+    from pipeline.process.matcher import ProcessSource
+
+    repo = _LateFailRepo(
+        events=[ItemEvent(id=1, collection_id="c", item_id="i1", op="insert")],
+        associations={"c": [DeliverAssociation("a1", "c", {"path_template": "{filename}"})]},
+        items={("c", "i1"): _item("i1")},
+        process_sources={
+            "c": [
+                ProcessSource(
+                    id="s1",
+                    process_id="p1",
+                    collection_id="c",
+                    trigger={"kind": "item_event"},
+                )
+            ]
+        },
+    )
+    enqueue, captured = _collector()
+    runs: list[list[dict]] = []
+
+    async def _runs(batches):
+        runs.append(batches)
+
+    kwargs = {**_deps(), "enqueue_process_runs": _runs}
+    first = await dispatch_once(repo, enqueue, **kwargs)
+    assert first.process_runs == 0 and first.matches == []
+    assert runs == [] and captured == []
+    assert repo.processed == []
+    repo.make_due([1])
+    second = await dispatch_once(repo, enqueue, **kwargs)
+    assert len(runs) == 1 and len(captured) == 1
+    assert [i["item_id"] for i in runs[0][0]["items"]] == ["i1"]
+    assert [m.item_id for m in second.matches] == ["i1"]
+    assert repo.processed == [1]
+
+
+async def test_temporary_error_drains_at_attempt_cap_and_logs_error(caplog):
+    repo = _FlakyRepo(
+        events=[
+            ItemEvent(
+                id=1,
+                collection_id="c",
+                item_id="flaky",
+                op="insert",
+                dispatch_attempts=MAX_VISIBILITY_ATTEMPTS,
+            )
+        ],
+    )
+    enqueue, captured = _collector()
+    with caplog.at_level("ERROR"):
+        await dispatch_once(repo, enqueue, **_deps())
+    assert repo.processed == [1]
+    assert repo.released == []
+    assert captured == []
+    rec = next(r for r in caplog.records if r.levelname == "ERROR")
+    assert rec.event_id == 1 and rec.item_id == "flaky" and rec.collection_id == "c"
+    assert "final handling" in rec.getMessage()
+    assert rec.dispatch_attempts == MAX_VISIBILITY_ATTEMPTS
+
+
+async def test_bad_data_event_drains_with_error_log_and_no_release(caplog):
+    item = {
+        "id": "i1",
+        "collection": "c",
+        "properties": {},
+        "assets": {"data": {"href": "staging://../evil"}},
+    }
+    repo = FakeDispatchRepo(
+        events=[ItemEvent(id=1, collection_id="c", item_id="i1", op="insert")],
+        items={("c", "i1"): item},
+    )
+    enqueue, _captured = _collector()
+    with caplog.at_level("ERROR"):
+        await dispatch_once(repo, enqueue, **_deps())
+    assert repo.processed == [1]
+    assert repo.released == []
+    rec = next(r for r in caplog.records if r.levelname == "ERROR")
+    assert rec.event_id == 1 and rec.item_id == "i1" and rec.collection_id == "c"
+    assert "unusable data" in rec.getMessage()
+    assert rec.event_op == "insert"
+
+
+async def test_every_failed_part_logs_its_own_traceback_at_final_handling(caplog):
+    from pipeline.process.matcher import ProcessSource  # noqa: F401
+
+    class _BothFail(FakeDispatchRepo):
+        async def list_process_sources(self, collection_id):
+            raise TimeoutError("sources timeout")
+
+        async def list_deliver_associations(self, collection_id):
+            raise TimeoutError("assoc timeout")
+
+    repo = _BothFail(
+        events=[
+            ItemEvent(
+                id=1,
+                collection_id="c",
+                item_id="i1",
+                op="insert",
+                dispatch_attempts=MAX_VISIBILITY_ATTEMPTS,
+            )
+        ],
+        items={("c", "i1"): _item("i1")},
+    )
+    enqueue, _captured = _collector()
+
+    async def _runs(_batches):
+        return None
+
+    with caplog.at_level("ERROR"):
+        await dispatch_once(
+            repo, enqueue, **_deps(), enqueue_process_runs=_runs
+        )
+    recs = [r for r in caplog.records if r.levelname == "ERROR"]
+    assert sorted(r.failed_part for r in recs) == ["deliveries", "process runs"]
+    assert all(r.exc_info for r in recs)
+    assert {str(r.exc_info[1]) for r in recs} == {"sources timeout", "assoc timeout"}
+    assert all(r.dispatched_parts == [] for r in recs)

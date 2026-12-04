@@ -21,15 +21,19 @@ Delete-event GC mark (spec §7.3): a claimed ``delete`` event marks the item's
 canonical asset prefix in ``asset_gc`` (via ``mark_delete_gc``) BEFORE
 draining, closing the I-51-shaped orphan an external proxy DELETE would
 otherwise leave. A mark failure is routed through the I-38 defer path
-(release with cool-off) rather than the I-39 poison-drain, so the event is
-not drained until the mark commits or the bounded retry budget is spent.
+(release with cool-off) rather than a drain, so the event is not drained
+until the mark commits or the bounded retry budget is spent. Since #220 every
+unexpected handling error takes the same defer path; only malformed data
+(``BAD_DATA_ERRORS``) drains at once.
 Delete events still never match delivery associations.
 
 Cube sinks (Z-3, virtual cube spec §5.2): an ``insert`` event on a source
 collection with enabled cube sinks writes one ``cube_appends`` row per sink
 (``ON CONFLICT DO NOTHING``; a PUT's delete + insert yields one row) and wakes
 each sink's single writer under its ``cube:{id}`` lock before the drain.
-Update and delete events never feed a cube.
+Update and delete events never feed a cube. A temporary cube failure defers
+the event like any other (#220); a permanent one (missing tables) skips only
+the cube part at once, so deliveries are never stalled by it.
 """
 
 from __future__ import annotations
@@ -43,8 +47,9 @@ from typing import Any
 from pipeline.cubes.repo import REASON_NO_DATETIME, CubeRepo, CubeSinkRef, LedgerEntry
 from pipeline.delivery.matcher import DeliverAssociation, Match, match_item
 from pipeline.dispatcher.repo import DispatchRepo
-from pipeline.process.matcher import ProcessSource, match_process_sources
-from pipeline.storage.keys import is_staged_href, parse_staged_href
+from pipeline.metrics import DISPATCH_DROPPED_PARTS
+from pipeline.process.matcher import ProcessMatch, ProcessSource, match_process_sources
+from pipeline.storage.keys import InvalidKeySegment, is_staged_href, parse_staged_href
 
 logger = logging.getLogger(__name__)
 
@@ -70,14 +75,21 @@ EnqueueProcessRuns = Callable[[list[dict[str, Any]]], Awaitable[None]]
 #: lock; a coalesced enqueue is success).
 EnqueueCubeAppends = Callable[[list[str]], Awaitable[None]]
 
-#: I-38 bounded visibility retry: an event whose item is not yet visible is
-#: released (cool-off below) up to this many times before it drains for good.
+#: Bounded retry (I-38, #220): an event whose item is not yet visible, or whose
+#: handling hit an unexpected error, is released (cool-off below) up to this
+#: many times — so 5 retries, 6 handlings in all — before it drains for good.
 #: The retry is driven by the next wake (NOTIFY or the minute poll), so the
 #: worst case is ~MAX_VISIBILITY_ATTEMPTS minutes on a quiet outbox.
 MAX_VISIBILITY_ATTEMPTS = 5
 #: cool-off keeping a released event out of the claim window, so the listener's
 #: drain-until-empty loop cannot burn the whole budget in one wake.
 VISIBILITY_RETRY_SECONDS = 15
+#: Errors that mean the event's OWN data is bad, so a retry cannot succeed and
+#: the event drains at once (logged at error level). Currently: a staged href
+#: a mint could never have produced. Anything else is presumed temporary
+#: (pool timeout, failover) and defers under the MAX_VISIBILITY_ATTEMPTS cap
+#: (#220).
+BAD_DATA_ERRORS: tuple[type[Exception], ...] = (InvalidKeySegment,)
 
 
 @dataclass
@@ -95,6 +107,29 @@ class DispatchResult:
     #: cube ledger rows offered this pass, and sinks woken (Z-3).
     cube_rows: int = 0
     cube_sinks: int = 0
+
+
+#: SQLSTATEs meaning the schema or object a query needs is not there or cannot
+#: be used: undefined_table, undefined_column, undefined_object,
+#: invalid_schema_name, insufficient_privilege. Retrying cannot help, so a cube
+#: part failing with one of these is skipped at once instead of deferred.
+#: Matched on the driver's ``sqlstate``, never on message text; everything not
+#: listed is treated as temporary.
+#:
+#: Two classes. ABSENT (42P01, 3F000): ``cube_sinks`` or its schema does not
+#: exist, so no sink can exist and nothing is lost: quiet. LOSSY (42703, 42704,
+#: 42501): the table may exist with sinks, so appends really are skipped.
+ABSENT_SCHEMA_SQLSTATES = frozenset({"42P01", "3F000"})
+LOSSY_SCHEMA_SQLSTATES = frozenset({"42703", "42704", "42501"})
+PERMANENT_SCHEMA_SQLSTATES = ABSENT_SCHEMA_SQLSTATES | LOSSY_SCHEMA_SQLSTATES
+
+
+def _sqlstate(exc: BaseException) -> str | None:
+    return getattr(exc, "sqlstate", None)
+
+
+def _is_permanent_schema_error(exc: BaseException) -> bool:
+    return _sqlstate(exc) in PERMANENT_SCHEMA_SQLSTATES
 
 
 def _first_staged_href(item: dict[str, Any]) -> str | None:
@@ -173,16 +208,25 @@ async def dispatch_once(
     # process sources; ledger rows keyed (sink, item) so a replace pair or a
     # repeated insert in one claim offers one row.
     sink_cache: dict[str, list[CubeSinkRef]] = {}
+    # A permanent cube-lookup failure is remembered for the rest of THIS claim
+    # only (never across claims, so it heals within one claim of the fix): the
+    # lookup then runs once per claim, not once per insert event. Events that
+    # skipped the cube part because of it are counted for one summary log.
+    cube_permanent: Exception | None = None
+    cube_skip_events = 0
     cube_entries: dict[tuple[str, str], LedgerEntry] = {}
     # Cube matching runs only with both hooks wired (tests may pass neither).
     cubes = cube_repo if enqueue_cube_appends is not None else None
 
     for event in events:
-        # Per-event isolation (ISSUES I-39): one poison event must never abort
+        # Per-event isolation (ISSUES I-39): one failing event must never abort
         # the batch — an uncaught raise here would leave the whole claim
-        # unprocessed and busy-loop on the offending row every tick. The
-        # poison event is logged loudly and drained with the batch (its
-        # delivery is skipped — dead-lettered by drain).
+        # unprocessed and busy-loop on the offending row every tick. Bad data
+        # (BAD_DATA_ERRORS) is logged at error level and drained; any other
+        # error is presumed temporary and the event is deferred for retry
+        # (#220), up to the retry cap. The event's contributions to the
+        # batch structures are staged in locals and merged only once nothing
+        # below can raise, so a deferred event leaves no partial work behind.
         try:
             # Deletions never propagate to destinations (ROADMAP §6.4), but
             # they DO mark asset_gc first (spec §7.3): an external proxy
@@ -292,40 +336,161 @@ async def dispatch_once(
                     },
                 )
                 continue
+            # Each part is computed in its own step into per-event locals; a
+            # failure is recorded in ``part_errors`` and does not stop the
+            # other parts. Nothing touches the claim's batches until the
+            # commit point below, so a deferred event leaves no partial work.
+            staged_process: list[ProcessMatch] = []
+            item_matches: list[Match] = []
+            staged_cube: dict[tuple[str, str], LedgerEntry] = {}
+            part_errors: dict[str, Exception] = {}
+            # Parts that computed fully (only those that applied to this
+            # event are listed), and a PERMANENT cube failure (skipped at
+            # once, never deferred; see _is_permanent_schema_error).
+            ran_parts: list[str] = []
+            cube_skipped: Exception | None = None
             # Phase 9 §6: the same landing item may also trigger processes.
             # This runs BEFORE delivery matching and independently of it — a
             # collection can have process sources and no delivery
             # associations, or both, and neither should gate the other.
             if enqueue_process_runs is not None:
-                if event.collection_id not in source_cache:
-                    source_cache[event.collection_id] = (
-                        await repo.list_process_sources(event.collection_id)
+                try:
+                    if event.collection_id not in source_cache:
+                        source_cache[event.collection_id] = (
+                            await repo.list_process_sources(event.collection_id)
+                        )
+                    staged_process = match_process_sources(
+                        item, source_cache[event.collection_id]
                     )
-                for pm in match_process_sources(item, source_cache[event.collection_id]):
-                    batch = process_batches.setdefault(
-                        pm.source_id,
-                        {
-                            "source_id": pm.source_id,
-                            "process_id": pm.process_id,
-                            "items": [],
+                    ran_parts.append("process runs")
+                except Exception as exc:
+                    part_errors["process runs"] = exc
+
+            try:
+                if event.collection_id not in assoc_cache:
+                    assoc_cache[event.collection_id] = (
+                        await repo.list_deliver_associations(event.collection_id)
+                    )
+                item_matches = match_item(item, assoc_cache[event.collection_id])
+                ran_parts.append("deliveries")
+            except Exception as exc:
+                part_errors["deliveries"] = exc
+            occurred = event.occurred_at.isoformat() if event.occurred_at else None
+            # Z-3 (spec §5.2): only an INSERT feeds a cube; update and delete
+            # never do (ADR 0022). A failed sink lookup is NEVER cached (a
+            # cached empty list would silently skip the cube for every insert
+            # in this claim). A TEMPORARY failure (pool timeout, failover) is
+            # recorded like any other part failure, so the event defers and
+            # retries. A PERMANENT one (the cube tables or schema are missing
+            # or unusable: pipeline newer than the DB, plan decision 7) must
+            # not stall deliveries: the cube part is skipped at once and the
+            # event's other parts dispatch on this handling. That event's
+            # cube append is DROPPED (durable capture: #252); the next event
+            # checks again, so it heals when the tables appear.
+            if cubes is not None and event.op == "insert":
+                try:
+                    if cube_permanent is not None:
+                        # Known unusable for this claim: no query, no new log.
+                        raise cube_permanent
+                    if event.collection_id not in sink_cache:
+                        sink_cache[event.collection_id] = (
+                            await cubes.enabled_sinks_for_source(event.collection_id)
+                        )
+                    sinks = sink_cache[event.collection_id]
+                    if sinks:
+                        when = _cube_item_datetime(item)
+                        for sink in sinks:
+                            staged_cube.setdefault(
+                                (sink.id, event.item_id),
+                                LedgerEntry(
+                                    cube_sink_id=sink.id,
+                                    item_id=event.item_id,
+                                    item_datetime=when
+                                    or event.occurred_at
+                                    or dt.datetime.now(dt.UTC),
+                                    status="pending" if when is not None else "skipped",
+                                    reason=None if when is not None else REASON_NO_DATETIME,
+                                ),
+                            )
+                    ran_parts.append("cube appends")
+                except Exception as exc:
+                    staged_cube = {}
+                    if _is_permanent_schema_error(exc):
+                        cube_skipped = exc
+                        cube_permanent = exc
+                    else:
+                        part_errors["cube appends"] = exc
+            if part_errors:
+                ident = {
+                    "event_id": event.id,
+                    "collection_id": event.collection_id,
+                    "item_id": event.item_id,
+                    "event_op": event.op,
+                    "dispatch_attempts": event.dispatch_attempts,
+                }
+                if event.dispatch_attempts < MAX_VISIBILITY_ATTEMPTS:
+                    # Defer the WHOLE event; none of its parts is merged, so
+                    # the retry enqueues each exactly once.
+                    deferred.add(event.id)
+                    for part, exc in part_errors.items():
+                        logger.warning(
+                            "dispatch: error handling event, deferring for retry",
+                            exc_info=exc,
+                            extra={
+                                **ident,
+                                "failed_part": part,
+                                "failed_parts": sorted(part_errors),
+                            },
+                        )
+                    continue
+                # Final handling (the cap allows MAX_VISIBILITY_ATTEMPTS
+                # retries, so this is handling number MAX + 1): drain, but
+                # still dispatch every part that was fully computed. One
+                # record per failed part so each traceback is kept.
+                for part, exc in part_errors.items():
+                    DISPATCH_DROPPED_PARTS.labels(
+                        part=part.replace(" ", "_"), reason="final_handling"
+                    ).inc()
+                    logger.error(
+                        "dispatch: error at the final handling of an event,"
+                        " draining it; the failed parts are dropped, the rest"
+                        " still dispatch",
+                        exc_info=exc,
+                        extra={
+                            **ident,
+                            "failed_part": part,
+                            "dropped_parts": sorted(part_errors),
+                            "dispatched_parts": sorted(ran_parts),
                         },
                     )
-                    # GOES spec §3: the run needs the collection (to look the
-                    # document up) and the op (surfaced in the manifest).
-                    batch["items"].append(
-                        {
-                            "item_id": pm.item_id,
-                            "collection_id": event.collection_id,
-                            "op": event.op,
-                        }
-                    )
-
-            if event.collection_id not in assoc_cache:
-                assoc_cache[event.collection_id] = await repo.list_deliver_associations(
-                    event.collection_id
+            if cube_skipped is not None:
+                # Permanent: counted only for an event that commits (not per
+                # deferred handling). The one log per claim is after the loop.
+                cube_skip_events += 1
+                if _sqlstate(cube_skipped) in LOSSY_SCHEMA_SQLSTATES:
+                    DISPATCH_DROPPED_PARTS.labels(
+                        part="cube_appends", reason="permanent"
+                    ).inc()
+            # Commit point: nothing below can raise. Merge this event's
+            # successfully computed parts into the claim's batches.
+            for pm in staged_process:
+                batch = process_batches.setdefault(
+                    pm.source_id,
+                    {
+                        "source_id": pm.source_id,
+                        "process_id": pm.process_id,
+                        "items": [],
+                    },
                 )
-            occurred = event.occurred_at.isoformat() if event.occurred_at else None
-            item_matches = match_item(item, assoc_cache[event.collection_id])
+                # GOES spec §3: the run needs the collection (to look the
+                # document up) and the op (surfaced in the manifest).
+                batch["items"].append(
+                    {
+                        "item_id": pm.item_id,
+                        "collection_id": event.collection_id,
+                        "op": event.op,
+                    }
+                )
             for m in item_matches:
                 batch = batches.setdefault(
                     m.association_id,
@@ -339,55 +504,69 @@ async def dispatch_once(
                     }
                 )
             matches.extend(item_matches)
-            # Z-3 (spec §5.2): only an INSERT feeds a cube; update and delete
-            # never do (ADR 0022). Its own try: a lookup failure must not
-            # mislabel the event as dead-lettered when its deliveries and
-            # process runs are already batched. The event still drains and
-            # this step is missing from the cube (decision 7 in the plan).
-            if cubes is not None and event.op == "insert":
-                if event.collection_id not in sink_cache:
-                    try:
-                        sink_cache[event.collection_id] = (
-                            await cubes.enabled_sinks_for_source(event.collection_id)
-                        )
-                    except Exception:
-                        # Cached as "no sinks" for the rest of the claim: a
-                        # missing table costs one query and one traceback per
-                        # claim, not one per event.
-                        sink_cache[event.collection_id] = []
-                        logger.exception(
-                            "dispatch: cube sink lookup failed; this claim's items"
-                            " from the collection are not queued for their cubes",
-                            extra={
-                                "event_id": event.id,
-                                "collection_id": event.collection_id,
-                                "item_id": event.item_id,
-                            },
-                        )
-                sinks = sink_cache[event.collection_id]
-                if sinks:
-                    when = _cube_item_datetime(item)
-                    for sink in sinks:
-                        cube_entries.setdefault(
-                            (sink.id, event.item_id),
-                            LedgerEntry(
-                                cube_sink_id=sink.id,
-                                item_id=event.item_id,
-                                item_datetime=when
-                                or event.occurred_at
-                                or dt.datetime.now(dt.UTC),
-                                status="pending" if when is not None else "skipped",
-                                reason=None if when is not None else REASON_NO_DATETIME,
-                            ),
-                        )
-        except Exception:
+            for key, entry in staged_cube.items():
+                cube_entries.setdefault(key, entry)
+        except BAD_DATA_ERRORS:
+            # Retrying cannot fix the event's own data: drain it (nothing was
+            # merged into the batches) and say so loudly.
             logger.exception(
-                "dispatch: event dead-lettered (drained without dispatching)",
+                "dispatch: event has unusable data, draining without dispatching",
                 extra={
                     "event_id": event.id,
                     "collection_id": event.collection_id,
                     "item_id": event.item_id,
+                    "event_op": event.op,
+                    "dispatch_attempts": event.dispatch_attempts,
                 },
+            )
+        except Exception:
+            # Presumed temporary (pool timeout, failover) while loading the
+            # item: nothing was computed yet, so defer for retry under the
+            # same bounded budget as the I-38 / delete paths.
+            if event.dispatch_attempts < MAX_VISIBILITY_ATTEMPTS:
+                deferred.add(event.id)
+                logger.warning(
+                    "dispatch: unexpected error handling event, deferring for retry",
+                    exc_info=True,
+                    extra={
+                        "event_id": event.id,
+                        "collection_id": event.collection_id,
+                        "item_id": event.item_id,
+                        "event_op": event.op,
+                        "dispatch_attempts": event.dispatch_attempts,
+                    },
+                )
+            else:
+                logger.exception(
+                    "dispatch: unexpected error at the final handling (retry cap"
+                    " reached), draining event — its deliveries, process runs"
+                    " and cube appends are lost",
+                    extra={
+                        "event_id": event.id,
+                        "collection_id": event.collection_id,
+                        "item_id": event.item_id,
+                        "event_op": event.op,
+                        "dispatch_attempts": event.dispatch_attempts,
+                    },
+                )
+
+    if cube_skip_events and cube_permanent is not None:
+        state = _sqlstate(cube_permanent)
+        ident = {"sqlstate": state, "affected_events": cube_skip_events}
+        if state in LOSSY_SCHEMA_SQLSTATES:
+            logger.error(
+                "dispatch: cube sink lookup is unusable; the cube appends of"
+                " these insert events were skipped and are not captured"
+                " durably (#252); their other parts dispatched",
+                exc_info=cube_permanent,
+                extra=ident,
+            )
+        else:
+            # Table/schema absent: no sink can exist, so nothing was lost.
+            logger.warning(
+                "dispatch: cube tables not present (pipeline newer than the"
+                " DB?); no cube sinks checked for these insert events",
+                extra=ident,
             )
 
     # Enqueue-before-drain (both queues): a raise here leaves the whole claim
