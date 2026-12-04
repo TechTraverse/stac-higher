@@ -8,7 +8,8 @@
 # openapi2jsonschema.py (pinned, sha256-checked), deletes the v1beta1 schemas
 # (Kueue v0.20 no longer serves v1beta1, so a v1beta1 manifest must fail), and
 # runs kubeconform -strict. Built-in kinds (NetworkPolicy, the admission
-# policy, RBAC) validate against Kubernetes 1.34's own schemas. kubeconform
+# policy, RBAC) validate against Kubernetes' own schemas, for the chart's
+# floor (1.34) and the kind leg's current version (K-12). kubeconform
 # walks a directory recursively, so infra/kubernetes includes K-10's
 # postgres-admission/ variants (admission policy and Role). CEL inside the
 # admission policy cannot be checked statically: the kind leg is its test.
@@ -34,7 +35,9 @@ fi
 work=${1:-$(mktemp -d)}
 O2J_URL=https://raw.githubusercontent.com/yannh/kubeconform/v0.8.0/scripts/openapi2jsonschema.py
 O2J_SHA256=d145babfbb765004030764e1b4e518bfb7a4bd7f111691a08fa57983b81881f3
+# The floor and the current version (infra/kind/versions.env; K-12).
 KUBE_VERSION=1.34.0
+KUBE_VERSION_CURRENT=1.37.0
 
 if ! $schemas_only && ! command -v kubeconform >/dev/null 2>&1; then
   echo "check-kueue: kubeconform v0.8.0 is not on PATH (see this script's header)" >&2
@@ -77,7 +80,10 @@ if $schemas_only; then
   exit 0
 fi
 
-kubeconform -strict -summary -kubernetes-version "$KUBE_VERSION" \
-  -schema-location default \
-  -schema-location "$work/schemas/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json" \
-  infra/kueue/common infra/kueue/kind infra/kubernetes
+for version in "$KUBE_VERSION" "$KUBE_VERSION_CURRENT"; do
+  echo "== Kubernetes $version"
+  kubeconform -strict -summary -kubernetes-version "$version" \
+    -schema-location default \
+    -schema-location "$work/schemas/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json" \
+    infra/kueue/common infra/kueue/kind infra/kubernetes
+done

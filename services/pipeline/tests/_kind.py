@@ -49,7 +49,7 @@ from pipeline.process.kubernetes_manifests import KUEUE_JOB_UID_LABEL, POD_JOB_L
 
 ENABLED = os.environ.get("KIND_INTEGRATION") == "1"
 REQUIRED_ENV = ("PROCESS_K8S_API_URL", "PROCESS_K8S_TOKEN_FILE", "PROCESS_K8S_CA_FILE",
-                "KIND_ADMIN_KUBECONFIG", "KIND_RUNTIME_IMAGE")
+                "KIND_ADMIN_KUBECONFIG", "KIND_RUNTIME_IMAGE", "KIND_NODE_IMAGE")
 NAMESPACE = "stac-higher-runs"
 PIPELINE_NAMESPACE = "stac-higher"
 PIPELINE_SA = "stac-higher-pipeline"

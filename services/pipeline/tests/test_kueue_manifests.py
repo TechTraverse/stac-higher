@@ -463,21 +463,44 @@ def _minor(version: str) -> str:
     return match.group(1)
 
 
+def _shell_value(path: Path, name: str) -> str:
+    [value] = re.findall(rf"^{name}=(\S+)$", path.read_text(), re.MULTILINE)
+    return value.strip('"')
+
+
 def test_kind_runs_the_charts_kubernetes_minor():
     env = _env_file(KIND_DIR / "versions.env")
     assert set(env) == {"KIND_VERSION", "KIND_SHA256", "KIND_NODE_IMAGE",
-                        "KUBECTL_VERSION", "KUBECTL_SHA256"}
-    # kind's release notes: a node image MUST be pinned by digest.
-    image = re.fullmatch(r"kindest/node:v(\d+\.\d+)\.\d+@sha256:[0-9a-f]{64}",
-                         env["KIND_NODE_IMAGE"])
-    assert image, env["KIND_NODE_IMAGE"]
-    [helm_kube] = re.findall(r"^kube=(\S+)$", (REPO / "scripts" / "check-helm.sh").read_text(),
-                             re.MULTILINE)
-    assert image.group(1) == _minor(helm_kube) == _minor(env["KUBECTL_VERSION"])
+                        "KUBECTL_VERSION", "KUBECTL_SHA256", "KIND_NODE_IMAGE_CURRENT",
+                        "KUBECTL_VERSION_CURRENT", "KUBECTL_SHA256_CURRENT"}
+    check_helm = REPO / "scripts" / "check-helm.sh"
+    # K-12: the floor (the chart's) and a current version, each a node image
+    # pinned by digest (kind's release notes) and its kubectl at the same patch.
+    versions = {}
+    for suffix, helm_var in (("", "kube"), ("_CURRENT", "kube_current")):
+        image = re.fullmatch(r"kindest/node:(v(\d+\.\d+)\.\d+)@sha256:[0-9a-f]{64}",
+                             env[f"KIND_NODE_IMAGE{suffix}"])
+        assert image, env[f"KIND_NODE_IMAGE{suffix}"]
+        assert image.group(1) == env[f"KUBECTL_VERSION{suffix}"]
+        helm_kube = _shell_value(check_helm, helm_var)
+        assert image.group(2) == _minor(helm_kube)
+        versions[helm_var] = helm_kube
+    floor, current = (tuple(int(x) for x in _minor(versions[v]).split("."))
+                      for v in ("kube", "kube_current"))
+    assert current > floor
+    # The same two versions everywhere the chart and the Kueue objects are
+    # validated: scripts/check-kueue.sh and helm.yml's kubeconform.
+    check_kueue = REPO / "scripts" / "check-kueue.sh"
+    assert _shell_value(check_kueue, "KUBE_VERSION") == versions["kube"]
+    assert _shell_value(check_kueue, "KUBE_VERSION_CURRENT") == versions["kube_current"]
+    helm_yml = (REPO / ".github" / "workflows" / "helm.yml").read_text()
+    assert f"validate {versions['kube']} rendered/*.yaml" in helm_yml
+    assert f"validate {versions['kube_current']} rendered/kube-{versions['kube_current']}/*.yaml" \
+        in helm_yml
     # K6-R20: kindnet enforces NetworkPolicy from kind v0.24.0.
     major, minor = (int(x) for x in _minor(env["KIND_VERSION"]).split("."))
     assert (major, minor) >= (0, 24)
-    for key in ("KIND_SHA256", "KUBECTL_SHA256"):
+    for key in ("KIND_SHA256", "KUBECTL_SHA256", "KUBECTL_SHA256_CURRENT"):
         assert re.fullmatch(r"[0-9a-f]{64}", env[key]), key
     [cluster] = _load(KIND_DIR / "cluster.yaml")
     assert "image" not in json.dumps(cluster)  # the digest lives once

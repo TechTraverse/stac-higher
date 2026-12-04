@@ -102,10 +102,15 @@ def test_the_pipeline_identity_has_exactly_the_roles_rules():
 
 
 def test_the_cluster_runs_the_pinned_node_image():
-    """The Kueue pins are test_integration_kind_kueue.py's (K-10)."""
+    """The leg's own node image (K-12: the floor or the current Kubernetes
+    version, scripts/kind-up.sh writes which to kind.env) is one of the pins and
+    is what the API server runs. The Kueue pins are test_integration_kind_kueue.py's
+    (K-10)."""
     kind_pins = _kind.env_file(_kind.REPO / "infra" / "kind" / "versions.env")
+    image = os.environ["KIND_NODE_IMAGE"]
+    assert image in (kind_pins["KIND_NODE_IMAGE"], kind_pins["KIND_NODE_IMAGE_CURRENT"])
     server = json.loads(kubectl("version", "-o", "json").stdout)["serverVersion"]["gitVersion"]
-    assert kind_pins["KIND_NODE_IMAGE"].startswith(f"kindest/node:{server}@")
+    assert image.startswith(f"kindest/node:{server}@")
 
 
 def test_tls_rejects_an_untrusted_ca():

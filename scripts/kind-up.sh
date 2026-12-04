@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
 # Bring up the Kubernetes executor's kind cluster (K-6, plan K6-R2..R6, R19,
-# R25; K-10). Usage: scripts/kind-up.sh <out-dir> [kueue|postgres]
+# R25; K-10; K-12). Usage: scripts/kind-up.sh <out-dir> [kueue|postgres]
 # (run from the repo root; the admission mode defaults to kueue).
+# KIND_KUBERNETES=floor|current picks the node image from
+# infra/kind/versions.env (default floor: KIND_NODE_IMAGE; current:
+# KIND_NODE_IMAGE_CURRENT, K-12); kubectl should be the matching
+# KUBECTL_VERSION[_CURRENT] (a different one is reported, not refused).
 #
 # Creates kind cluster `stac-higher` (pinned node image) and applies K-5's
 # infra/kubernetes/ (namespace, run ServiceAccount, the pipeline's Role and
@@ -25,7 +29,7 @@
 #   pipeline.token     the pipeline ServiceAccount's bound token (the EXECUTOR)
 #   ca.crt             the cluster CA
 #   kind.env           what the kind test modules read (`set -a; . kind.env`):
-#                      the mode, and in postgres mode the chart's
+#                      the mode, the node image, and in postgres mode the chart's
 #                      PROCESS_K8S_SCAN_PLACEMENT and the caller's DATABASE_URL
 #                      (export it first: the postgres module's capacity test
 #                      needs a database with the app's migrations)
@@ -40,6 +44,11 @@ admission=${2:-kueue}
 case "$admission" in
   kueue | postgres) ;;
   *) echo "kind-up: the admission mode must be kueue or postgres, not '$admission'" >&2; exit 2 ;;
+esac
+kubernetes=${KIND_KUBERNETES:-floor}
+case "$kubernetes" in
+  floor | current) ;;
+  *) echo "kind-up: KIND_KUBERNETES must be floor or current, not '$kubernetes'" >&2; exit 2 ;;
 esac
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
@@ -56,6 +65,16 @@ CHART_VALUES=infra/helm/stac-higher/tests/values/kind-$admission.yaml
 source infra/kind/versions.env
 # shellcheck source=../infra/kueue/kueue.env
 source infra/kueue/kueue.env
+# K-12: the leg's Kubernetes version; the chart is rendered for the same one.
+if [ "$kubernetes" = current ]; then
+  node_image=$KIND_NODE_IMAGE_CURRENT
+  kubectl_version=$KUBECTL_VERSION_CURRENT
+else
+  node_image=$KIND_NODE_IMAGE
+  kubectl_version=$KUBECTL_VERSION
+fi
+kube_version=${node_image#kindest/node:v}
+kube_version=${kube_version%%@*}
 
 k() { kubectl --kubeconfig "$kc" "$@"; }
 step() { echo "== kind-up: $*"; }
@@ -68,8 +87,13 @@ sha256_check() { # <sha256> <file>
   fi
 }
 
-step "kind cluster $CLUSTER ($KIND_NODE_IMAGE)"
-kind create cluster --config infra/kind/cluster.yaml --image "$KIND_NODE_IMAGE" \
+client=$(kubectl version --client -o json 2>/dev/null \
+  | sed -n 's/.*"gitVersion": *"\([^"]*\)".*/\1/p' | head -n 1) || true
+[ "$client" = "$kubectl_version" ] \
+  || echo "kind-up: note: kubectl is ${client:-unknown}; the $kubernetes pin is $kubectl_version" >&2
+
+step "kind cluster $CLUSTER ($node_image)"
+kind create cluster --config infra/kind/cluster.yaml --image "$node_image" \
   --kubeconfig "$kc" --wait 180s
 
 if [ "$admission" = kueue ]; then
@@ -125,7 +149,7 @@ fi
 # API server refuses at create (a CEL compile error) fails here with its message.
 # K-10: in postgres mode from kind-postgres.yaml (no scan-without-placement branch).
 helm template stac-higher infra/helm/stac-higher --namespace "$PIPELINE_NS" \
-  --kube-version 1.34.0 \
+  --kube-version "$kube_version" \
   -f infra/helm/stac-higher/tests/values/base.yaml \
   -f "$CHART_VALUES" \
   --show-only templates/runs-placement-policy.yaml >"$out/placement-policy.yaml" \
@@ -141,7 +165,7 @@ else
   # this mode (the default family's), so the tests' executor runs as the
   # chart configures it and the placement policy above judges it.
   helm template stac-higher infra/helm/stac-higher --namespace "$PIPELINE_NS" \
-    --kube-version 1.34.0 \
+    --kube-version "$kube_version" \
     -f infra/helm/stac-higher/tests/values/base.yaml \
     -f "$CHART_VALUES" \
     --show-only templates/config-env.yaml >"$out/config-env.yaml" \
@@ -157,7 +181,7 @@ for doc in yaml.safe_load_all(open(sys.argv[1])):
   # bound on what the pipeline can run at once in this mode (the postgres kind
   # module reads it back and runs a pod past it).
   helm template stac-higher infra/helm/stac-higher --namespace "$PIPELINE_NS" \
-    --kube-version 1.34.0 \
+    --kube-version "$kube_version" \
     -f infra/helm/stac-higher/tests/values/base.yaml \
     -f "$CHART_VALUES" \
     --show-only templates/runs-quota.yaml >"$out/runs-quota.yaml" \
@@ -240,6 +264,7 @@ cat >"$out/kind.env" <<EOF
 KIND_INTEGRATION=1
 PROCESS_EXECUTOR=kubernetes
 PROCESS_K8S_ADMISSION=$admission
+KIND_NODE_IMAGE=$node_image
 PROCESS_K8S_API_URL=$url
 PROCESS_K8S_TOKEN_FILE=$out/pipeline.token
 PROCESS_K8S_CA_FILE=$out/ca.crt
@@ -258,9 +283,9 @@ if [ "$admission" = postgres ]; then
 fi
 
 if [ "$admission" = kueue ]; then
-  echo "kind-up: kind $KIND_VERSION, node $KIND_NODE_IMAGE, Kueue $KUEUE_VERSION, API $url"
+  echo "kind-up: kind $KIND_VERSION, node $node_image, Kueue $KUEUE_VERSION, API $url"
 else
-  echo "kind-up: kind $KIND_VERSION, node $KIND_NODE_IMAGE, no Kueue (postgres admission), API $url"
+  echo "kind-up: kind $KIND_VERSION, node $node_image, no Kueue (postgres admission), API $url"
 fi
 echo "kind-up: the run image is not loaded by this script. Locally:"
 echo "  docker buildx bake -f services/process-runtime/docker-bake.hcl runtime --set runtime.tags=$RUNTIME_IMAGE --load"

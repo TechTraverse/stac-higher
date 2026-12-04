@@ -1952,10 +1952,13 @@ executor against a real API server, kubelet, Kueue and CNI, but not:
   shape is admitted by a server dry run).
 - **A real `410 Gone`** on a watch (the fake owns it; K6-R13).
 - **Production `waitForPodsReady` timing** (kind uses 30 s; K-9 measures).
-- **Kubernetes newer than 1.34** (one node image; a matrix is a one-line
-  addition).
+- **Kubernetes versions other than the two pinned** (K-12): the legs
+  run the floor, 1.34.11, and 1.37.0, the newest image kind v0.33.0
+  publishes (`infra/kind/versions.env`). Not 1.35 or 1.36, not a later 1.37
+  patch, and not a newer minor until kind publishes its image and the pins
+  move by hand.
 - Tracked in: `.github/workflows/kind.yml`; R-8 (#144), R-11, K-8 (#16), K-9.
-- Found in: K-6 (2026-11-26).
+- Found in: K-6 (2026-11-26); the version line amended in K-12.
 
 ### I-186 · Kueue's webhooks couple workloads in every namespace to Kueue 🟡
 Kueue v0.20.8's release manifests register 36 of their 43 admission
