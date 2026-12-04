@@ -428,6 +428,27 @@ def test_the_scan_placement_parser_takes_only_placement_keys():
     assert parse_scan_placement("{}") == KubernetesBackend()
 
 
+def test_a_scan_placement_may_use_any_taint_key_operator_and_effect():
+    """K-11 (#271): the default family may name a node pool the chart does not
+    own; its placement reaches the pipeline verbatim (keys outside
+    stac-higher.io, Exists without a value, every effect)."""
+    from pipeline.process.hardware import parse_scan_placement
+
+    tolerations = [
+        {"key": "example.com/spot", "operator": "Exists", "effect": "NoExecute"},
+        {"key": "example.com/soft", "operator": "Equal", "value": "yes",
+         "effect": "PreferNoSchedule"},
+    ]
+    placement = parse_scan_placement(json.dumps({
+        "node_selector": {"example.com/pool": "shared"},
+        "tolerations": tolerations,
+        "runtime_class": None,
+    }))
+    assert dict(placement.node_selector) == {"example.com/pool": "shared"}
+    assert placement.tolerations == tuple(tolerations)
+    assert placement.runtime_class is None
+
+
 @pytest.mark.parametrize(
     "bad",
     [

@@ -14,7 +14,7 @@ import {
   stripChartMetadata,
 } from "../../../../infra/helm/stac-higher/tests/render.mjs";
 import { hardwareProfileSetSchema } from "@/lib/processes/hardware";
-import { GPU_FAMILY, GPU_PROFILE } from "./runs-fixtures";
+import { GPU_FAMILY, GPU_PROFILE, shared } from "./runs-fixtures";
 
 type Doc = any;
 type Opts = Parameters<typeof renderChart>[0];
@@ -337,7 +337,8 @@ describe.skipIf(!helmReady())("the placement policy (addendum A-R3)", () => {
   });
 
   it("the allowed literal is homogeneous: every map value is dyn(...) (review C1)", () => {
-    for (const values of [{}, gpuValues(), KIND_VALUES]) {
+    // K-11: an explicit family's placement (an Exists toleration without a value among them) goes through the same literal.
+    for (const values of [{}, gpuValues(), KIND_VALUES, shared(), shared({}, "postgres")]) {
       const expr: string = placementVar(render(values), "allowed");
       const entry = /\{"nodeSelector": dyn\(\{[^()]*\}\), "runtimeClassName": dyn\("[^"()]*"\), "tolerations": dyn\(\[[^()]*\]\)\}/g;
       expect(expr.startsWith("[") && expr.endsWith("]")).toBe(true);

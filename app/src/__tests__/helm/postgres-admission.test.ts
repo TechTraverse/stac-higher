@@ -377,6 +377,7 @@ describe.skipIf(!helmReady())("postgres admission: the runs namespace's Resource
     ["cluster-owned", scenario("cluster-owned")],
     ["gpu-family", scenario("gpu-family")],
     ["nodes-external", scenario("nodes-external")],
+    ["existing-pool", scenario("existing-pool")],
   ];
   const STD = EKS_CPU.profiles.find((p: any) => p.id === "standard");
 

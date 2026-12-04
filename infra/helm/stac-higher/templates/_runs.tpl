@@ -4,7 +4,11 @@ ResourceFlavor, the ClusterQueue's quota, every runs NodePool and the backend.ku
 profile (plan docs/superpowers/plans/2026-11-26-r8-chart-process-runs.md, R8-R5). K-10 (#270): with
 processRuns.admission: postgres, Postgres (the pipeline's claim) admits runs instead of Kueue: no Kueue object is
 rendered, the admission policies and the Role are K-10's variants, and every profile carries a capacity (plan
-docs/superpowers/plans/2026-12-04-k10-postgres-admission.md, D1-D6).
+docs/superpowers/plans/2026-12-04-k10-postgres-admission.md, D1-D6). K-11 (#271): a family may name a node pool
+the chart does not own (families.<name>.placement: a node selector and tolerations, used verbatim instead of the
+derived label and taint); the same family block still drives its profiles, its ResourceFlavor, the placement
+policy, the scan placement and the ResourceQuota (plan docs/superpowers/plans/2026-12-04-k11-existing-node-pools.md,
+D1-D9).
 */}}
 
 {{/* The runs taint and node label (fixed names, R-8 plan Global Constraints). */}}
@@ -100,6 +104,22 @@ and nodePool (validateRuns refuses them stated beside it, plan D2).
 {{- range $t := .extraTaints -}}
 {{- $e := dict "key" $t.key "effect" $t.effect -}}
 {{- if $t.value -}}
+{{- $_ := set $e "value" $t.value -}}
+{{- end -}}
+{{- $out = append $out $e -}}
+{{- end -}}
+{{- toJson $out -}}
+{{- end -}}
+
+{{/*
+K-11 (plan D5): an explicit family's tolerations as ResourceFlavor nodeTaints: {key, effect}, plus value when the
+toleration is Equal with a non-empty value. (list of tolerations) -> JSON array
+*/}}
+{{- define "stac-higher.runsTolerationTaints" -}}
+{{- $out := list -}}
+{{- range $t := . -}}
+{{- $e := dict "key" $t.key "effect" $t.effect -}}
+{{- if and (eq ($t.operator | default "Equal") "Equal") $t.value -}}
 {{- $_ := set $e "value" $t.value -}}
 {{- end -}}
 {{- $out = append $out $e -}}

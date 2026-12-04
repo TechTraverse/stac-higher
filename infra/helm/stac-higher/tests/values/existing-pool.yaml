@@ -1,0 +1,21 @@
+# K-11 (#271): the first deployment's shape. Runs share a node pool the chart does not own (its own label and
+# taints, here example.com keys), admitted by Postgres: no NodePool (nodes.enabled: false), cpu-default off and a
+# family with placement as the default, which states its capacity. scripts/check-helm.sh renders it as scenario
+# existing-pool; existing-pools.test.ts reads it (it must equal runs-fixtures.ts' shared() in postgres mode) and
+# postgres-admission.test.ts checks its ResourceQuota.
+processRuns:
+  admission: postgres
+  defaultFamily: shared
+  nodes:
+    enabled: false
+  families:
+    cpu-default:
+      enabled: false
+    shared:
+      placement:
+        nodeSelector: { example.com/pool: shared }
+        tolerations:
+          - { key: example.com/pool, operator: Equal, value: shared, effect: NoSchedule }
+          - { key: example.com/spot, operator: Exists, effect: NoExecute }
+      quota: { cpu: 8, memoryGi: 32, gpus: 0 }
+      capacity: 2
