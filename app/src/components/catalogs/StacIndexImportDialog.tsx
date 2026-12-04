@@ -19,6 +19,7 @@ import {
   DialogFooter,
 } from "@/components/ui/dialog";
 import { isLoginRequired, STACINDEX_SIGN_IN_MESSAGE } from "@/lib/stac-api/client";
+import { createLoginRequiredError } from "@/lib/stac-api/login-required";
 import { $catalogs, addCatalog } from "@/stores/catalogStore";
 import { toast } from "sonner";
 
@@ -45,7 +46,8 @@ async function fetchStacIndexApis(): Promise<StacIndexEntry[]> {
     },
   });
   if (!res.ok) {
-    if (isLoginRequired(res)) throw new Error(STACINDEX_SIGN_IN_MESSAGE);
+    // Typed, so the default query retry skips it and the message shows at once.
+    if (isLoginRequired(res)) throw createLoginRequiredError(STACINDEX_SIGN_IN_MESSAGE);
     throw new Error(`StacIndex fetch failed: ${res.status} ${res.statusText}`);
   }
   const data = (await res.json()) as StacIndexEntry[];
