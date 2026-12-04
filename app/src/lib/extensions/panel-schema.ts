@@ -13,8 +13,19 @@ export interface PanelSchemaInfo {
   defaults: Record<string, unknown>;
 }
 
+const cache = new WeakMap<object, PanelSchemaInfo>();
+
+/** Memoised per prepared schema: computing the defaults runs ajv. */
 export function panelSchemaInfo(prepared: PreparedExtensionSchema | undefined): PanelSchemaInfo | undefined {
   if (!prepared?.schema) return undefined;
+  const hit = cache.get(prepared);
+  if (hit) return hit;
+  const info = computeInfo(prepared);
+  cache.set(prepared, info);
+  return info;
+}
+
+function computeInfo(prepared: PreparedExtensionSchema): PanelSchemaInfo {
   const props = (prepared.schema as { properties?: Record<string, unknown> }).properties ?? {};
   let defaults: Record<string, unknown> = {};
   try {

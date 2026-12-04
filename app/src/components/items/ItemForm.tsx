@@ -22,6 +22,7 @@ import {
   isExtensionProperty,
   reconcileExtensions,
   localInputToUtc,
+  claimSchemaKeys,
   mergeItemEdit,
   panelProperties,
   type PanelSchema,
@@ -57,6 +58,8 @@ export function formToStacItem(
     schema?: (url: string) => PanelSchema | undefined;
     /** The properties the item already stored (none for a new item). */
     stored?: Record<string, unknown>;
+    /** The keys a panel was seeded with (it only owns those, see `panelProperties`). */
+    seeded?: (url: string) => Set<string> | undefined;
   } = {},
 ): StacItem {
   const assets: Record<string, { href: string; type?: string; title?: string; description?: string; roles?: string[] }> = {};
@@ -90,6 +93,7 @@ export function formToStacItem(
         registry: opts.registry,
         schema: opts.schema?.(url),
         stored: opts.stored,
+        seeded: opts.seeded?.(url),
       }));
     }
   });
@@ -243,6 +247,45 @@ function ItemFormInner({ collectionId, existingItem }: ItemFormInnerProps) {
     },
     schema: schemaOf,
     stored: existingItem?.properties,
+    seeded: (url: string) => seededRef.current[url] ?? new Set<string>(),
+  };
+
+  // The keys each panel was seeded with: a panel owns (and may overwrite) only
+  // those, so a schema default it shows for anything else never beats the
+  // item's stored value.
+  const seededRef = useRef<Record<string, Set<string>>>(
+    Object.fromEntries(
+      Object.entries(
+        (existingItem ? stacItemToForm(existingItem).extension_properties : {}) ?? {},
+      ).map(([url, props]) => [url, new Set(Object.keys(props ?? {}))]),
+    ),
+  );
+  const recordSeeds = (
+    before: Record<string, Record<string, unknown>>,
+    after: Record<string, Record<string, unknown>>,
+  ) => {
+    for (const url of Object.keys(after)) {
+      if (!(url in before)) seededRef.current[url] = new Set(Object.keys(after[url] ?? {}));
+    }
+    for (const url of Object.keys(seededRef.current)) {
+      if (!(url in after)) delete seededRef.current[url];
+    }
+  };
+
+  /** A panel's schema loaded: it now owns every key the schema defines. */
+  const claimFor = (url: string) => {
+    const info = schemaOf(url);
+    if (!info) return;
+    const next = claimSchemaKeys({
+      url,
+      schema: info,
+      properties: getValues("properties") ?? [],
+      extensionProperties: getValues("extension_properties") ?? {},
+    });
+    if (!next.claimed.length) return;
+    seededRef.current[url] = new Set([...(seededRef.current[url] ?? []), ...next.claimed]);
+    properties.replace(next.properties);
+    setValue("extension_properties", next.extensionProperties);
   };
 
   /** Re-home properties for a new extension list (see `reconcileExtensions`). */
@@ -256,6 +299,7 @@ function ItemFormInner({ collectionId, existingItem }: ItemFormInnerProps) {
       schema: schemaOf,
       stored: existingItem?.properties,
     });
+    recordSeeds(getValues("extension_properties") ?? {}, next.extensionProperties);
     setValue("stac_extensions", urls);
     properties.replace(next.properties);
     setValue("extension_properties", next.extensionProperties);
@@ -601,6 +645,7 @@ function ItemFormInner({ collectionId, existingItem }: ItemFormInnerProps) {
                 schemaUrls={watchAll.stac_extensions ?? []}
                 value={watchAll.extension_properties ?? {}}
                 onChange={(data) => setValue("extension_properties", data)}
+                onSchema={claimFor}
               />
             )}
 

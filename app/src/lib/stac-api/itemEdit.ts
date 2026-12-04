@@ -116,6 +116,10 @@ const ITEM_LEVEL_KEYS = new Set([
   "links",
   "assets",
   "collection",
+  // The form's own inputs and the preserved time range.
+  "datetime",
+  "start_datetime",
+  "end_datetime",
 ]);
 
 /**
@@ -128,6 +132,21 @@ export function isBlank(value: unknown): boolean {
   if (Array.isArray(value)) return value.every(isBlank);
   if (typeof value === "object") return Object.values(value).every(isBlank);
   return false;
+}
+
+/** The value with blank members removed at every depth (`undefined` if all blank). */
+export function pruneBlank(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    const kept = value.map(pruneBlank).filter((v) => v !== undefined);
+    return kept.length ? kept : undefined;
+  }
+  if (value && typeof value === "object") {
+    const kept = Object.entries(value)
+      .map(([k, v]) => [k, pruneBlank(v)] as const)
+      .filter(([, v]) => v !== undefined);
+    return kept.length ? Object.fromEntries(kept) : undefined;
+  }
+  return value === null ? undefined : value;
 }
 
 /** What the form knows about a loaded extension schema (see `panel-schema.ts`). */
@@ -159,7 +178,14 @@ export function panelProperties(
     registry = [],
     schema,
     stored,
-  }: { registry?: RegistryEntry[]; schema?: PanelSchema; stored?: Record<string, unknown> } = {},
+    seeded,
+  }: {
+    registry?: RegistryEntry[];
+    schema?: PanelSchema;
+    stored?: Record<string, unknown>;
+    /** The keys the panel was seeded with (when known): it only owns those. */
+    seeded?: Set<string>;
+  } = {},
 ): Record<string, unknown> {
   const prefix = extensionPrefix(url, registry);
   const schemaKeys = new Set(schema?.keys ?? []);
@@ -173,15 +199,56 @@ export function panelProperties(
   for (const [key, value] of Object.entries(panel)) {
     if (!allowed(key)) continue;
     if (stored && key in stored) {
-      // Blank over blank is not an edit: keep the stored form (`[]`, not `[{}]`).
-      out[key] = isBlank(value) && isBlank(stored[key]) ? stored[key] : value;
+      // A key the item stores but the panel was never seeded with is not the
+      // panel's to write: what it shows is a schema default, not the item.
+      if (seeded && !seeded.has(key)) continue;
+      // Untouched (equal once blank members are pruned): the stored value as
+      // is, not RJSF's `[null, null]`-padded copy. Edited: the pruned value.
+      const pruned = pruneBlank(value);
+      if (sameJson(pruned, pruneBlank(stored[key]))) out[key] = stored[key];
+      else if (pruned !== undefined) out[key] = pruned;
       continue;
     }
-    if (isBlank(value)) continue;
-    if (schema && key in schema.defaults && sameJson(value, schema.defaults[key])) continue;
-    out[key] = value;
+    const pruned = pruneBlank(value);
+    if (pruned === undefined) continue;
+    if (schema && key in schema.defaults && sameJson(pruned, pruneBlank(schema.defaults[key]))) continue;
+    out[key] = pruned;
   }
   return out;
+}
+
+/**
+ * Once an extension's schema is loaded its panel owns every key the schema
+ * defines (not just its `<prefix>:*` ones): move those keys' rows out of the
+ * generic list into the panel, so each property has exactly one editor and the
+ * panel shows the stored value rather than a default. Returns the claimed keys.
+ */
+export function claimSchemaKeys({
+  url,
+  schema,
+  properties,
+  extensionProperties,
+}: {
+  url: string;
+  schema: PanelSchema;
+  properties: ListEntry[];
+  extensionProperties: Record<string, Record<string, unknown>>;
+}): {
+  properties: ListEntry[];
+  extensionProperties: Record<string, Record<string, unknown>>;
+  claimed: string[];
+} {
+  const eligible = new Set(schema.keys.filter((k) => !ITEM_LEVEL_KEYS.has(k)));
+  const panel = { ...(extensionProperties[url] ?? {}) };
+  const claimed: string[] = [];
+  const rest = properties.filter((row) => {
+    if (!eligible.has(row.key)) return true;
+    panel[row.key] = decodePropertyValue(row.value);
+    claimed.push(row.key);
+    return false;
+  });
+  if (!claimed.length) return { properties, extensionProperties, claimed };
+  return { properties: rest, extensionProperties: { ...extensionProperties, [url]: panel }, claimed };
 }
 
 /** Whether any of the item's extensions claims this property key. */
