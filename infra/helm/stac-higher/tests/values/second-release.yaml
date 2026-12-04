@@ -1,0 +1,5 @@
+# R-12: a second release in its own namespace (scripts/check-helm.sh installs it as release "second" in namespace
+# "second"): its runs namespace, cluster-scoped objects and Kueue names derive from the namespace (second-runs...).
+# Scenarios second-release (with gpu-family.yaml, kueue mode) and second-release-postgres (with existing-pool.yaml).
+identity:
+  namespace: second

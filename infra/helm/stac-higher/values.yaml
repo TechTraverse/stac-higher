@@ -110,9 +110,9 @@ demoDestination:
   credentialsSecretArn: "" # R-5 (when on): consumed by R-10
 
 # The process-runs plane (R-8): the runs namespace and its objects, Kueue's objects, the runs NodeClass and
-# NodePools. One release per cluster: these names are fixed (README "Process runs").
+# NodePools. Names outside the release namespace derive from it (README "Several releases in one cluster").
 processRuns:
-  namespace: stac-higher-runs # K-5: -> PROCESS_K8S_NAMESPACE (pipeline); must differ from the release namespace
+  namespace: "" # "" -> <release namespace>-runs (stac-higher-runs in namespace stac-higher); K-5: -> PROCESS_K8S_NAMESPACE (pipeline); must differ from the release namespace
   createNamespace: true # render the Namespace (Pod Security restricted); false: the cluster team creates it with those labels
   networkMax: isolated # -> PROCESS_NETWORK_MAX (shared ConfigMap: app + pipeline)
   credentialGraceSeconds: 300 # -> PROCESS_CREDENTIAL_GRACE_SECONDS (shared ConfigMap: app + pipeline)
@@ -161,7 +161,7 @@ processRuns:
     terminationGracePeriodHours: 25 # >= 25 (24 h maximum run + Job slack); expireAfterHours + this <= 504
     nodeClass:
       create: true # false: the NodePools use nodeClass.name, which then owns podPidsLimit and networkPolicy
-      name: stac-higher-runs
+      name: "" # "" -> <release namespace>-runs (stac-higher-runs in namespace stac-higher)
       role: "" # REQUIRED with create: IAM role name of the runs nodes (needs an EKS access entry)
       subnetSelectorTerms: [] # REQUIRED with create
       securityGroupSelectorTerms: [] # REQUIRED with create

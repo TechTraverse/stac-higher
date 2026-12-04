@@ -521,7 +521,7 @@ webhooks:
 
 
 def test_the_narrowing_rewrites_only_selectors_of_webhook_configurations():
-    text, seen = _narrower().narrow(SAMPLE, DEFAULT_PROCESS_K8S_NAMESPACE)
+    text, seen = _narrower().narrow(SAMPLE, [DEFAULT_PROCESS_K8S_NAMESPACE])
     assert seen == {"mpod.kb.io": "narrowed", "mworkload.kb.io": "kueue-only"}
     assert "# a comment that must survive" in text  # other documents verbatim
     [_config, hooks] = [d for d in yaml.safe_load_all(text) if d]
@@ -534,7 +534,56 @@ def test_the_narrowing_rewrites_only_selectors_of_webhook_configurations():
 def test_the_narrowing_refuses_an_unscoped_webhook_on_another_api():
     unscoped = SAMPLE.replace("kueue.x-k8s.io", "apps")
     with pytest.raises(SystemExit, match=r"mworkload\.kb\.io has no namespaceSelector"):
-        _narrower().narrow(unscoped, DEFAULT_PROCESS_K8S_NAMESPACE)
+        _narrower().narrow(unscoped, [DEFAULT_PROCESS_K8S_NAMESPACE])
+
+
+def test_the_narrowing_covers_every_runs_namespace():
+    """R-12: one Kueue, several kueue-mode releases: every narrowed webhook
+    selects each release's runs namespace (sorted, deduplicated)."""
+    text, seen = _narrower().narrow(SAMPLE, ["second-runs", "stac-higher-runs", "second-runs"])
+    assert seen == {"mpod.kb.io": "narrowed", "mworkload.kb.io": "kueue-only"}
+    [_config, hooks] = [d for d in yaml.safe_load_all(text) if d]
+    by_name = {h["name"]: h for h in hooks["webhooks"]}
+    assert by_name["mpod.kb.io"]["namespaceSelector"] == {"matchExpressions": [{
+        "key": "kubernetes.io/metadata.name", "operator": "In",
+        "values": ["second-runs", "stac-higher-runs"],
+    }]}
+    assert "namespaceSelector" not in by_name["mworkload.kb.io"]
+    assert "&id" not in text  # each webhook its own selector, never a YAML alias
+
+
+def test_the_narrowing_refuses_a_bad_namespace():
+    with pytest.raises(SystemExit, match="'Bad_NS'"):
+        _narrower().narrow(SAMPLE, ["stac-higher-runs", "Bad_NS"])
+    with pytest.raises(SystemExit, match="no runs namespace"):
+        _narrower().narrow(SAMPLE, [])
+    with pytest.raises(TypeError):
+        _narrower().narrow(SAMPLE, "stac-higher-runs")
+
+
+def test_the_narrowing_cli_takes_one_namespace_per_release(tmp_path, capsys):
+    manifests = tmp_path / "manifests.yaml"
+    manifests.write_text(SAMPLE)
+    narrower = _narrower()
+
+    def selector_of(out):
+        hooks = [d for d in yaml.safe_load_all(out.read_text()) if d][1]["webhooks"]
+        return {h["name"]: h for h in hooks}["mpod.kb.io"]["namespaceSelector"]
+
+    two = tmp_path / "two.yaml"
+    assert narrower.main(["x", str(manifests), str(two),
+                          "--namespace", "stac-higher-runs", "--namespace", "second-runs"]) == 0
+    assert selector_of(two) == {"matchExpressions": [{
+        "key": "kubernetes.io/metadata.name", "operator": "In",
+        "values": ["second-runs", "stac-higher-runs"],
+    }]}
+    assert "second-runs, stac-higher-runs" in capsys.readouterr().out
+    default = tmp_path / "default.yaml"
+    assert narrower.main(["x", str(manifests), str(default)]) == 0
+    assert selector_of(default) == {
+        "matchLabels": {"kubernetes.io/metadata.name": DEFAULT_PROCESS_K8S_NAMESPACE}}
+    with pytest.raises(SystemExit, match="'Bad_NS'"):
+        narrower.main(["x", str(manifests), str(tmp_path / "bad.yaml"), "--namespace", "Bad_NS"])
 
 
 def test_the_webhook_list_is_well_formed():

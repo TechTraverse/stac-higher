@@ -11,7 +11,7 @@ apiVersion: v1
 kind: ResourceQuota
 metadata:
   name: stac-higher-runs
-  namespace: {{ .Values.processRuns.namespace }}
+  namespace: {{ include "stac-higher.runsNamespace" . }}
   labels:
     {{- include "stac-higher.labels" (dict "root" . "component" "process-runs") | nindent 4 }}
 spec:

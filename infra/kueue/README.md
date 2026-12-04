@@ -41,9 +41,13 @@ capacity.
 
 1. Kueue: `manifests.yaml` for `KUEUE_VERSION`, checked against
    `KUEUE_MANIFESTS_SHA256`, passed through `scripts/kueue-narrow-webhooks.py`
-   (every Kueue webhook then matches only the runs namespace; it refuses a
+   (every Kueue webhook then matches only the runs namespaces; it refuses a
    release whose webhooks differ from `webhooks.txt`), and applied with
-   `kubectl apply --server-side`.
+   `kubectl apply --server-side`. Kueue is one per cluster: give
+   `--namespace` once per kueue-mode stac-higher release, its runs namespace
+   (`<release namespace>-runs` by default; `stac-higher-runs`, the default
+   when none is given, for the release in namespace `stac-higher`). Adding a
+   release means running this step again with every runs namespace (R-12).
 2. Its configuration: ConfigMap `kueue-manager-config` in `kueue-system`,
    key `controller_manager_config.yaml` = `config/production.yaml`, then
    `kubectl -n kueue-system rollout restart deploy/kueue-controller-manager`.
@@ -103,7 +107,13 @@ intent (`docs/ISSUES.md` I-184).
 
 Helm cannot read files outside the chart, so R-8 renders: `common/` as
 templates with only the namespace and the two identities parameterised, and
-a drift test that the default render equals these files object for object;
+a drift test that the default render equals these files object for object.
+`common/` carries the names of the release in namespace `stac-higher`; for a
+release in any other namespace the chart substitutes its own (R-12): the
+policy and binding names (`<namespace>-runs-…`), the priority classes and
+the `[priority-class]` rule's list (`<namespace>-runs-interactive`,
+`<namespace>-runs-triggered`) and the LocalQueue's ClusterQueue
+(`<namespace>-runs-process-runs`), with a drift test that maps them back;
 ResourceFlavors and the ClusterQueue from values (quota = NodePool limits),
 with a drift test that kind-equivalent values reproduce `kind/`. Kueue
 itself is a cluster prerequisite pinned by `kueue.env` and
@@ -119,7 +129,7 @@ As released, Kueue's framework webhooks (pods, Deployments, StatefulSets,
 Jobs and more; failurePolicy `Fail`) match every namespace but
 `kube-system` and `kueue-system`, even for disabled integrations, so a Kueue
 outage would stop pod, Deployment and StatefulSet creation cluster-wide.
-Step 1 narrows them to the runs namespace (`docs/ISSUES.md` I-186);
+Step 1 narrows them to the runs namespaces (`docs/ISSUES.md` I-186);
 `webhooks.txt` lists each webhook and its treatment, and a bump that changes
 the list fails `scripts/check-kueue.sh` until it is reviewed.
 

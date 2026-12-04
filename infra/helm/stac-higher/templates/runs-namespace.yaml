@@ -5,7 +5,7 @@ helm.sh/resource-policy: keep: uninstall deletes the namespace with every run Jo
 apiVersion: v1
 kind: Namespace
 metadata:
-  name: {{ .Values.processRuns.namespace }}
+  name: {{ include "stac-higher.runsNamespace" . }}
   labels:
     {{- include "stac-higher.labels" (dict "root" . "component" "process-runs") | nindent 4 }}
     pod-security.kubernetes.io/enforce: restricted

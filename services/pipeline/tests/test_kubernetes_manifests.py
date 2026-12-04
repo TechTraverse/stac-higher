@@ -315,6 +315,50 @@ def test_isolation_problem():
     assert km.isolation_problem({"spec": None}, "ns")
 
 
+def test_isolation_problem_names_the_configured_policy():
+    """R-12: the problem names the policy the executor was configured to read."""
+    other = km.isolation_problem(None, "ns", "other-deny")
+    assert "'other-deny'" in other and km.DEFAULT_DENY_POLICY not in other
+    assert f"{km.DEFAULT_DENY_POLICY!r}" in km.isolation_problem(None, "ns")
+
+
+CUSTOM_CLASSES = {"interactive": "x-runs-interactive", "triggered": "x-runs-triggered"}
+
+
+def test_the_priority_label_names_the_configured_class():
+    """R-12: a run's logical priority maps to its release's WorkloadPriorityClass;
+    a scan's (triggered) too."""
+    assert dict(km.DEFAULT_PRIORITY_CLASSES) == {"interactive": "interactive",
+                                                 "triggered": "triggered"}
+    ctx = dataclasses.replace(CTX, priority_classes=CUSTOM_CLASSES)
+    interactive = km.build_job(_spec(priority="interactive"), name=NAME, ctx=ctx,
+                               pull_secret=None)
+    triggered = km.build_job(_spec(priority="triggered"), name=NAME, ctx=ctx, pull_secret=None)
+    scan = km.build_job(
+        _spec(kind="image_scan", run_id=SCAN, process_id="img-1", profile=None,
+              image="stac-higher-image-scanner:local", priority="interactive"),
+        name=km.job_name("image_scan", SCAN, "ffffff"), ctx=ctx, pull_secret=None,
+    )
+    assert [j["metadata"]["labels"][km.PRIORITY_LABEL] for j in (interactive, triggered, scan)] == [
+        "x-runs-interactive", "x-runs-triggered", "x-runs-triggered",
+    ]
+
+
+def test_an_unknown_priority_passes_through_for_the_policy_to_refuse():
+    """R-12: a priority outside the mapping is labelled as given, so the
+    admission policy's [priority-class] refuses the Job and the run dies naming
+    it (the kind case test_a_run_with_an_unknown_priority_dies_rather_than_requeues),
+    instead of build_job raising before submit."""
+    for classes in (km.DEFAULT_PRIORITY_CLASSES, CUSTOM_CLASSES):
+        ctx = dataclasses.replace(CTX, priority_classes=classes)
+        job = km.build_job(_spec(priority="urgent"), name=NAME, ctx=ctx, pull_secret=None)
+        assert job["metadata"]["labels"][km.PRIORITY_LABEL] == "urgent"
+    # Postgres mode: no Kueue label at all, whatever the mapping.
+    pg = dataclasses.replace(ctx, admission="postgres")
+    assert km.PRIORITY_LABEL not in km.build_job(
+        _spec(), name=NAME, ctx=pg, pull_secret=None)["metadata"]["labels"]
+
+
 def test_a_scan_job():
     spec = _spec(kind="image_scan", run_id=SCAN, process_id="img-1", profile=None,
                  image="stac-higher-image-scanner:local", priority="interactive")
