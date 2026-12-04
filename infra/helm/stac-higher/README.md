@@ -722,7 +722,10 @@ two ways, never both:
   optional `value` and an `effect` (`NoSchedule`, `PreferNoSchedule` or
   `NoExecute`); never `tolerationSeconds`, which the placement policy
   refuses and which would evict a run mid-flight on a `NoExecute` taint.
-  `tolerations` may be empty for an untainted pool.
+  `tolerations` may be empty for an untainted pool. The selector must name
+  the pool: a selector on a label every node carries (such as
+  `kubernetes.io/os: linux`) with no tolerations places run code on any
+  untainted node in the cluster.
 
 The render refuses: a family with `placement` that also states
 `dedicatedNodes`, `extraTaints` or `nodePool` (`enabled`, `gpuResource`,
