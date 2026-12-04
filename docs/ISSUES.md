@@ -853,7 +853,7 @@ the app sends a write through it any more, but the capability is there for
 anything that can reach the route same-origin (`Sec-Fetch-Site: cross-site` is
 rejected and `PROXY_AUTH_TOKEN` can lock it down; `safeFetch` blocks
 private/loopback targets, re-checks every redirect hop, and recognises the
-hex-form IPv4-mapped and the reserved ranges, #212). Narrowing it is an
+hex-form IPv4-mapped and the IANA special-purpose ranges, #212). Narrowing it is an
 `/api/*` change and needs the `/search` carve-out above.
 
 **Still anonymous (#212):** the proxy does not require a login. External-catalog
@@ -865,6 +865,11 @@ API). `safeFetch` also checks the address it resolved, then lets `fetch`
 resolve the name again, so DNS rebinding is not closed (pinning the connect
 address needs an undici dispatcher, a new dependency). `POST
 /api/extensions/preview` and `/resolve-schema` do require a login (401).
+Ranges knowingly left open: `2001::/23` outside the blocked parts (a few
+globally reachable anycast assignments live there, so it is not blocked whole),
+`5f00::/16` (SRv6 SIDs), and the IPv4-mapped form `::ffff:a.b.c.d` is judged by
+its embedded IPv4 address rather than blocked whole. Special-purpose lists
+change; this one is not auto-updated.
 
 ---
 

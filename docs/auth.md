@@ -221,10 +221,14 @@ The permission guard (`src/lib/authz/guard.ts`, called from
 - **Login-only utilities**: `POST /api/extensions/preview` and
   `/api/extensions/resolve-schema` fetch a caller-supplied URL server-side, so
   they answer `401` to anonymous callers (any authenticated role is enough; the
-  guard does not gate them, the routes check `locals.auth`). `/api/proxy` stays
+  guard does not gate them, the routes check `locals.auth`). `resolve-schema`
+  is also called by the extension panels on the item and collection forms,
+  whose pages have no login gate: an anonymous visitor sees the panel's
+  error line "Sign in to load this extension's fields" instead of the fields. `/api/proxy` stays
   open for anonymous external-catalog browsing (see `docs/ISSUES.md`, I-159 and
-  the proxy entry). All three go through `safeFetch`, which refuses private,
-  loopback and reserved addresses and re-checks every redirect hop.
+  the proxy entry). All three go through `safeFetch`, which refuses private, loopback and
+  IANA special-purpose (not globally routable) addresses and re-checks every
+  redirect hop; only a few harmless headers survive a cross-origin redirect.
 - **Every gated mutation lands one `stac_higher.audit_log` row** (allowed or
   denied), as do OIDC login/logout. The table is append-only (DB triggers
   reject UPDATE/DELETE/TRUNCATE) and monthly-partitioned since migration 018

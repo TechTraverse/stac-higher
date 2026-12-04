@@ -134,3 +134,25 @@ describe("ExtensionFields — projection extension with remote GeoJSON $ref (I-6
     });
   });
 });
+
+describe("ExtensionFields — anonymous visitor (#212)", () => {
+  it("shows a sign-in error state, not a spinner or a crash, on 401", async () => {
+    // The query retries once, so answer 401 twice.
+    for (let i = 0; i < 2; i++) {
+      fetchMock.mockImplementationOnce(
+        async () =>
+          new Response(
+            JSON.stringify({ error: "Authentication required", code: "unauthenticated" }),
+            { status: 401 },
+          ),
+      );
+    }
+    renderPanel();
+    expect(await screen.findByText(
+        /Sign in to load this extension/i,
+        {},
+        { timeout: 4000 },
+      )).toBeDefined();
+    expect(screen.queryByText("Loading schema...")).toBeNull();
+  });
+});

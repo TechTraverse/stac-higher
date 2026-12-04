@@ -45,7 +45,9 @@ function getAllowList(): Set<string> {
 }
 
 const blocked = new BlockList();
-// IPv4 reserved / non-public space.
+// Ranges that are not globally routable unicast, from the IANA IPv4 and IPv6
+// special-purpose registries. Not exhaustive of every odd corner (see
+// docs/ISSUES.md for what is knowingly left open).
 for (const [net, prefix] of [
   ["0.0.0.0", 8],
   ["10.0.0.0", 8],
@@ -53,9 +55,13 @@ for (const [net, prefix] of [
   ["127.0.0.0", 8],
   ["169.254.0.0", 16], // link-local, cloud metadata
   ["172.16.0.0", 12],
-  ["192.0.0.0", 24],
+  ["192.0.0.0", 24], // IETF protocol assignments
+  ["192.0.2.0", 24], // documentation
+  ["192.88.99.0", 24], // deprecated 6to4 relay anycast
   ["192.168.0.0", 16],
   ["198.18.0.0", 15], // benchmarking
+  ["198.51.100.0", 24], // documentation
+  ["203.0.113.0", 24], // documentation
   ["224.0.0.0", 4], // multicast
   ["240.0.0.0", 4], // reserved + broadcast
 ] as const) {
@@ -64,7 +70,16 @@ for (const [net, prefix] of [
 // IPv6 reserved / non-public space.
 for (const [net, prefix] of [
   ["::", 96], // unspecified, loopback and IPv4-compatible `::a.b.c.d`
-  ["64:ff9b::", 96], // NAT64
+  ["::ffff:0:0:0", 96], // IPv4-translated (SIIT), embeds an IPv4 address
+  ["64:ff9b::", 96], // NAT64, embeds an IPv4 address
+  ["64:ff9b:1::", 48], // local-use NAT64
+  ["100::", 64], // discard-only
+  ["2001::", 32], // Teredo
+  ["2001:2::", 48], // benchmarking
+  ["2001:10::", 28], // deprecated ORCHID
+  ["2001:db8::", 32], // documentation
+  ["2002::", 16], // 6to4, embeds an IPv4 address
+  ["3fff::", 20], // documentation
   ["fc00::", 7], // unique local
   ["fe80::", 10], // link-local
   ["fec0::", 10], // deprecated site-local
@@ -180,13 +195,19 @@ function emitFetchLog(entry: FetchLogEntry): void {
 }
 
 const MAX_REDIRECTS = 5;
+const CROSS_ORIGIN_HEADERS = new Set([
+  "accept",
+  "accept-language",
+  "content-type",
+  "user-agent",
+]);
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
 /**
  * Issue the request with `redirect: "manual"` and follow Location headers
  * ourselves, so every hop passes the same host check as the first. Semantics
  * follow fetch: 303 (and 301/302 for POST) become a body-less GET; 307/308
- * replay method and body. Credentials are dropped when the origin changes.
+ * replay method and body. Only a safelist of harmless headers crosses an origin change.
  */
 async function fetchFollowingRedirects(
   first: URL,
@@ -241,10 +262,13 @@ async function fetchFollowingRedirects(
       body = undefined;
     }
     if (next.origin !== current.origin && headers) {
-      const h = new Headers(headers);
-      h.delete("authorization");
-      h.delete("cookie");
-      headers = h;
+      // Safelist, not blocklist: anything else (authorization, cookie,
+      // X-BFF-Auth, x-api-key, ...) may be a credential for the first origin.
+      const kept = new Headers();
+      for (const [name, value] of new Headers(headers)) {
+        if (CROSS_ORIGIN_HEADERS.has(name)) kept.set(name, value);
+      }
+      headers = kept;
     }
     current = next;
   }
@@ -255,7 +279,7 @@ export async function safeFetch(
   opts: SafeFetchOptions = {},
 ): Promise<SafeFetchResult> {
   const startedAt = Date.now();
-  const method = opts.method ?? "GET";
+  const method = (opts.method ?? "GET").toUpperCase();
   let host = "";
 
   try {
