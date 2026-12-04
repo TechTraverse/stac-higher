@@ -1,6 +1,7 @@
 """What one run is made of on Kubernetes, as pure functions (K-5, spec §6.1).
 
-A run is ONE Job (Kueue admits it; its pod runs the image) plus ONE Secret
+A run is ONE Job (Kueue admits it, or with ``PROCESS_K8S_ADMISSION=postgres``
+the claim already has, K-10; its pod runs the image) plus ONE Secret
 carrying the run's complete environment, owned by the Job; a private user
 image adds a pull Secret. Everything here is a function of the
 :class:`~pipeline.process.executor.RunSpec`, the profile's
@@ -33,6 +34,10 @@ security-relevant shape is pinned by plain dict assertions
   registry, never through the cache.
 - ``requests == limits`` for cpu, memory and the GPU resource: what Kueue
   counts is what the pod gets (Guaranteed QoS).
+- K-10: in ``postgres`` admission mode a Job carries no key in Kueue's
+  domain (the admission policy variant refuses one, ``[no-kueue-keys]``), and
+  an image scan, which has no profile, carries ``PROCESS_K8S_SCAN_PLACEMENT``
+  (in ``kueue`` mode the flavor injects it at admission, I-195).
 """
 
 from __future__ import annotations
@@ -114,6 +119,10 @@ class JobContext:
     default_queue: str
     run_service_account: str
     registry_mirrors: Mapping[str, str]
+    #: K-10: ``PROCESS_K8S_ADMISSION``; ``postgres`` builds Jobs Kueue never sees.
+    admission: str = "kueue"
+    #: K-10 (plan D3): a profile-less Job's placement in ``postgres`` mode.
+    scan_placement: KubernetesBackend | None = None
 
 
 def job_name(kind: str, run_id: str, suffix: str) -> str:
@@ -210,8 +219,15 @@ def isolation_problem(policy: dict | None, namespace: str) -> str | None:
     return None
 
 
-def _block(spec: RunSpec) -> KubernetesBackend:
-    return kubernetes_backend(spec.profile) if spec.profile is not None else KubernetesBackend()
+def _block(spec: RunSpec, ctx: JobContext) -> KubernetesBackend:
+    """The profile's block; a profile-less spec (an image scan) gets the scan
+    placement in ``postgres`` mode (K-10) and nothing in ``kueue`` mode, where
+    the ResourceFlavor places it at admission (I-195)."""
+    if spec.profile is not None:
+        return kubernetes_backend(spec.profile)
+    if ctx.admission == "postgres" and ctx.scan_placement is not None:
+        return ctx.scan_placement
+    return KubernetesBackend()
 
 
 def _resources(spec: RunSpec, block: KubernetesBackend) -> dict[str, str]:
@@ -244,7 +260,7 @@ def build_job(spec: RunSpec, *, name: str, ctx: JobContext, pull_secret: str | N
     """The run's Job. Raises :class:`HardwareUnavailable` when the profile
     cannot carry the GPU count. Assumes a valid spec (``submit`` refuses an
     unpinned user image first)."""
-    block = _block(spec)
+    block = _block(spec, ctx)
     resources = _resources(spec, block)
     labels = run_labels(spec)
     priority = SCAN_PRIORITY if spec.kind == "image_scan" else spec.priority
@@ -306,17 +322,18 @@ def build_job(spec: RunSpec, *, name: str, ctx: JobContext, pull_secret: str | N
         pod["runtimeClassName"] = block.runtime_class
     if pull_secret:
         pod["imagePullSecrets"] = [{"name": pull_secret}]
+    # K-10: Kueue's two labels only where Kueue admits the Job.
+    kueue_labels = {} if ctx.admission == "postgres" else {
+        QUEUE_LABEL: block.queue or ctx.default_queue,
+        PRIORITY_LABEL: priority,
+    }
     return {
         "apiVersion": "batch/v1",
         "kind": "Job",
         "metadata": {
             "name": name,
             "namespace": ctx.namespace,
-            "labels": {
-                **labels,
-                QUEUE_LABEL: block.queue or ctx.default_queue,
-                PRIORITY_LABEL: priority,
-            },
+            "labels": {**labels, **kueue_labels},
         },
         "spec": {
             # The platform owns retry (outcome_transition), never the Job.

@@ -76,6 +76,17 @@
      stay upstream). Same rule as stac-higher.mirrorRef: global.imageRegistry
      wins for ghcr.io; empty prefixes are dropped (the pipeline refuses one). */ -}}
 {{- $_ := set $pipe "PROCESS_K8S_NAMESPACE" $v.processRuns.namespace -}}
+{{- /* K-10: with processRuns.admission: postgres the pipeline's claim admits runs (validateRuns refuses a
+     pipeline.env that contradicts it), and image scans carry the default family's placement themselves (plan
+     D3): its derived node_selector, tolerations and runtime_class. Kueue mode sets neither (the pipeline's
+     default is kueue). */ -}}
+{{- if eq $v.processRuns.admission "postgres" -}}
+{{- $_ := set $pipe "PROCESS_K8S_ADMISSION" "postgres" -}}
+{{- include "stac-higher.runsCheckDefaultFamily" . -}}
+{{- $def := $v.processRuns.defaultFamily -}}
+{{- $b := include "stac-higher.runsBackendBlock" (dict "root" . "name" $def "family" (get (include "stac-higher.runsFamilies" . | fromJson) $def)) | fromJson -}}
+{{- $_ := set $pipe "PROCESS_K8S_SCAN_PLACEMENT" (dict "node_selector" $b.node_selector "tolerations" $b.tolerations "runtime_class" $b.runtime_class | toJson) -}}
+{{- end -}}
 {{- $mirrors := dict -}}
 {{- range $host, $prefix := ($v.registry.mirrorPrefixes | default dict) -}}
 {{- if $prefix -}}

@@ -1,14 +1,20 @@
 {{- /* R-8: the cluster-scoped Kueue objects and the runs namespace's admission policies (processRuns.clusterObjects).
 WorkloadPriorityClasses and K-6's three admission policies come from infra/kueue/common (addendum A-R2); the
 ResourceFlavors and the ClusterQueue come from processRuns.families (R8-R5, R8-R6, R8-R10). The placement policy
-is runs-placement-policy.yaml (its own file, so the kind leg can render exactly it). */ -}}
+is runs-placement-policy.yaml (its own file, so the kind leg can render exactly it). K-10: with
+processRuns.admission: postgres this file renders only the admission policies, from K-10's variant
+(infra/kubernetes/postgres-admission/admission-policy.yaml, plan D4): no Kueue object at all. */ -}}
 {{- if .Values.processRuns.clusterObjects }}
+{{- $pg := eq .Values.processRuns.admission "postgres" -}}
 {{- $ns := .Values.processRuns.namespace -}}
 {{- $fams := include "stac-higher.runsFamilies" . | fromJson -}}
 {{- $order := include "stac-higher.runsFamiliesOrdered" . | fromJsonArray -}}
 {{- $labels := include "stac-higher.labels" (dict "root" . "component" "process-runs") | fromYaml -}}
+{{- if not $pg }}
 {{ include "stac-higher.runsCommonFile" (dict "root" . "file" "workloadpriorityclasses.yaml") }}
-{{ include "stac-higher.runsCommonFile" (dict "root" . "file" "admission-policy.yaml") }}
+{{- end }}
+{{ include "stac-higher.runsCommonFile" (dict "root" . "file" "admission-policy.yaml" "dir" (ternary "kubernetes/postgres-admission" "kueue/common" $pg)) }}
+{{- if not $pg }}
 {{- /* One ResourceFlavor per enabled family (R8-R6): a dedicated family's flavor carries its node label and
 TOLERATES the runs taint (Kueue injects both on admission, so a profile-less image scan lands on runs nodes); only
 extraTaints (GPU) are nodeTaints, which a workload must tolerate itself. */ -}}
@@ -70,4 +76,5 @@ spec:
               nominalQuota: {{ ternary (int $q.gpus) 0 (eq (get $fams $name).gpuResource $r) | toString | quote }}
             {{- end }}
         {{- end }}
+{{- end }}
 {{- end }}

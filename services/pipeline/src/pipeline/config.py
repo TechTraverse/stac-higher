@@ -79,7 +79,14 @@ S3 in cloud; distinct from per-connection endpoints):
   ``PROCESS_K8S_TOKEN_FILE``, ``PROCESS_K8S_CA_FILE``,
   ``PROCESS_K8S_RUN_SERVICE_ACCOUNT``, ``PROCESS_K8S_DEFAULT_QUEUE`` and
   ``PROCESS_K8S_REGISTRY_MIRRORS`` (a JSON object, registry host -> mirror
-  prefix) configure the Kubernetes executor.
+  prefix) configure the Kubernetes executor. ``PROCESS_K8S_ADMISSION`` (K-10)
+  -- ``kueue`` (default: Kueue admits each Job) or ``postgres`` (the claim
+  admits runs against each profile's ``backend.kubernetes.capacity`` and Jobs
+  carry no Kueue label); any other value fails startup.
+  ``PROCESS_K8S_SCAN_PLACEMENT`` (K-10, postgres mode only; set in kueue mode
+  it fails startup) -- a JSON object with the ``node_selector``,
+  ``tolerations`` and ``runtime_class`` keys of ``backend.kubernetes``: the
+  placement of an image scan's Job, which has no profile.
 """
 
 from __future__ import annotations
@@ -90,7 +97,10 @@ import re
 import urllib.parse
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import NamedTuple
+from typing import TYPE_CHECKING, Literal, NamedTuple
+
+if TYPE_CHECKING:
+    from pipeline.process.hardware import KubernetesBackend
 
 DEFAULT_DATABASE_URL = "postgresql://username:password@localhost:5433/postgis"
 DEFAULT_HEALTH_PORT = 8083
@@ -242,6 +252,10 @@ DEFAULT_PROCESS_K8S_CA_FILE = "/var/run/secrets/kubernetes.io/serviceaccount/ca.
 DEFAULT_PROCESS_K8S_RUN_SERVICE_ACCOUNT = "stac-higher-run"
 #: K-5: the Kueue LocalQueue a run goes to when its profile names none.
 DEFAULT_PROCESS_K8S_DEFAULT_QUEUE = "process-runs"
+#: K-10: who admits Kubernetes runs (``PROCESS_K8S_ADMISSION``): Kueue's
+#: quota, or the claim against each profile's ``backend.kubernetes.capacity``.
+PROCESS_K8S_ADMISSIONS = ("kueue", "postgres")
+DEFAULT_PROCESS_K8S_ADMISSION = "kueue"
 #: K-5: plain http:// to the API server only to these hosts (the unit tests'
 #: fake API server; never a real cluster).
 _LOOPBACK_HOSTS = ("127.0.0.1", "::1", "localhost")
@@ -370,7 +384,33 @@ def _k8s_settings(env: Mapping[str, str]) -> dict[str, object]:
         "process_k8s_registry_mirrors": _parse_registry_mirrors(
             env.get("PROCESS_K8S_REGISTRY_MIRRORS")
         ),
+        **_k8s_admission_settings(env),
     }
+
+
+def _k8s_admission_settings(env: Mapping[str, str]) -> dict[str, object]:
+    """K-10: ``PROCESS_K8S_ADMISSION`` and ``PROCESS_K8S_SCAN_PLACEMENT``.
+    The mode is exact (no case folding or trimming: a value the chart did not
+    write is a mistake); unset or empty is ``kueue``. A scan placement in
+    kueue mode fails startup: there the flavor places scans (I-195)."""
+    raw = env.get("PROCESS_K8S_ADMISSION")
+    admission = raw or DEFAULT_PROCESS_K8S_ADMISSION
+    if admission not in PROCESS_K8S_ADMISSIONS:
+        raise ValueError(
+            f"PROCESS_K8S_ADMISSION must be one of {PROCESS_K8S_ADMISSIONS}, got {raw!r}"
+        )
+    placement_raw = (env.get("PROCESS_K8S_SCAN_PLACEMENT") or "").strip()
+    placement = None
+    if placement_raw:
+        if admission != "postgres":
+            raise ValueError(
+                "PROCESS_K8S_SCAN_PLACEMENT applies only with PROCESS_K8S_ADMISSION=postgres "
+                f"(it is {admission!r}): with Kueue the ResourceFlavor places image scans"
+            )
+        from pipeline.process.hardware import parse_scan_placement
+
+        placement = parse_scan_placement(placement_raw)
+    return {"process_k8s_admission": admission, "process_k8s_scan_placement": placement}
 
 
 def _parse_k8s_api_url(env: Mapping[str, str]) -> str | None:
@@ -645,6 +685,10 @@ class Settings:
     #: every image a run Job pulls. A plain dict: the frozen dataclass is
     #: never hashed.
     process_k8s_registry_mirrors: Mapping[str, str] = field(default_factory=dict)
+    #: K-10: see PROCESS_K8S_ADMISSIONS.
+    process_k8s_admission: Literal["kueue", "postgres"] = DEFAULT_PROCESS_K8S_ADMISSION
+    #: K-10 (plan D3): an image scan's placement in postgres mode; None = none.
+    process_k8s_scan_placement: KubernetesBackend | None = None
     #: C-2 image scanner (spec §6, §11) -- see the DEFAULT_IMAGE_SCANNER_* constants.
     image_scanner_image: str = DEFAULT_IMAGE_SCANNER_IMAGE
     process_scanner_network: str = DEFAULT_PROCESS_SCANNER_NETWORK

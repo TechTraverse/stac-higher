@@ -2,7 +2,13 @@ import pytest
 
 # K-5: the Kubernetes executor tests' fake API server, token file, clock and
 # executor (a module's own fixture of the same name takes precedence).
-from _kube_executor_fixtures import clock, executor, fake, token_file  # noqa: F401
+from _kube_executor_fixtures import (  # noqa: F401
+    clock,
+    executor,
+    fake,
+    pg_executor,
+    token_file,
+)
 
 
 @pytest.fixture(autouse=True)

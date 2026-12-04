@@ -7,10 +7,18 @@
 # runs on the runner AS THE PIPELINE'S SERVICEACCOUNT (the admin kubeconfig is
 # the harness's only), and fails if anything skipped.
 #
+# K-10 (issue #270): the kind job is a matrix over the admission mode
+# (PROCESS_K8S_ADMISSION). `kueue` is the leg above. `postgres` installs no
+# Kueue, applies infra/kubernetes/postgres-admission/ instead of
+# infra/kueue/, and runs a pgstac service with the app's migrations so its
+# module can drive claim -> executor -> Reconciler; it runs the shared
+# executor module and test_integration_kind_postgres.py.
+#
 # NOT a required check: path-filtered (a skipped path-filtered workflow
 # reports nothing), plus a weekly run that catches upstream drift (K6-R14).
-# On failure: the `kind-diagnostics` artifact (never Secrets); always: the
-# `kind-evidence` artifact (JUnit XML and the recordings, observations.jsonl).
+# On failure: the `kind-diagnostics-<mode>` artifact (never Secrets); always:
+# the `kind-evidence-<mode>` artifact (JUnit XML and the recordings,
+# observations.jsonl).
 name: Kind
 
 on:
@@ -26,6 +34,7 @@ on:
       - services/pipeline/src/pipeline/metrics.py
       - services/pipeline/src/pipeline/images/**
       - services/pipeline/src/pipeline/process/**
+      - services/pipeline/src/pipeline/jobs/**
       - services/pipeline/tests/conftest.py
       - services/pipeline/tests/_kube_executor_fixtures.py
       - services/pipeline/tests/_admission_rules.py
@@ -39,6 +48,11 @@ on:
       - services/process-runtime/docker-bake.hcl
       - scripts/kind-up.sh
       - scripts/kind-diagnostics.sh
+      # K-10: the postgres leg applies the app's migrations (npm run db:migrate:
+      # scripts/apply-app-migrations.ts; the migrations live in app/src/lib/db/migrate.ts)
+      - scripts/apply-app-migrations.ts
+      - app/src/lib/db/**
+      - package-lock.json
       # R-8: kind-up.sh renders the chart's placement policy from these
       - infra/helm/stac-higher/Chart.yaml
       - infra/helm/stac-higher/values.yaml
@@ -47,6 +61,7 @@ on:
       - infra/helm/stac-higher/files/**
       - infra/helm/stac-higher/tests/values/base.yaml
       - infra/helm/stac-higher/tests/values/kind-kueue.yaml
+      - infra/helm/stac-higher/tests/values/kind-postgres.yaml
       - scripts/check-kueue.sh
       - scripts/kueue-narrow-webhooks.py
       - .github/scripts/kind-junit-gate.py
@@ -62,6 +77,7 @@ on:
       - services/pipeline/src/pipeline/metrics.py
       - services/pipeline/src/pipeline/images/**
       - services/pipeline/src/pipeline/process/**
+      - services/pipeline/src/pipeline/jobs/**
       - services/pipeline/tests/conftest.py
       - services/pipeline/tests/_kube_executor_fixtures.py
       - services/pipeline/tests/_admission_rules.py
@@ -75,6 +91,11 @@ on:
       - services/process-runtime/docker-bake.hcl
       - scripts/kind-up.sh
       - scripts/kind-diagnostics.sh
+      # K-10: the postgres leg applies the app's migrations (npm run db:migrate:
+      # scripts/apply-app-migrations.ts; the migrations live in app/src/lib/db/migrate.ts)
+      - scripts/apply-app-migrations.ts
+      - app/src/lib/db/**
+      - package-lock.json
       # R-8: kind-up.sh renders the chart's placement policy from these
       - infra/helm/stac-higher/Chart.yaml
       - infra/helm/stac-higher/values.yaml
@@ -83,6 +104,7 @@ on:
       - infra/helm/stac-higher/files/**
       - infra/helm/stac-higher/tests/values/base.yaml
       - infra/helm/stac-higher/tests/values/kind-kueue.yaml
+      - infra/helm/stac-higher/tests/values/kind-postgres.yaml
       - scripts/check-kueue.sh
       - scripts/kueue-narrow-webhooks.py
       - .github/scripts/kind-junit-gate.py
@@ -117,13 +139,46 @@ jobs:
         run: scripts/check-kueue.sh "$RUNNER_TEMP/check-kueue"
 
   kind:
-    name: Kubernetes executor · kind + Kueue
+    name: Kubernetes executor · kind · ${{ matrix.admission }} admission
     needs: [static]
     # Pinned like the e2e job (K6-R2): kind v0.33.0 on the ubuntu-latest
     # image is unverified, and the runner must not change the cluster under
     # the gate. Unpin when a weekly run on it is green.
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    strategy:
+      # One mode's failure must not hide the other's result.
+      fail-fast: false
+      matrix:
+        include:
+          # K6-R16: min_tests is the number of tests the leg's two modules
+          # collect; raise it with every test added (a parametrized case
+          # counts once per case).
+          - admission: kueue
+            modules: tests/test_integration_kind_executor.py tests/test_integration_kind_kueue.py
+            min_tests: "80"
+          - admission: postgres
+            modules: tests/test_integration_kind_executor.py tests/test_integration_kind_postgres.py
+            min_tests: "68"
+    # K-10: the postgres leg's database, exactly as ci.yml's pipeline job runs
+    # it; an empty image starts no service, so the kueue leg has none.
+    services:
+      pgstac:
+        image: ${{ matrix.admission == 'postgres' && 'ghcr.io/stac-utils/pgstac:v0.9.11@sha256:26d5c20c650736a65793ab61cb2e7113ecef0c036ec8c2d6c6838c7aa14e131d' || '' }}
+        env:
+          POSTGRES_USER: username
+          POSTGRES_PASSWORD: password
+          POSTGRES_DB: postgis
+          PGUSER: username
+          PGPASSWORD: password
+          PGDATABASE: postgis
+        ports:
+          - 5433:5432
+        options: >-
+          --health-cmd "pg_isready -U username -d postgis"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 30
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v10.0.1
@@ -133,6 +188,21 @@ jobs:
       - name: Install the pipeline
         working-directory: services/pipeline
         run: uv sync --frozen --extra dev
+      # K-10, postgres leg only: the app's stac_higher schema on the pgstac
+      # service, as ci.yml's pipeline job applies it (ADR 0001).
+      - uses: actions/setup-node@v7
+        if: matrix.admission == 'postgres'
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install node deps (repo root — single lockfile)
+        if: matrix.admission == 'postgres'
+        run: npm ci
+      - name: Apply the app's stac_higher schema
+        if: matrix.admission == 'postgres'
+        env:
+          DATABASE_URL: postgresql://username:password@localhost:5433/postgis
+        run: npm run db:migrate
       - uses: docker/setup-buildx-action@v4
       # K6-R5: the real platform runtime, from its own context (the
       # repo-root .dockerignore is not involved), reading the layer cache
@@ -161,23 +231,28 @@ jobs:
           curl -sSfL -o kubectl "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl"
           echo "${KUBECTL_SHA256}  kubectl" | sha256sum -c -
           sudo install kind kubectl /usr/local/bin/
-      - name: Create the cluster, install Kueue, apply RBAC, queues and policies
-        run: scripts/kind-up.sh "$RUNNER_TEMP/kind"
+      - name: Create the cluster, apply RBAC and policies (and Kueue in its mode)
+        env:
+          # kind-up.sh writes it to kind.env in postgres mode only.
+          DATABASE_URL: ${{ matrix.admission == 'postgres' && 'postgresql://username:password@localhost:5433/postgis' || '' }}
+        run: scripts/kind-up.sh "$RUNNER_TEMP/kind" "${{ matrix.admission }}"
       - name: Load the run image onto the node
         run: kind load docker-image stac-higher-process-runtime:kind --name stac-higher
       - name: Integration tests (as the pipeline ServiceAccount)
         timeout-minutes: 25
         working-directory: services/pipeline
         env:
-          # K6-R16: the number of tests the two kind modules collect; raise it
-          # with every test added (a parametrized case counts once per case).
-          KIND_MIN_TESTS: "76"
+          # K6-R16: the number of tests the leg's two kind modules collect
+          # (the matrix's min_tests).
+          KIND_MIN_TESTS: ${{ matrix.min_tests }}
+          KIND_MODULES: ${{ matrix.modules }}
           # K6-R16: test functions allowed to xfail (comma-separated); empty.
           KIND_ALLOWED_XFAIL: ""
         run: |
           set +e -uo pipefail  # the shell is -e by default: collect both results
           set -a; source "$RUNNER_TEMP/kind/kind.env"; set +a
-          uv run pytest tests/test_integration_kind_executor.py tests/test_integration_kind_kueue.py \
+          # shellcheck disable=SC2086 # two module paths, split on purpose
+          uv run pytest $KIND_MODULES \
             -v -rA -p no:cacheprovider --junitxml="$RUNNER_TEMP/kind/junit.xml"
           tests=$?
           python3 -I "$GITHUB_WORKSPACE/.github/scripts/kind-junit-gate.py" \
@@ -194,7 +269,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: kind-evidence
+          name: kind-evidence-${{ matrix.admission }}
           path: ${{ runner.temp }}/kind-evidence
           if-no-files-found: ignore
           retention-days: 14
@@ -205,7 +280,7 @@ jobs:
         if: failure() || cancelled()
         uses: actions/upload-artifact@v7
         with:
-          name: kind-diagnostics
+          name: kind-diagnostics-${{ matrix.admission }}
           path: ${{ runner.temp }}/kind-diagnostics
           if-no-files-found: ignore
           retention-days: 7

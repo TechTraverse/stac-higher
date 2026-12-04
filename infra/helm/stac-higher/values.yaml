@@ -117,12 +117,16 @@ processRuns:
   networkMax: isolated # -> PROCESS_NETWORK_MAX (shared ConfigMap: app + pipeline)
   credentialGraceSeconds: 300 # -> PROCESS_CREDENTIAL_GRACE_SECONDS (shared ConfigMap: app + pipeline)
   extractMaxRunning: 4 # K-4: integer >= 1 -> PROCESS_EXTRACT_MAX_RUNNING (pipeline): exempt extractor runs admitted at once
+  admission: kueue # kueue | postgres -> PROCESS_K8S_ADMISSION (pipeline); postgres: no Kueue objects, capacity from the family quota (README "Process runs")
   clusterObjects: true # cluster-scoped objects: WorkloadPriorityClasses, admission policies, ResourceFlavors, ClusterQueue, NodeClass/NodePools
   defaultFamily: cpu-default # family of every CPU profile not in profileFamilies, and of image scans
   profileFamilies: {} # hardware-profile id -> family name; required for every GPU profile
   # One family = one ResourceFlavor, its ClusterQueue quota, one NodePool and the backend.kubernetes block of every
   # profile mapped to it (derived; README "Process runs"). Keys left out of a new family default to cpu-default's
   # shape except quota and nodePool.requirements, which it must state. Turn a family off with enabled: false.
+  # admission: postgres only: a family may also state capacity (integer >= 1), how many runs of each of its
+  # profiles the pipeline admits at once; left out, it is derived from quota (README "Process runs"). In kueue mode
+  # capacity is refused (Kueue's quota admits runs, so it would be ignored).
   families:
     cpu-default:
       enabled: true

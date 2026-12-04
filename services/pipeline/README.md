@@ -88,6 +88,8 @@ backend lands in Phase 8 as a second implementation of the same ABC.
 | `PROCESS_K8S_RUN_SERVICE_ACCOUNT` | `stac-higher-run` | The token-less ServiceAccount run pods run as (`infra/kubernetes/`). |
 | `PROCESS_K8S_DEFAULT_QUEUE` | `process-runs` | The Kueue LocalQueue for a run whose profile names none, and for image scans. |
 | `PROCESS_K8S_REGISTRY_MIRRORS` | _(unset — no mirrors)_ | JSON object, registry host → pull-through mirror prefix (`{"ghcr.io": "<ecr>/ghcr"}`). Applied to platform images (runtime, stactools, scanner) at Job creation, path and digest kept; never to a user's own image. Helm fills it from `registry.mirrorPrefixes` / `global.imageRegistry`. |
+| `PROCESS_K8S_ADMISSION` | `kueue` | Who admits Kubernetes runs (K-10): `kueue` (each Job carries Kueue's queue and priority labels and Kueue's quota bounds it) or `postgres` (no Kueue: Jobs carry no Kueue label, and the claim admits each profile's runs against its `backend.kubernetes.capacity`, null = unbounded). Exact values; anything else fails startup. |
+| `PROCESS_K8S_SCAN_PLACEMENT` | _(unset — no placement)_ | `postgres` mode only (set in `kueue` mode it fails startup): JSON object with the `node_selector`, `tolerations` and `runtime_class` keys of `backend.kubernetes`, the placement of an image scan's Job. Helm fills it from `processRuns.defaultFamily`. |
 | `PROCESS_MAX_CREDENTIAL_SECONDS` | _(unset — no limit)_ | The longest run credential the pipeline will mint, as an integer ≥ 900 (anything else fails startup). Set `3600` on AWS, where STS role chaining caps a session at one hour. A run or scan needing more is refused with `credential_budget_exceeded` (deployment-artifacts spec §8). |
 | `DB_POOL_MIN` | `2` | Connections the process-wide async pool keeps warm (M3-B). The pool grows on demand and trims back after `max_idle` (600 s), so a mostly-idle deployment holds two backends, not `DB_POOL_MAX`. |
 | `DB_POOL_MAX` | `18` | Ceiling on concurrent checkouts. **Size it as at least `WORKER_CONCURRENCY + 6`** — the worker's job concurrency (M3-D default 12) plus the periodic ticks that can overlap a job (dispatch poll, flow monitor, history sweep, GC) plus K-4's run watcher and cancel listener. Too small does not error immediately: a caller waits `pool.timeout` (30 s) and then raises `psycopg_pool.PoolTimeout`, which surfaces as a failed job with a queue retry. Watch `requests_waiting` on `/health` — persistently non-zero means the pool is undersized. |
@@ -849,19 +851,23 @@ against a fake API server (`tests/_fake_kube.py`) that enforces that Role,
 and `tests/test_kubernetes_rbac.py` fails if any grant goes unused. On a
 real cluster it runs in K-6's kind leg (below).
 
-## Kubernetes integration suite (kind, K-6)
+## Kubernetes integration suite (kind, K-6, K-10)
 
-`tests/test_integration_kind_executor.py` and
-`tests/test_integration_kind_kueue.py` run the executor against a kind
-cluster with Kueue (`.github/workflows/kind.yml`). They skip unless
-`KIND_INTEGRATION=1`; with it set and a variable missing, collection fails.
+The kind modules run the executor against a kind cluster
+(`.github/workflows/kind.yml`), one leg per admission mode
+(`PROCESS_K8S_ADMISSION`): `tests/test_integration_kind_executor.py` in both,
+with `tests/test_integration_kind_kueue.py` on a cluster with Kueue (`kueue`)
+or `tests/test_integration_kind_postgres.py` on one without it (`postgres`;
+it also needs `DATABASE_URL`, a database with the app's migrations, for the
+one-slot capacity test). They skip unless `KIND_INTEGRATION=1`; with it set
+and a variable missing, or the cluster in the other mode, collection fails.
 The executor runs as the pipeline's ServiceAccount (`stac-higher-pipeline`,
 a bound token); the admin kubeconfig is used only by the harness
 (`tests/_kind.py`, through `kubectl`) to inject faults and observe. On a
 machine with Docker and kind, from the repo root:
 
 ```bash
-scripts/kind-up.sh "$PWD/.kind"
+scripts/kind-up.sh "$PWD/.kind"            # or: scripts/kind-up.sh "$PWD/.kind" postgres
 docker buildx bake -f services/process-runtime/docker-bake.hcl runtime \
   --set runtime.tags=stac-higher-process-runtime:kind --load
 kind load docker-image stac-higher-process-runtime:kind --name stac-higher
@@ -870,6 +876,11 @@ set -a; . ../../.kind/kind.env; set +a
 uv run pytest tests/test_integration_kind_executor.py tests/test_integration_kind_kueue.py -v
 kind delete cluster --name stac-higher
 ```
+
+For the `postgres` mode, export `DATABASE_URL` (a throwaway database: the
+capacity test claims runs on it) before `kind-up.sh`, which writes it to
+`kind.env`, and run `tests/test_integration_kind_postgres.py` in place of
+the kueue module.
 
 The tests share one 1-CPU quota and run serially, each starting and ending
 with an empty runs namespace. The scenarios that settle K-5's open

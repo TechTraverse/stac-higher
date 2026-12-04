@@ -1,0 +1,51 @@
+# K-10: the pipeline's Role where Postgres, not Kueue, admits process runs
+# (PROCESS_K8S_ADMISSION=postgres). It replaces ../pipeline-role.yaml in that
+# mode: the same Role (name, namespace, every other rule) without the Kueue
+# grants, because in that mode the executor reads and watches no Workload.
+# test_kueue_manifests.py proves the two differ only so.
+#
+# K-5 (process-compute spec §6.3; plan K5-R10): exactly what the Kubernetes
+# executor calls in the runs namespace, and nothing else.
+#
+# - jobs: create (submit), get (status, cancel), list (list_launched, probe,
+#   the watch's starting resourceVersion), watch (watch), delete (cancel of a
+#   never-started run, reap).
+# - pods: list (status and logs find the Job's pod by label), patch (cancel
+#   lowers a started pod's activeDeadlineSeconds so it is stopped and KEPT).
+#   No get, no watch.
+# - pods/log: get (logs).
+# - secrets: create (submit), delete (reap). No get, list or watch: the
+#   pipeline has no DIRECT read of a run's environment. A compromised pipeline
+#   identity could still reach one indirectly through `jobs create` (a Job
+#   mounting another run's Secret, under another ServiceAccount); K-6's
+#   ValidatingAdmissionPolicy closes that (docs/ISSUES.md I-184).
+# - networkpolicies: get, read-only (the executor refuses to start runs
+#   until the default-deny policy `stac-higher-runs-default-deny` exists and
+#   denies all ingress and egress to every run pod). One named object, so
+#   no list or watch.
+#
+# Namespaced Role, never a ClusterRole. The unit tests' fake API server
+# (services/pipeline/tests/_fake_kube.py) enforces this file in every
+# postgres-mode executor test, and test_kubernetes_rbac.py fails when a rule
+# goes unused by one postgres-mode lifecycle.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: stac-higher-pipeline
+  namespace: stac-higher-runs
+rules:
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["create", "get", "list", "watch", "delete"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["list", "patch"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create", "delete"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
+    verbs: ["get"]

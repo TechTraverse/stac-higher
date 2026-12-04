@@ -24,6 +24,7 @@ from pipeline.process.executor import (
     RunSpec,
     RunState,
 )
+from pipeline.process.hardware import HardwareProfileSet, docker_capacities
 
 
 def exited(
@@ -46,8 +47,6 @@ class MemoryExecutor(Executor):
 
     name: str = "memory"
     submitted_phase: str = "starting"
-    #: Docker's admission, for the capacity tests (K-5, K5-R19).
-    enforces_local_capacity = True
     #: Per run id, the states ``status()`` returns in order; the last repeats.
     states: dict[str, list[RunState]] = field(default_factory=dict)
     #: The script for a run without its own entry in ``states``.
@@ -60,12 +59,20 @@ class MemoryExecutor(Executor):
     submitted: list[RunSpec] = field(default_factory=list)
     cancelled: list[str] = field(default_factory=list)
     reaped: list[str] = field(default_factory=list)
+    #: K-10 review: ``discard_lost`` calls (handle ids), in order; raises
+    #: ``discard_error`` when set.
+    discarded: list[str] = field(default_factory=list)
+    discard_error: Exception | None = None
     status_calls: list[str] = field(default_factory=list)
     _reads: dict[str, int] = field(default_factory=dict)
 
     @staticmethod
     def handle_for(run_id: str) -> RunHandle:
         return RunHandle(id=f"mem-{run_id}", backend="memory")
+
+    def claim_capacities(self, profiles: HardwareProfileSet) -> dict[str, int | None]:
+        """Docker's admission, for the capacity tests (K-10 plan D2)."""
+        return docker_capacities(profiles)
 
     def _run_id(self, handle: RunHandle) -> str:
         return handle.id.removeprefix("mem-")
@@ -93,6 +100,11 @@ class MemoryExecutor(Executor):
 
     def logs(self, handle: RunHandle, max_bytes: int) -> bytes:
         return self.log_output[:max_bytes]
+
+    def discard_lost(self, handle: RunHandle) -> None:
+        if self.discard_error is not None:
+            raise self.discard_error
+        self.discarded.append(handle.id)
 
     def reap(self, handle: RunHandle) -> None:
         self.reaped.append(handle.id)

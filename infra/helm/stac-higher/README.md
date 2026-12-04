@@ -8,7 +8,8 @@ The Kubernetes side of a STAC Higher deployment: the app, the pipeline, the
 catalog plane (stac-fastapi behind the auth-proxy, titiler, tipg), the
 cube-server, the database hook Jobs, their configuration, Secrets wiring,
 Ingresses and NetworkPolicies, and the process-runs plane (the runs namespace,
-its RBAC and NetworkPolicies, Kueue's objects and the runs NodePools).
+its RBAC and NetworkPolicies, its admission policies, Kueue's objects unless
+Postgres admits runs, and the runs NodePools).
 This repo publishes the chart only; it holds no cluster, account or values
 for one. The AWS side is [`../../terraform/README.md`](../../terraform/README.md),
 whose `helm_values` output this chart accepts as is. Chart `apiVersion: v2`;
@@ -29,7 +30,8 @@ it works on Helm 3 and 4 and needs Kubernetes 1.34 or later.
   (measured ~0.5 s on kind; `docs/ISSUES.md` I-188, #207). Strict mode denies
   every pod no policy allows, CoreDNS included, so the platform's own allow
   policies must exist first.
-- Kueue at the version pinned in `infra/kueue/kueue.env` (v0.20.8), installed
+- With `processRuns.admission: kueue` (the default) only: Kueue at the
+  version pinned in `infra/kueue/kueue.env` (v0.20.8), installed
   as `infra/kueue/README.md` "Installing on a cluster" says: its
   `manifests.yaml` passed through `scripts/kueue-narrow-webhooks.py` (as
   released, Kueue's webhooks would make every pod, Deployment and StatefulSet
@@ -40,7 +42,9 @@ it works on Helm 3 and 4 and needs Kubernetes 1.34 or later.
   **The narrowing script's `--namespace` must equal `processRuns.namespace`**
   (both default to `stac-higher-runs`). If they differ, Kueue's webhooks never
   see the run Jobs, nothing suspends them, and the jobs policy's `[suspended]`
-  rule refuses every run. The chart cannot detect this.
+  rule refuses every run. The chart cannot detect this. With
+  `processRuns.admission: postgres` Kueue is not a prerequisite (see Process
+  runs, "Admission mode").
 - The runs plane's cluster inputs, which Terraform's `helm_values` does not
   carry (the cluster repo knows them): the cluster's CoreDNS address for
   `processRuns.network.dns` (Auto Mode has no `kube-dns` Service: the `.10`
@@ -68,7 +72,7 @@ it works on Helm 3 and 4 and needs Kubernetes 1.34 or later.
   NetworkPolicy; user images skip the mirror (`docs/ISSUES.md` I-183).
 - Install RBAC for the cluster-scoped kinds the chart renders with
   `processRuns.clusterObjects`: `ClusterQueue`, `ResourceFlavor`,
-  `WorkloadPriorityClass` (`kueue.x-k8s.io`),
+  `WorkloadPriorityClass` (`kueue.x-k8s.io`, kueue admission mode only),
   `ValidatingAdmissionPolicy` and `ValidatingAdmissionPolicyBinding`
   (`admissionregistration.k8s.io`), `NodePool` (`karpenter.sh`) and
   `NodeClass` (`eks.amazonaws.com`), plus the runs `Namespace`.
@@ -161,10 +165,11 @@ Rendering fails with a message starting with the offending key path.
 | `processRuns.networkMax` | `isolated` | `PROCESS_NETWORK_MAX` (app and pipeline). |
 | `processRuns.credentialGraceSeconds` | `300` | `PROCESS_CREDENTIAL_GRACE_SECONDS` (app and pipeline). |
 | `processRuns.extractMaxRunning` | `4` | Integer >= 1; `PROCESS_EXTRACT_MAX_RUNNING` (pipeline): how many extractor runs on the default profile, which are exempt from its capacity, may run at once (K-4). |
-| `processRuns.clusterObjects` | `true` | Render the cluster-scoped objects: WorkloadPriorityClasses, the four admission policies and bindings, ResourceFlavors, the ClusterQueue and (with `nodes.enabled`) the NodeClass and NodePools. `false`: a cluster team owns them. |
+| `processRuns.admission` | `kueue` | Who admits process runs: `kueue` (Kueue's ClusterQueue quota) or `postgres` (the pipeline's claim, against each profile's `backend.kubernetes.capacity`; no Kueue object is rendered, and a ResourceQuota on the runs namespace is). The pipeline's `PROCESS_K8S_ADMISSION`; see Process runs, "Admission mode". |
+| `processRuns.clusterObjects` | `true` | Render the cluster-scoped objects: WorkloadPriorityClasses, the four admission policies and bindings, ResourceFlavors, the ClusterQueue and (with `nodes.enabled`) the NodeClass and NodePools; in postgres admission mode no Kueue kind among them. `false`: a cluster team owns them. |
 | `processRuns.defaultFamily` | `cpu-default` | The family of every CPU profile not in `profileFamilies`, and of image scans. Must be an enabled CPU family. |
 | `processRuns.profileFamilies` | `{}` | Hardware-profile id to family name. Required for every GPU profile. |
-| `processRuns.families` | `{cpu-default: …}` | The single source of ResourceFlavors, the ClusterQueue's quota, the NodePools and every profile's `backend.kubernetes`. Per family: `enabled`, `dedicatedNodes`, `extraTaints`, `gpuResource`, `runtimeClass`, `quota` (`cpu`, `memoryGi`, `gpus`), `nodePool` (`requirements`, `headroom`). |
+| `processRuns.families` | `{cpu-default: …}` | The single source of ResourceFlavors, the ClusterQueue's quota, the NodePools and every profile's `backend.kubernetes`. Per family: `enabled`, `dedicatedNodes`, `extraTaints`, `gpuResource`, `runtimeClass`, `quota` (`cpu`, `memoryGi`, `gpus`), `nodePool` (`requirements`, `headroom`), and in postgres admission mode only `capacity` (integer >= 1; refused in kueue mode). |
 | `processRuns.network` | | The runs NetworkPolicies' peers: `dns` (required; one IPv4 `/32`, or a namespace + pod selector), `objectStore` (extra peers; a private `ipBlock` must be `/24` or narrower), `objectStorePorts` (`[443]`), `scannerEgressExcept` (more IPv4 CIDRs carved out of the scanner's 443), `scannerPrivateCidrs` (private IPv4 CIDRs, `/24` or narrower, a scan may reach on 443; see Process runs). |
 | `processRuns.nodes` | | The EKS Auto Mode NodeClass and NodePools for runs: `enabled`, `consolidateAfter` (`5m`), `expireAfterHours` (`336`), `terminationGracePeriodHours` (`25`), `nodeClass` (`create`, `name`, `role`, `subnetSelectorTerms`, `securityGroupSelectorTerms`, `networkPolicy`, `networkPolicyEventLogs`, `podPidsLimit`, `ephemeralStorage`, `tags`). |
 | `config` | | Content for the config ConfigMap. |
@@ -529,17 +534,18 @@ pull-through cache (which holds the deployment's upstream credentials).
 
 The pipeline runs every process run and image scan as a Kubernetes Job in
 `processRuns.namespace` (`PROCESS_EXECUTOR=kubernetes`, K-5): one Job and one
-Secret per submission, admitted by Kueue. The chart renders everything the
+Secret per submission, admitted by Kueue or, with `processRuns.admission:
+postgres`, by the pipeline itself (K-10). The chart renders everything the
 executor needs there (R-8). The names are fixed (the executor's defaults and
-Kueue's cluster-scoped objects), so one cluster holds one release.
+the cluster-scoped objects), so one cluster holds one release.
 
 | Rendered | When | Objects |
 |---|---|---|
 | Runs namespace | `processRuns.createNamespace` | Namespace with Pod Security `restricted` (`enforce`, `enforce-version: latest`) |
 | Runs RBAC | always | ServiceAccount `stac-higher-run` (no token, never an annotation); Role and RoleBinding `stac-higher-pipeline` for the pipeline ServiceAccount |
 | Runs NetworkPolicies | always (`networkPolicy.enabled` is the release namespace's toggle and does not apply) | `stac-higher-runs-default-deny`, `stac-higher-runs-process-isolated`, `stac-higher-runs-image-scan` |
-| Kueue, namespaced | always | LocalQueue `process-runs` |
-| Cluster objects | `processRuns.clusterObjects` | WorkloadPriorityClasses `interactive` and `triggered`; ValidatingAdmissionPolicies and bindings `stac-higher-runs-jobs`, `-pod-updates`, `-secrets` and `-placement`; one ResourceFlavor per family; ClusterQueue `process-runs` |
+| Kueue, namespaced | `admission: kueue` | LocalQueue `process-runs` |
+| Cluster objects | `processRuns.clusterObjects` | ValidatingAdmissionPolicies and bindings `stac-higher-runs-jobs`, `-pod-updates`, `-secrets` and `-placement`; with `admission: kueue` also WorkloadPriorityClasses `interactive` and `triggered`, one ResourceFlavor per family and ClusterQueue `process-runs` |
 | Runs nodes | `clusterObjects` and `processRuns.nodes.enabled` | NodeClass `stac-higher-runs` (`nodes.nodeClass.create`); NodePool `stac-higher-runs-<family>` per family |
 
 The namespace's objects, the LocalQueue, the priority classes and K-6's
@@ -548,7 +554,96 @@ three admission policies are reproductions of `infra/kubernetes/` and
 (`app/src/__tests__/helm/runs.test.ts`, `kueue.test.ts`) fail when either
 side changes alone. K-6's policy files are carried byte for byte in
 `files/kueue/common/`; only the runs namespace and the pipeline's identity
-are substituted.
+are substituted. In postgres admission mode the admission policies come from
+`infra/kubernetes/postgres-admission/admission-policy.yaml` (carried in
+`files/kubernetes/postgres-admission/`) and the Role equals
+`infra/kubernetes/postgres-admission/pipeline-role.yaml`, under the same
+drift tests (`postgres-admission.test.ts`).
+
+**Admission mode.** `processRuns.admission` says who admits a run, and the
+chart sets the pipeline's `PROCESS_K8S_ADMISSION` from it (a
+`pipeline.env.PROCESS_K8S_ADMISSION` that differs fails the render).
+
+- `kueue` (the default): every run Job names the LocalQueue and a priority
+  class and reaches the API server suspended; Kueue admits it against the
+  ClusterQueue's quota, with `interactive` runs preempting `triggered` ones.
+  The chart renders the Kueue objects above, K-6's admission policies and a
+  Role that may list and watch Kueue Workloads.
+- `postgres`: the pipeline's claim admits each run against its hardware
+  profile's `backend.kubernetes.capacity`, and submits a plain Job that the
+  scheduler places at once. Kueue is not a prerequisite and the chart
+  renders no `kueue.x-k8s.io` object: no LocalQueue, priority classes,
+  ResourceFlavors or ClusterQueue. The admission policies are K-10's variant
+  (no `[queue-label]`, `[priority-class]`, `[kueue-keys]` or `[suspended]`;
+  `[no-kueue-keys]` refuses any label or annotation in Kueue's domains and
+  `[not-suspended]` any Job that arrives suspended, such as one a Kueue
+  with `manageJobsWithoutQueueName: true` suspends), and the Role has no
+  Kueue grant. Both modes' policies carry `[single-pod]` (one pod, run
+  once). There are **no priorities and no
+  preemption**: runs are admitted oldest first within each profile's
+  capacity, so an interactive run waits behind older triggered ones. A pipeline in one mode
+  against policies rendered for the other has its first run refused at
+  create, naming the rule (`[queue-label]` or `[no-kueue-keys]`). A run
+  whose pod has not started 300 s after its Job was created (no node for
+  it, or no pod at all) is requeued without spending an attempt and its Job
+  deleted (spec §7.5; `docs/ISSUES.md` I-175, I-197).
+
+**Capacity (postgres mode).** The chart writes each profile's
+`backend.kubernetes.capacity`, the number of runs of that profile the claim
+admits at once. A family's explicit `capacity` (integer >= 1) wins;
+otherwise it is derived from the family's quota as
+`floor(min(quota.cpu / cpu.max, quota.memoryGi * 1024 / memory_mb.max,
+quota.gpus / gpu_count.max))`, the GPU term only for a GPU profile: that
+many runs at the profile's maximum size fit the quota. The default
+`cpu-default` quota (16 CPU, 64 Gi) gives `standard` (4 CPU, 16 GiB) 4 and
+`cpu-large` (8 CPU, 32 GiB) 2. Each profile of a family gets its own count,
+so their sum can exceed the quota; the excess waits for a node. A
+derivation of 0 fails the render naming the family, the profile and
+`capacity`. An explicit `capacity` is the operator's statement of what the
+family's node pool can hold: the chart does not fit it to the family's
+`quota` (and on nodes it does not render, with `processRuns.nodes.enabled:
+false` or `clusterObjects: false`, it does not even check that one run of
+each profile fits that quota). In kueue
+mode no `capacity` is written and an
+explicit one is refused (Kueue's quota admits runs, so it would be
+ignored). A profile document that carries `backend.kubernetes` must include
+the derived `capacity`, and no `queue`, in postgres mode, as the equality
+rule below says (the derived block has no `queue` in this mode: run Jobs
+name no LocalQueue). The pipeline parses `backend.kubernetes.capacity` with
+the rest of the profile file in either mode: a malformed value (0, a
+fraction, a string) makes the whole file unusable, as a malformed
+`backend.docker.capacity` does, and runs requeue as infrastructure until it
+is fixed.
+
+**ResourceQuota (postgres mode).** The chart renders a ResourceQuota
+`stac-higher-runs` in `processRuns.namespace` (namespaced, so also with
+`clusterObjects: false`), a backstop equal to the most the pipeline admits
+at once, so it never refuses a run the claim admitted: `requests.cpu` =
+`limits.cpu` and `requests.memory` = `limits.memory` = the sum over every
+profile of its capacity × its `cpu.max` / `memory_mb.max`, plus the image
+scans' headroom (`IMAGE_SCAN_CONCURRENCY` from `pipeline.env`, else the
+pipeline's default 1, × 1 CPU and the image policy's
+`scan_limits.memory_mb`), plus the exempt extractors' headroom
+(`processRuns.extractMaxRunning` × the `standard` profile's `cpu.max` and
+`memory_mb.max`); one `requests.<gpuResource>` per GPU resource, the sum
+over its GPU profiles of capacity × `gpu_count.max`; and `pods`, the sum of
+the capacities plus `extractMaxRunning` plus the scan concurrency. On the
+defaults: 49 CPUs, 200 704 Mi and 11 pods (`standard` 4 × 4 CPUs,
+`cpu-large` 2 × 8, one scan, four extractors × 4). The family `quota` does
+not size it. It is the cluster-side bound on what the pipeline identity can
+have running in the namespace (`docs/ISSUES.md` I-184, I-197); a run pod
+past it is refused, and the run is requeued after the 300 s wait above.
+None is rendered in kueue mode.
+
+**Cluster-scoped objects in postgres mode.** Without Kueue, the runs
+namespace still depends on cluster-scoped objects: the three admission
+policies and their bindings (`stac-higher-runs-jobs`, `-pod-updates`,
+`-secrets`) and the placement policy and its binding
+(`stac-higher-runs-placement`), plus the NodeClass and NodePools when the
+chart renders them. With `processRuns.clusterObjects: false` the chart
+renders none of these, and they are left to whoever owns the cluster's
+cluster-scoped objects; without them nothing bounds what the pipeline's
+`jobs create` grant can create (`docs/ISSUES.md` I-184).
 
 **Network.** Every run pod starts from the default-deny the executor checks.
 An `isolated` process run may reach DNS (`processRuns.network.dns`, UDP and
@@ -597,16 +692,22 @@ derived block, or the render fails. Every profile's `cpu.max`,
 image scan (1 CPU, the image policy's `scan_limits.memory_mb`) must fit the
 default family's. The `stac-higher-runs-placement` policy admits a run Job
 only when its pods carry exactly one family's node selector, tolerations and
-runtime class, or none (an image scan).
+runtime class, or none (an image scan; kueue mode only). In postgres mode
+there is no such branch: a scan carries the default family's placement,
+which the chart passes to the pipeline as `PROCESS_K8S_SCAN_PLACEMENT` (the
+family's `node_selector`, `tolerations` and `runtime_class` as JSON; never
+set it in `pipeline.env`).
 
 **Quota and node limits.** A NodePool's `limits` are the family's quota
 plus `nodePool.headroom`: Karpenter counts the capacity of the nodes it
-launches, system reservations included, while Kueue counts pod requests.
+launches, system reservations included, while Kueue (or, in postgres mode,
+the derived capacity) counts pod requests.
 Too little headroom leaves admitted runs `Pending`; too much leaves capacity
 idle.
 
-**Image scans.** A scan carries no hardware profile, so its pod has no node
-selector and no toleration. Each dedicated family's ResourceFlavor
+**Image scans.** A scan carries no hardware profile. In postgres mode it
+carries the default family's placement (above). In kueue mode its pod has no
+node selector and no toleration. Each dedicated family's ResourceFlavor
 therefore tolerates the runs taint (`stac-higher.io/runs=true:NoSchedule`)
 and Kueue injects the flavor's label and toleration when it admits the
 scan; the default family is the ClusterQueue's first flavor. Only

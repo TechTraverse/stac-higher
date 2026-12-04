@@ -348,3 +348,154 @@ def test_a_pod_the_node_refused_is_lost_not_an_attempt(submitted, fake, reason, 
     state = submitted.status(HANDLE)
     assert state.phase == "lost" and state.exit is None
     assert state.detail == f"{kx.POD_FAILED_PREFIX} ({reason}): {message}"
+
+
+# -- K-10 review: postgres admission mode bounds the wait for a node ------------
+
+UNSCHEDULABLE = {"type": "PodScheduled", "status": "False", "reason": "Unschedulable",
+                 "message": "0/1 nodes are available: 1 Insufficient cpu."}
+SCHEDULED = {"type": "PodScheduled", "status": "True"}
+
+
+@pytest.fixture
+def pg_submitted(pg_executor):
+    pg_executor.submit(spec())
+    return pg_executor
+
+
+def _job_created(fake) -> dt.datetime:
+    created = kx.k8s_time(fake.objects("batch", "jobs")[NAME]["metadata"]["creationTimestamp"])
+    assert created is not None
+    return created
+
+
+def _age(fake, clock, seconds: float) -> None:
+    """Move the executor's clock to ``seconds`` after the Job's creation."""
+    clock.now = _job_created(fake) + dt.timedelta(seconds=seconds)
+
+
+def test_a_job_with_no_pod_is_lost_after_the_node_wait(pg_submitted, fake, clock):
+    """Row 14p: no pod at all (a ResourceQuota refused it, the Job controller
+    has not made one) reads starting until NODE_WAIT_SECONDS after the Job's
+    creation, then lost (requeued without an attempt)."""
+    assert kx.NODE_WAIT_SECONDS == 300 and pg_submitted.node_wait_seconds == 300
+    _age(fake, clock, 299)
+    assert pg_submitted.status(HANDLE).phase == "starting"
+    _age(fake, clock, 300)
+    state = pg_submitted.status(HANDLE)
+    assert (state.phase, state.exit) == ("lost", None)
+    assert state.detail == kx.no_pod_detail(300) == (
+        "no pod was created within 300 s (a ResourceQuota or the Job controller may have "
+        "refused it)")
+
+
+def test_an_unschedulable_pod_is_lost_after_the_node_wait(pg_submitted, fake, clock):
+    """Row 15 still says "waiting for a node" within the wait; past it, row
+    14p is lost with the scheduler's words."""
+    fake.set_job_status(NAME, active=1)
+    fake.add_pod(NAME, phase="Pending", conditions=[UNSCHEDULABLE])
+    _age(fake, clock, 120)
+    state = pg_submitted.status(HANDLE)
+    assert state.phase == "pending_capacity"
+    assert state.detail == f"{kx.WAITING_FOR_NODE_PREFIX}{UNSCHEDULABLE['message']}"
+    _age(fake, clock, 301)
+    state = pg_submitted.status(HANDLE)
+    assert state.phase == "lost"
+    assert state.detail == (
+        "no node for the run within 300 s: 0/1 nodes are available: 1 Insufficient cpu.")
+
+
+def test_the_detail_names_the_executors_own_wait(fake, token_file, clock):
+    """node_wait_seconds is a constructor field (tests shorten it), and the
+    detail carries the actual seconds."""
+    from _kube_executor_fixtures import SUFFIX
+    from pipeline.process.kube_api import KubeApi, KubeConfig
+
+    fake.kueue = False
+    ex = kx.KubernetesExecutor(api=KubeApi(KubeConfig(fake.url, token_file, None)),
+                               admission="postgres", node_wait_seconds=20,
+                               _clock=clock, _suffix=lambda: SUFFIX)
+    ex.submit(spec())
+    fake.add_pod(NAME, phase="Pending", conditions=[UNSCHEDULABLE])
+    _age(fake, clock, 19)
+    assert ex.status(HANDLE).phase == "pending_capacity"
+    _age(fake, clock, 20)
+    assert ex.status(HANDLE).detail == (
+        "no node for the run within 20 s: 0/1 nodes are available: 1 Insufficient cpu.")
+
+
+def test_a_scheduled_pod_that_never_started_is_lost_after_the_node_wait(
+        pg_submitted, fake, clock):
+    fake.add_pod(NAME, phase="Pending", conditions=[SCHEDULED])
+    _age(fake, clock, 300)
+    state = pg_submitted.status(HANDLE)
+    assert state.phase == "lost"
+    assert state.detail == "no node for the run within 300 s: its pod did not start (Pending)"
+
+
+@pytest.mark.parametrize(
+    ("pod_kwargs", "phase"),
+    [
+        ({"phase": "Pending", "start_time": NOW, "conditions": [SCHEDULED],
+          "state": {"waiting": {"reason": "ContainerCreating"}}}, "starting"),
+        ({"phase": "Running", "start_time": NOW, "conditions": [SCHEDULED],
+          "state": {"running": {}}}, "running"),
+        # A container that ran counts as started whatever the pod says.
+        ({"phase": "Running", "state": {"running": {}}}, "running"),
+    ],
+)
+def test_a_started_pod_is_never_lost_to_the_node_wait(pg_submitted, fake, clock, pod_kwargs,
+                                                      phase):
+    fake.set_job_status(NAME, active=1, ready=1 if phase == "running" else 0)
+    fake.add_pod(NAME, **pod_kwargs)
+    _age(fake, clock, 3600)
+    assert pg_submitted.status(HANDLE).phase == phase
+
+
+def test_kueue_mode_has_no_node_wait(submitted, fake, clock):
+    """Kueue mode is unchanged: Kueue's waitForPodsReady owns a pod that
+    never schedules, so it reads waiting for a node however old."""
+    _admit(fake)
+    fake.add_pod(NAME, phase="Pending", conditions=[UNSCHEDULABLE])
+    clock.now = _job_created(fake) + dt.timedelta(hours=5)
+    assert submitted.status(HANDLE).phase == "pending_capacity"
+    fake.objects("batch", "jobs")[NAME]["status"]["active"] = 0
+    for pod in list(fake.objects("", "pods")):
+        del fake.objects("", "pods")[pod]
+    assert submitted.status(HANDLE).phase == "starting"
+
+
+def test_a_deadline_failure_before_any_start_is_lost(pg_submitted, fake, clock):
+    """Row 4p: the Job's deadline passed while its pod never started (the
+    Job controller deleted it, or it never had a node): lost with the
+    no-pod / no-node wording, not row 4's timed-out exit."""
+    _fail(fake, reason="DeadlineExceeded", message="Job was active longer than specified")
+    state = pg_submitted.status(HANDLE)
+    assert (state.phase, state.detail) == ("lost", kx.no_pod_detail(300))
+    fake.add_pod(NAME, phase="Pending", conditions=[UNSCHEDULABLE])
+    state = pg_submitted.status(HANDLE)
+    assert state.phase == "lost"
+    assert state.detail == (
+        "no node for the run within 300 s: 0/1 nodes are available: 1 Insufficient cpu.")
+
+
+def test_a_deadline_failure_of_a_pod_that_ran_is_still_timed_out(pg_submitted, fake):
+    fake.add_pod(NAME, phase="Failed", start_time=T0, conditions=[SCHEDULED],
+                 reason="DeadlineExceeded", state=_terminated(143))
+    _fail(fake, reason="DeadlineExceeded", message="Job was active longer than specified")
+    assert pg_submitted.status(HANDLE).exit == ExitStatus(143, timed_out=True)
+
+
+def test_the_pure_mapping_takes_the_mode_and_the_wait():
+    created = NOW - dt.timedelta(seconds=30)
+    job = {"metadata": {"name": NAME, "creationTimestamp": _ts(created)}, "spec": {},
+           "status": {}}
+    assert kx._job_state(job, None, None, now=NOW, admission="postgres").phase == "starting"
+    state = kx._job_state(job, None, None, now=NOW, admission="postgres",
+                          node_wait_seconds=30)
+    assert (state.phase, state.detail) == ("lost", kx.no_pod_detail(30))
+    assert kx._job_state(job, None, None, now=NOW, node_wait_seconds=30).phase == "starting"
+    suspended = {**job, "spec": {"suspend": True}}
+    state = kx._job_state(suspended, None, None, now=NOW, admission="postgres")
+    assert state.exit == ExitStatus(-1, error=kx.SUSPENDED_ERROR)
+    assert kx._job_state(suspended, None, None, now=NOW).phase == "pending_capacity"

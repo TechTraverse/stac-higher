@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import logging
 
 import pytest
 
@@ -225,6 +226,51 @@ async def test_a_lost_run_is_requeued_with_the_backends_reason():
     row = h.row(run.id)
     assert (row["status"], row["error"], row["attempts"]) == ("queued", "job deleted", 1)
     assert row["next_attempt_at"] == NOW + dt.timedelta(seconds=60)
+
+
+async def test_a_lost_run_is_discarded_before_its_requeue_and_reaped_after():
+    """K-10 review: the backend discards what is left of a lost run (a
+    Kubernetes Job whose pod never got a node, postgres mode) BEFORE the
+    requeue commits, so it cannot start beside its resubmission."""
+    executor = MemoryExecutor(default_states=[RunState("lost", detail="no node")])
+    h = Harness(executor)
+    run = await h.submitted()
+    order: list[str] = []
+    discard, requeue = executor.discard_lost, h.repo.collecting
+
+    def recording_discard(handle):
+        order.append("discard")
+        assert h.row(run.id)["status"] == "running"  # nothing written yet
+        discard(handle)
+
+    def recording_collecting(*args, **kwargs):
+        order.append("requeue")
+        return requeue(*args, **kwargs)
+
+    executor.discard_lost = recording_discard
+    h.repo.collecting = recording_collecting
+    assert await h.reconciler().reconcile(run) == "requeued"
+    assert order == ["discard", "requeue"]
+    assert executor.discarded == executor.reaped == [run.handle]
+
+
+async def test_a_lost_run_the_backend_cannot_discard_is_left_for_the_next_pass(caplog):
+    executor = MemoryExecutor(default_states=[RunState("lost", detail="no node")],
+                              discard_error=ExecutorUnavailable("api down"))
+    h = Harness(executor)
+    run = await h.submitted()
+    with caplog.at_level(logging.WARNING, logger="pipeline.process.reconcile"):
+        assert await h.reconciler().reconcile(run) == "unavailable"
+    [record] = [r for r in caplog.records if r.name == "pipeline.process.reconcile"]
+    assert record.levelno == logging.WARNING
+    assert (record.run_id, record.error) == (run.id, "api down")
+    assert "api down" not in record.getMessage() and run.id not in record.getMessage()
+    row = h.row(run.id)
+    assert (row["status"], row.get("error")) == ("running", None)
+    assert executor.reaped == []
+    executor.discard_error = None
+    assert await h.reconciler().reconcile(run) == "requeued"
+    assert h.row(run.id)["status"] == "queued"
 
 
 # -- exactly once --------------------------------------------------------------
