@@ -142,6 +142,11 @@ DEFAULT_HISTORY_RETENTION_DAYS = 365
 # Retention & GC (M2-F, ADR 0011). Batch size bounds one sweep tick's work;
 # large backlogs drain across the five-minute ticks.
 DEFAULT_GC_BATCH_ITEMS = 500
+#: A due item-scoped asset_gc mark whose catalog item still exists is only
+#: superseded once it is this far overdue (seconds). Younger than that, the
+#: retention sweep may be between its mark and its delete (grace 0 makes the
+#: mark due at once; both sweeps run on the same cron), so leave it alone.
+GC_SUPERSEDE_MIN_OVERDUE_SECONDS = 600
 
 # pgstac query queue (M3-A, spec §4.3/§4.6). `use_queue` is a SESSION GUC on
 # the writer's connections (pipeline/db/pgstac_session.py); the queue itself

@@ -361,12 +361,24 @@ Three accepted M2-C simplifications (ADR 0010):
 ### I-59 · GC residuals: grace-window item-id reuse; datetime-keyed retention; per-run collect counts 🟡
 Accepted M2-F simplifications (ADR 0011 "Consequences"):
 
-- **Item-id reuse inside the grace window loses the new bytes**: an open
-  `asset_gc` mark is prefix-scoped, so re-creating an item under the same id
-  before its old mark is collected means the collector later deletes the NEW
-  objects too. Operators should treat an id as unavailable until its mark
-  collects (or clear the mark by hand). A future refinement could snapshot the
-  key list at mark time instead of the prefix.
+- **Item-id reuse inside the grace window** (narrowed by #223 / PR #255): the
+  collector supersedes a due mark whose catalog item exists (closes it, no
+  bytes deleted, ten-minute overdue floor), so re-creating an item under the
+  same id no longer loses the new bytes and no longer blocks push finalize.
+  Remaining: a mark that is still open when a delete finally succeeds after
+  failing (or when an id is re-deleted before the old mark is superseded)
+  absorbs the new mark via the open-key index, so that delete gets only the
+  remainder of the old grace; and an id re-created and re-deleted entirely
+  between collector ticks is handled the same way. Supersedes are counted in
+  `pipeline_gc_marks_superseded_total`. The supersede is one atomic statement
+  guarded by item existence, and the sweep re-marks after a successful delete;
+  residual: the app's BFF delete mark has no such re-mark, so in a one-statement
+  window it can be swallowed by an open mark that is then superseded, and a
+  persistently failing delete with grace 0 produces a closed row + warning
+  every 10-15 minutes. The two narrow windows are additionally covered while the
+  dispatcher runs: every `pgstac.items` delete fires `item_events_capture_trg`
+  and the dispatcher marks the prefix when the item is absent at claim time
+  (not if the id was re-created first).
 - **Retention keys on `pgstac.items.datetime`** (observation time). Items
   without a usable datetime never age out; ingest-time-based retention would
   need a per-item ingest timestamp the catalog does not carry today.

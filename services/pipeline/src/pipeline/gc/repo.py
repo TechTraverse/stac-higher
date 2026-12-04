@@ -83,6 +83,13 @@ class DueMark:
 
     id: str
     object_key: str  # key PREFIX under the platform bucket
+    #: The catalog item this mark was written for, when it is item-scoped
+    #: (whole-collection and cube marks carry None). The collector never
+    #: deletes bytes while that item is in the catalog: it supersedes the mark.
+    collection_id: str | None = None
+    item_id: str | None = None
+    #: Seconds past ``collect_after`` (how long the mark has been due).
+    overdue_seconds: float = 0.0
 
 
 class GcRepo(abc.ABC):
@@ -108,7 +115,8 @@ class GcRepo(abc.ABC):
         now - retention_days, and beyond the newest ``retention_max_items``
         by datetime. Both None means ALL item ids — that is how
         ``list_gc_collections`` expresses the archive path. Batched by
-        ``limit``; the periodic sweep drains large backlogs across ticks."""
+        ``limit``; the periodic sweep drains large backlogs across ticks.
+        A query error is RAISED, never returned as "no items"."""
 
     @abc.abstractmethod
     async def mark_asset_prefix(
@@ -125,8 +133,15 @@ class GcRepo(abc.ABC):
 
     @abc.abstractmethod
     async def delete_item(self, item_id: str, collection_id: str) -> bool:
-        """``pgstac.delete_item`` — failure-tolerant (an item already gone, or
-        a pgstac-less dev DB, must not kill the sweep). True on success."""
+        """``pgstac.delete_item``. True on success. A database error is logged
+        and RAISED (the sweep logs and counts it and moves on, so one failing
+        item cannot kill the tick, and a failure never looks like success)."""
+
+    @abc.abstractmethod
+    async def item_exists(self, item_id: str, collection_id: str) -> bool:
+        """True while the item is still in the catalog. The collector's guard:
+        bytes are never removed from under a live catalog item (#223). Raises
+        on a database error."""
 
     @abc.abstractmethod
     async def list_due_marks(self, limit: int) -> list[DueMark]:
@@ -135,6 +150,17 @@ class GcRepo(abc.ABC):
     @abc.abstractmethod
     async def record_collected(self, mark_id: str) -> None:
         """Stamp ``collected_at`` (and clear any prior error)."""
+
+    @abc.abstractmethod
+    async def supersede_mark(
+        self, mark_id: str, note: str, collection_id: str, item_id: str
+    ) -> bool:
+        """Close an open mark WITHOUT deleting any bytes (``collected_at =
+        now()``, ``error = note``) — but ONLY if the catalog item still exists,
+        decided in the same statement as the close. Returns False (mark left
+        open, to be collected normally) when the item is gone, which closes
+        the race with a concurrent retention delete (#223). A later delete of
+        the item writes a fresh mark with a full grace period."""
 
     @abc.abstractmethod
     async def record_collect_error(self, mark_id: str, error: str) -> None:
@@ -190,7 +216,8 @@ class PgGcRepo(GcRepo):
         # parameterised over NULLs, because `OFFSET NULL` is an error, not a
         # no-op.
         async with await self._connect() as conn:
-            # pgstac may be absent on a dev/unit DB — treat as no items.
+            # A failure here is logged and re-raised (#223); silently
+            # returning [] would switch retention off with no trace.
             try:
                 if retention_days is None and retention_max_items is None:
                     # archived (or a settings row with no rule at all)
@@ -225,7 +252,10 @@ class PgGcRepo(GcRepo):
                     cur = await conn.execute(sql, tuple(params))
                 rows = await cur.fetchall()
             except Exception:
-                return []
+                # Not logged here: the sweep logs every failure once, with
+                # identifiers, including connection failures that never reach
+                # this try (#223). Re-raise so it is never "no items".
+                raise
         return [str(r[0]) for r in rows]
 
     async def mark_asset_prefix(  # pragma: no cover
@@ -249,18 +279,34 @@ class PgGcRepo(GcRepo):
                 return True
             except Exception:
                 await conn.rollback()
-                return False
+                raise  # logged once by the sweep, which also sees connect errors
+
+    async def item_exists(self, item_id: str, collection_id: str) -> bool:  # pragma: no cover
+        async with await self._connect() as conn:
+            cur = await conn.execute(
+                "SELECT 1 FROM pgstac.items WHERE id = %s AND collection = %s LIMIT 1",
+                (item_id, collection_id),
+            )
+            return await cur.fetchone() is not None
 
     async def list_due_marks(self, limit: int) -> list[DueMark]:  # pragma: no cover
         async with await self._connect() as conn:
             cur = await conn.execute(
-                "SELECT id, object_key FROM stac_higher.asset_gc"
+                "SELECT id, object_key, collection_id, item_id,"
+                "       extract(epoch FROM (now() - collect_after))::float8"
+                "  FROM stac_higher.asset_gc"
                 " WHERE collected_at IS NULL AND collect_after <= now()"
                 " ORDER BY collect_after LIMIT %s",
                 (limit,),
             )
             rows = await cur.fetchall()
-        return [DueMark(id=str(r[0]), object_key=r[1]) for r in rows]
+        return [
+            DueMark(
+                id=str(r[0]), object_key=r[1], collection_id=r[2], item_id=r[3],
+                overdue_seconds=float(r[4]),
+            )
+            for r in rows
+        ]
 
     async def record_collected(self, mark_id: str) -> None:  # pragma: no cover
         async with await self._connect() as conn:
@@ -277,3 +323,18 @@ class PgGcRepo(GcRepo):
                 (error, mark_id),
             )
             await conn.commit()
+
+    async def supersede_mark(  # pragma: no cover
+        self, mark_id: str, note: str, collection_id: str, item_id: str
+    ) -> bool:
+        async with await self._connect() as conn:
+            cur = await conn.execute(
+                "UPDATE stac_higher.asset_gc SET collected_at = now(), error = %s"
+                " WHERE id = %s AND collected_at IS NULL"
+                "   AND EXISTS (SELECT 1 FROM pgstac.items"
+                "                WHERE id = %s AND collection = %s)",
+                (note, mark_id, item_id, collection_id),
+            )
+            closed = (cur.rowcount or 0) > 0
+            await conn.commit()
+            return closed
