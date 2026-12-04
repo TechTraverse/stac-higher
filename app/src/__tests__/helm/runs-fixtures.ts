@@ -82,3 +82,38 @@ export function shared(
 export function release(ns: string, values: object = {}, releaseName = "stac-higher", valuesFiles: string[] = scenario("base")) {
   return { valuesFiles, values: mergeValues(values, { identity: { namespace: ns } }), releaseName, namespace: ns };
 }
+
+/** The cluster-scoped kinds the chart renders (R-12: a new one must be listed here, releases.test.ts checks). */
+export const CLUSTER_KINDS = [
+  "Namespace",
+  "ValidatingAdmissionPolicy",
+  "ValidatingAdmissionPolicyBinding",
+  "WorkloadPriorityClass",
+  "ResourceFlavor",
+  "ClusterQueue",
+  "NodeClass",
+  "NodePool",
+];
+
+/**
+ * A deep copy of `value` (rendered objects of a release in namespace `ns`) with its names mapped back to the legacy
+ * release's (namespace stac-higher): a string equal to `ns` becomes `stac-higher`; then, in this order,
+ * `<ns>-runs-process-runs` -> `process-runs`, `<ns>-runs-interactive` -> `interactive`, `<ns>-runs-triggered` ->
+ * `triggered`, `system:serviceaccount:<ns>:` -> `system:serviceaccount:stac-higher:`, `<ns>-runs` -> `stac-higher-runs`.
+ */
+export function asLegacy(value: unknown, ns: string): unknown {
+  if (typeof value === "string") {
+    if (value === ns) return "stac-higher";
+    return value
+      .split(`${ns}-runs-process-runs`).join("process-runs")
+      .split(`${ns}-runs-interactive`).join("interactive")
+      .split(`${ns}-runs-triggered`).join("triggered")
+      .split(`system:serviceaccount:${ns}:`).join("system:serviceaccount:stac-higher:")
+      .split(`${ns}-runs`).join("stac-higher-runs");
+  }
+  if (Array.isArray(value)) return value.map((v) => asLegacy(v, ns));
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, asLegacy(v, ns)]));
+  }
+  return value;
+}

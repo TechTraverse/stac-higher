@@ -55,7 +55,7 @@ spec:
   template:
     metadata:
       labels:
-        {{ include "stac-higher.runsFlavorLabel" $ }}: {{ $name }}
+        {{ include "stac-higher.runsFlavorLabel" $ }}: {{ include "stac-higher.runsClusterName" (dict "root" $ "name" $name) }}
     spec:
       nodeClassRef:
         group: eks.amazonaws.com

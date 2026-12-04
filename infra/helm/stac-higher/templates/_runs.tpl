@@ -49,16 +49,56 @@ stac-higher.runsPrefix. (dict "root" $ "name" <stac-higher-runs...>)
 {{- end -}}
 
 {{/*
+R-12 (plan D2): a Kueue name (ClusterQueue, WorkloadPriorityClass, ResourceFlavor) and a derived dedicated family's
+stac-higher.io/flavor label value: the legacy release keeps the bare name, any other release prefixes it with
+stac-higher.runsPrefix. Every non-legacy one contains -runs-; the bare names never do (validateRunsNames refuses
+family names containing -runs-). (dict "root" $ "name" <legacy name>)
+*/}}
+{{- define "stac-higher.runsClusterName" -}}
+{{- if include "stac-higher.runsLegacy" .root -}}
+{{- .name -}}
+{{- else -}}
+{{- printf "%s-%s" (include "stac-higher.runsPrefix" .root) .name -}}
+{{- end -}}
+{{- end -}}
+
+{{/* R-12 (plan D4): the release's WorkloadPriorityClass per logical priority (JSON object). */}}
+{{- define "stac-higher.runsPriorityClasses" -}}
+{{- $out := dict -}}
+{{- range $p := list "interactive" "triggered" -}}
+{{- $_ := set $out $p (include "stac-higher.runsClusterName" (dict "root" $ "name" $p)) -}}
+{{- end -}}
+{{- toJson $out -}}
+{{- end -}}
+
+{{/*
 R-12 (plan D3): the guards that keep two releases' derived names apart. A release namespace containing -runs- or
 ending in -runs could derive another release's names (or be another release's runs namespace), so it is refused.
-Every derived name that is a DNS label or a label value is at most 63 characters, or the render fails naming it.
+A family name containing -runs- could equal another release's prefixed name, so it is refused. Every derived name
+that is a DNS label or a label value is at most 63 characters, or the render fails naming it: the runs namespace, and
+with processRuns.clusterObjects the NodeClass and NodePools (with processRuns.nodes.enabled) and, in kueue admission
+mode, the ClusterQueue, the WorkloadPriorityClasses and the ResourceFlavors (a derived family's also its label value).
 */}}
 {{- define "stac-higher.validateRunsNames" -}}
 {{- $ns := .Release.Namespace -}}
 {{- if or (contains "-runs-" $ns) (hasSuffix "-runs" $ns) -}}
 {{- fail (printf "release namespace %q contains \"-runs-\" or ends in \"-runs\": the runs plane's cluster-scoped names are <namespace>-runs-..., so this namespace could derive another release's names (docs/ISSUES.md I-190); install into a namespace without -runs" $ns) -}}
 {{- end -}}
+{{- range $name := keys (include "stac-higher.runsFamilies" . | fromJson) | sortAlpha -}}
+{{- if contains "-runs-" $name -}}
+{{- fail (printf "processRuns.families.%s: a family name may not contain \"-runs-\" (another release's names are <namespace>-runs-<name>, docs/ISSUES.md I-190); rename the family" $name) -}}
+{{- end -}}
+{{- end -}}
 {{- $names := list (list "runs Namespace" (include "stac-higher.runsNamespace" .) "the release namespace (or set processRuns.namespace)") -}}
+{{- if and .Values.processRuns.clusterObjects (ne .Values.processRuns.admission "postgres") -}}
+{{- $names = append $names (list "ClusterQueue" (include "stac-higher.runsClusterName" (dict "root" $ "name" "process-runs")) "the release namespace") -}}
+{{- range $p := list "interactive" "triggered" -}}
+{{- $names = append $names (list "WorkloadPriorityClass" (include "stac-higher.runsClusterName" (dict "root" $ "name" $p)) "the release namespace") -}}
+{{- end -}}
+{{- range $name := include "stac-higher.runsFamiliesOrdered" . | fromJsonArray -}}
+{{- $names = append $names (list "ResourceFlavor" (include "stac-higher.runsClusterName" (dict "root" $ "name" $name)) (printf "the release namespace or the family name processRuns.families.%s" $name)) -}}
+{{- end -}}
+{{- end -}}
 {{- if and .Values.processRuns.clusterObjects .Values.processRuns.nodes.enabled -}}
 {{- $names = append $names (list "NodeClass" (include "stac-higher.runsNodeClassName" .) "the release namespace (or set processRuns.nodes.nodeClass.name)") -}}
 {{- range $name := include "stac-higher.runsFamiliesOrdered" . | fromJsonArray -}}
@@ -145,7 +185,7 @@ and nodePool (validateRuns refuses them stated beside it, plan D2).
 
 {{/*
 One family's ResourceFlavor spec (R8-R6; JSON object, {} for none): a dedicated family's flavor carries its node
-label and TOLERATES the runs taint (Kueue injects both on admission); only extraTaints (GPU) are nodeTaints, which a
+label (value stac-higher.runsClusterName of the family, R-12) and TOLERATES the runs taint (Kueue injects both on admission); only extraTaints (GPU) are nodeTaints, which a
 workload must tolerate itself. K-11 (plan D5): a family with placement carries its nodeSelector as nodeLabels; the
 default family's flavor tolerates (injects) its tolerations, any other's has them as nodeTaints.
 (dict "root" $ "name" <family> "family" <normalised family>)
@@ -165,7 +205,7 @@ default family's flavor tolerates (injects) its tolerations, any other's has the
 {{- end -}}
 {{- else -}}
 {{- if $f.dedicatedNodes -}}
-{{- $_ := set $spec "nodeLabels" (dict (include "stac-higher.runsFlavorLabel" $r) .name) -}}
+{{- $_ := set $spec "nodeLabels" (dict (include "stac-higher.runsFlavorLabel" $r) (include "stac-higher.runsClusterName" (dict "root" $r "name" .name))) -}}
 {{- $_ := set $spec "tolerations" (list (include "stac-higher.runsToleration" $r | fromJson)) -}}
 {{- end -}}
 {{- with include "stac-higher.runsExtraTaints" $f | fromJsonArray -}}
@@ -264,7 +304,7 @@ taint it does not tolerate; the chart's derived flavors never do (README "Image 
 {{- range $g := include "stac-higher.runsKueueCandidates" (dict "root" $ "selector" ($b.node_selector | default dict) "tolerations" ($b.tolerations | default list) "gpu" $f.gpuResource) | fromJsonArray -}}
 {{- if ne $g $name -}}
 {{- $labels := keys ((include "stac-higher.runsFlavorSpec" (dict "root" $ "name" $g "family" (get $fams $g)) | fromJson).nodeLabels | default dict) | sortAlpha | join ", " | default "none" -}}
-{{- $problems = append $problems (printf "processRuns.families: Kueue would admit %s's runs on flavor %s when %s's own flavor is full or not first (it checks only its own node labels [%s] and taints): every other family's flavor must reject %s's pods by a node label key %s's selector names with another value, or by a NoSchedule or NoExecute taint %s's runs do not tolerate; otherwise use processRuns.admission: postgres" $name $g $name $labels $name $name $name) -}}
+{{- $problems = append $problems (printf "processRuns.families: Kueue would admit %s's runs on flavor %s when %s's own flavor is full or not first (it checks only its own node labels [%s] and taints): every other family's flavor must reject %s's pods by a node label key %s's selector names with another value, or by a NoSchedule or NoExecute taint %s's runs do not tolerate; otherwise use processRuns.admission: postgres" $name (include "stac-higher.runsClusterName" (dict "root" $ "name" $g)) $name $labels $name $name $name) -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}
@@ -275,7 +315,7 @@ taint it does not tolerate; the chart's derived flavors never do (README "Image 
 {{- range $g := $scan -}}
 {{- if ne $g $def -}}
 {{- $labels := keys ((include "stac-higher.runsFlavorSpec" (dict "root" $ "name" $g "family" (get $fams $g)) | fromJson).nodeLabels | default dict) | sortAlpha | join ", " | default "none" -}}
-{{- $problems = append $problems (printf "processRuns.families: Kueue would admit image scans on flavor %s when the default family %s's flavor is full or not first (it checks only its own node labels [%s] and taints; a scan has no selector and no tolerations): every other family's flavor must have a NoSchedule or NoExecute taint a scan does not tolerate; otherwise use processRuns.admission: postgres" $g $def $labels) -}}
+{{- $problems = append $problems (printf "processRuns.families: Kueue would admit image scans on flavor %s when the default family %s's flavor is full or not first (it checks only its own node labels [%s] and taints; a scan has no selector and no tolerations): every other family's flavor must have a NoSchedule or NoExecute taint a scan does not tolerate; otherwise use processRuns.admission: postgres" (include "stac-higher.runsClusterName" (dict "root" $ "name" $g)) $def $labels) -}}
 {{- end -}}
 {{- end -}}
 {{- if $problems -}}
@@ -356,7 +396,8 @@ toleration is Equal with a non-empty value. (list of tolerations) -> JSON array
 The backend.kubernetes block every profile of a family carries (JSON object; K-5's five keys). K-10 review: in
 postgres admission mode without queue (run Jobs name no LocalQueue; the pipeline reads a missing queue as null).
 K-11 (plan D1): a family with placement carries its nodeSelector and tolerations verbatim instead of the derived
-label and taint; every other key is derived as for any family.
+label and taint; every other key is derived as for any family. R-12: the derived label's value is
+stac-higher.runsClusterName of the family; queue is the LocalQueue, namespaced, so its name never changes.
 (dict "root" $ "name" <family> "family" <normalised family>)
 */}}
 {{- define "stac-higher.runsBackendBlock" -}}
@@ -367,7 +408,7 @@ label and taint; every other key is derived as for any family.
 {{- $sel = $f.placement.nodeSelector -}}
 {{- $tols = $f.placement.tolerations | default list -}}
 {{- else if $f.dedicatedNodes -}}
-{{- $_ := set $sel (include "stac-higher.runsFlavorLabel" .root) .name -}}
+{{- $_ := set $sel (include "stac-higher.runsFlavorLabel" .root) (include "stac-higher.runsClusterName" (dict "root" .root "name" .name)) -}}
 {{- $tols = append $tols (include "stac-higher.runsToleration" .root | fromJson) -}}
 {{- end -}}
 {{- range $t := $f.extraTaints -}}
@@ -513,6 +554,11 @@ the other has every run refused at create. */ -}}
 {{- end -}}
 {{- if hasKey $penv "PROCESS_K8S_SCAN_PLACEMENT" -}}
 {{- fail "pipeline.env.PROCESS_K8S_SCAN_PLACEMENT is set by the chart (processRuns.admission: postgres, from processRuns.defaultFamily's placement); remove it" -}}
+{{- end -}}
+{{- /* R-12 (plan D4): the release's priority classes are the chart's; names the cluster does not have are refused by
+[priority-class] at create. */ -}}
+{{- if hasKey $penv "PROCESS_K8S_PRIORITY_CLASSES" -}}
+{{- fail "pipeline.env.PROCESS_K8S_PRIORITY_CLASSES is set by the chart (the release's WorkloadPriorityClasses, stac-higher.runsPriorityClasses); remove it" -}}
 {{- end -}}
 {{- $all := include "stac-higher.runsAllFamilies" . | fromJson -}}
 {{- if ne $pr.admission "postgres" -}}
@@ -925,8 +971,10 @@ postgres-admission.test.ts pin the bytes and the rendered objects), never retype
 through the template parser. Each document gets the chart's labels and its parameters: the runs namespace
 (LocalQueue metadata.namespace, every binding's namespaceSelector) and the pipeline identity (the one literal in
 the pod-update policy's match condition, replaced exactly once or the render fails). R-12: each policy's and
-binding's name, and a binding's policyName, take the release's prefix (stac-higher.runsPrefixed), set on the parsed
-document.
+binding's name, and a binding's policyName, take the release's prefix (stac-higher.runsPrefixed), a
+WorkloadPriorityClass's name and the LocalQueue's clusterQueue the release's Kueue names (stac-higher.runsClusterName),
+set on the parsed document; the [priority-class] rule's list and message are substituted in the text, each exactly
+as often as expected or the render fails.
 (dict "root" $ "file" <name> ["dir" <dir under files/ and infra/, default kueue/common>])
 */}}
 {{- define "stac-higher.runsCommonFile" -}}
@@ -945,6 +993,17 @@ document.
 {{- fail (printf "%s: the pipeline identity %q occurs %d times, expected once (the policy changed; update templates/_runs.tpl)" $path $literal (int $n)) -}}
 {{- end -}}
 {{- $text = replace $literal (printf "system:serviceaccount:%s:%s" $v.identity.namespace $v.identity.serviceAccounts.pipeline) $text -}}
+{{- /* R-12 (plan D5): the [priority-class] rule's list and message name the release's classes: once each in the
+kueue policy, never in the postgres variant (which has no such rule). */ -}}
+{{- $classes := include "stac-higher.runsPriorityClasses" $r | fromJson -}}
+{{- $want := ternary 0 1 (eq $dir "kubernetes/postgres-admission") -}}
+{{- range $pair := list (list "['interactive', 'triggered']" (printf "['%s', '%s']" $classes.interactive $classes.triggered)) (list "'interactive' or 'triggered'" (printf "'%s' or '%s'" $classes.interactive $classes.triggered)) -}}
+{{- $n := sub (len (splitList (index $pair 0) $text)) 1 -}}
+{{- if ne (int $n) (int $want) -}}
+{{- fail (printf "%s: the priority-class literal %q occurs %d times, expected %d (the policy changed; update templates/_runs.tpl)" $path (index $pair 0) (int $n) (int $want)) -}}
+{{- end -}}
+{{- $text = replace (index $pair 0) (index $pair 1) $text -}}
+{{- end -}}
 {{- end -}}
 {{- $labels := include "stac-higher.labels" (dict "root" $r "component" "process-runs") | fromYaml -}}
 {{- range $raw := regexSplit "(?m)^---[ \\t]*$" $text -1 -}}
@@ -957,6 +1016,10 @@ document.
 {{- $_ := set $doc.metadata "labels" (merge (deepCopy ($doc.metadata.labels | default dict)) $labels) -}}
 {{- if eq $doc.kind "LocalQueue" -}}
 {{- $_ := set $doc.metadata "namespace" (include "stac-higher.runsNamespace" $r) -}}
+{{- $_ := set $doc.spec "clusterQueue" (include "stac-higher.runsClusterName" (dict "root" $r "name" $doc.spec.clusterQueue)) -}}
+{{- end -}}
+{{- if eq $doc.kind "WorkloadPriorityClass" -}}
+{{- $_ := set $doc.metadata "name" (include "stac-higher.runsClusterName" (dict "root" $r "name" $doc.metadata.name)) -}}
 {{- end -}}
 {{- if has $doc.kind (list "ValidatingAdmissionPolicy" "ValidatingAdmissionPolicyBinding") -}}
 {{- $_ := set $doc.metadata "name" (include "stac-higher.runsPrefixed" (dict "root" $r "name" $doc.metadata.name)) -}}

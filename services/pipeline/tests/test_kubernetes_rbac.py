@@ -165,7 +165,10 @@ def test_the_manifests_agree_with_the_settings_and_the_chart():
         "name": values["identity"]["serviceAccounts"]["pipeline"],
         "namespace": values["identity"]["namespace"],
     }]
-    assert values["processRuns"]["namespace"] == DEFAULT_PROCESS_K8S_NAMESPACE
+    # R-12: the chart's default runs namespace is <release namespace>-runs, which in the
+    # legacy release's namespace (identity.namespace's default) is the executor's default.
+    assert values["processRuns"]["namespace"] == ""
+    assert f'{values["identity"]["namespace"]}-runs' == DEFAULT_PROCESS_K8S_NAMESPACE
 
 
 def _restricted_violations(pod: dict) -> list[str]:

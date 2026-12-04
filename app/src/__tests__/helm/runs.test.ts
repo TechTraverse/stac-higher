@@ -15,6 +15,7 @@ import {
   scenario,
   stripChartMetadata,
 } from "../../../../infra/helm/stac-higher/tests/render.mjs";
+import { asLegacy, release } from "./runs-fixtures";
 
 export const FIXTURE = JSON.parse(
   readFileSync(join(REPO_DIR, "tests/contract-fixtures/process-k8s-cluster.json"), "utf8"),
@@ -228,6 +229,16 @@ describe.skipIf(!helmReady())("runs plane: namespace and RBAC", () => {
   it("RBAC and isolation equal infra/kubernetes", () => {
     const want = loadYamlDir(join(REPO_DIR, "infra/kubernetes")) as Doc[];
     const got = render().filter(isRunsK8sObject).map(stripChartMetadata) as Doc[];
+    const byKey = (docs: Doc[]) => Object.fromEntries(docs.map((d) => [key(d), d]));
+    expect(byKey(got)).toEqual(byKey(want));
+    expect(got).toHaveLength(want.length);
+  });
+
+  it("a second release's RBAC and isolation equal infra/kubernetes modulo its names (R-12)", () => {
+    const want = loadYamlDir(join(REPO_DIR, "infra/kubernetes")) as Doc[];
+    const r = renderChart(release("second"));
+    expect(r.ok, r.stderr).toBe(true);
+    const got = (asLegacy(r.docs.map(stripChartMetadata), "second") as Doc[]).filter(isRunsK8sObject);
     const byKey = (docs: Doc[]) => Object.fromEntries(docs.map((d) => [key(d), d]));
     expect(byKey(got)).toEqual(byKey(want));
     expect(got).toHaveLength(want.length);

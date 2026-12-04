@@ -9,18 +9,24 @@ vals=$chart/tests/values
 kube=1.34.0
 mkdir -p "$out"
 
-run() {
-  local name=$1
-  shift
+# run_as <release> <namespace> <scenario> <values files...>
+run_as() {
+  local release=$1 namespace=$2 name=$3
+  shift 3
   local args=()
   local f
   for f in "$@"; do args+=(-f "$f"); done
   echo "== $name"
-  helm lint --strict --namespace stac-higher --kube-version "$kube" "$chart" "${args[@]}" \
+  helm lint --strict --namespace "$namespace" --kube-version "$kube" "$chart" "${args[@]}" \
     || { echo "FAILED: helm lint, scenario $name" >&2; exit 1; }
-  helm template stac-higher "$chart" --namespace stac-higher --kube-version "$kube" "${args[@]}" \
+  helm template "$release" "$chart" --namespace "$namespace" --kube-version "$kube" "${args[@]}" \
     > "$out/$name.yaml" \
     || { echo "FAILED: helm template, scenario $name" >&2; exit 1; }
+}
+
+# run <scenario> <values files...>: release stac-higher in namespace stac-higher (the legacy release, R-12).
+run() {
+  run_as stac-higher stac-higher "$@"
 }
 
 run base "$vals/base.yaml"
@@ -37,3 +43,6 @@ run cluster-owned "$vals/base.yaml" "$vals/cluster-owned.yaml"
 run gpu-family "$vals/base.yaml" "$vals/gpu-family.yaml"
 run nodes-external "$vals/base.yaml" "$vals/nodes-external.yaml"
 run existing-pool "$vals/base.yaml" "$vals/existing-pool.yaml"
+# R-12: a second release in namespace "second" (names derived from the namespace), in each admission mode.
+run_as second second second-release "$vals/base.yaml" "$vals/gpu-family.yaml" "$vals/second-release.yaml"
+run_as second second second-release-postgres "$vals/base.yaml" "$vals/existing-pool.yaml" "$vals/second-release.yaml"
