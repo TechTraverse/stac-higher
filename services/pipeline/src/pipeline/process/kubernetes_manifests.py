@@ -339,7 +339,10 @@ def build_job(spec: RunSpec, *, name: str, ctx: JobContext, pull_secret: str | N
     # K-10: Kueue's two labels only where Kueue admits the Job.
     kueue_labels = {} if ctx.admission == "postgres" else {
         QUEUE_LABEL: block.queue or ctx.default_queue,
-        PRIORITY_LABEL: ctx.priority_classes[priority],
+        # An unknown logical priority passes through unmapped, so the
+        # admission policy's [priority-class] refuses it and the run dies
+        # naming the refusal (K-6), rather than a KeyError before submit.
+        PRIORITY_LABEL: ctx.priority_classes.get(priority, priority),
     }
     return {
         "apiVersion": "batch/v1",

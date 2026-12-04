@@ -342,6 +342,17 @@ def test_the_priority_label_names_the_configured_class():
     assert [j["metadata"]["labels"][km.PRIORITY_LABEL] for j in (interactive, triggered, scan)] == [
         "x-runs-interactive", "x-runs-triggered", "x-runs-triggered",
     ]
+
+
+def test_an_unknown_priority_passes_through_for_the_policy_to_refuse():
+    """R-12: a priority outside the mapping is labelled as given, so the
+    admission policy's [priority-class] refuses the Job and the run dies naming
+    it (the kind case test_a_run_with_an_unknown_priority_dies_rather_than_requeues),
+    instead of build_job raising before submit."""
+    for classes in (km.DEFAULT_PRIORITY_CLASSES, CUSTOM_CLASSES):
+        ctx = dataclasses.replace(CTX, priority_classes=classes)
+        job = km.build_job(_spec(priority="urgent"), name=NAME, ctx=ctx, pull_secret=None)
+        assert job["metadata"]["labels"][km.PRIORITY_LABEL] == "urgent"
     # Postgres mode: no Kueue label at all, whatever the mapping.
     pg = dataclasses.replace(ctx, admission="postgres")
     assert km.PRIORITY_LABEL not in km.build_job(
