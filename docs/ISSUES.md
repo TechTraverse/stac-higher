@@ -1979,7 +1979,11 @@ rotator, sets `clientConfig.caBundle` alone. `scripts/check-kueue.sh` fails
 when a Kueue release's webhooks differ from `infra/kueue/webhooks.txt`. The
 kind leg installs Kueue this way, proves it still admits, preempts and
 validates, and that with Kueue stopped a Deployment in `default` still
-creates while a run Job is refused. **Residual:** the cluster installer (K-8)
+creates while a run Job is refused. On Kubernetes 1.34 that refusal is
+immediate; on 1.37 the API server waits out the webhook call and the
+executor's 10 s request timeout ends first, so the run requeues as
+infrastructure (`ExecutorUnavailable`) instead of reading a refusal; the
+Job is not admitted on either (K-12). **Residual:** the cluster installer (K-8)
 must apply the same transform; a plain `kubectl apply` of Kueue's manifests
 restores the coupling.
 - Tracked in: `scripts/kueue-narrow-webhooks.py`, `infra/kueue/README.md`; GitHub #16 (K-8).

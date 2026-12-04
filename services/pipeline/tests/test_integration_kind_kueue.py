@@ -734,6 +734,16 @@ def _ready_webhook_endpoints() -> int:
                if (endpoint.get("conditions") or {}).get("ready") is not False)
 
 
+def _refusal_or_unavailable() -> Exception | None:
+    """A dry-run run Job as the pipeline: the API's refusal, the executor's
+    ExecutorUnavailable when the server does not answer within the request
+    timeout, or None when admitted."""
+    try:
+        return _kind.refusal(DRY_RUN_JOBS, _kind.built_job())
+    except ExecutorUnavailable as err:
+        return err
+
+
 def test_kueues_webhooks_reach_only_the_runs_namespace():
     """Installed through scripts/kueue-narrow-webhooks.py, every Kueue webhook
     with a namespace selector matches only the runs namespace, so with Kueue
@@ -775,15 +785,19 @@ def test_kueues_webhooks_reach_only_the_runs_namespace():
         elsewhere = kubectl("create", "--dry-run=server", "-f", "-",
                             input=json.dumps(deployment), check=False)
         rec["deployment_elsewhere"] = (elsewhere.returncode, elsewhere.stderr.strip()[:300])
-        refused = _kind.refusal(DRY_RUN_JOBS, _kind.built_job())
-        rec["run_job"] = (getattr(refused, "status", None),
-                          getattr(refused, "server_message", None))
+        # K-12: Kubernetes 1.34 refuses at once (no endpoint for the webhook
+        # Service); 1.37 waits out the webhook call, and the executor's 10 s
+        # request timeout ends first (ExecutorUnavailable: the run requeues as
+        # infrastructure). Either way the Job is not admitted.
+        refused = _refusal_or_unavailable()
+        rec["run_job"] = (getattr(refused, "status", None) or type(refused).__name__
+                          if refused is not None else None,
+                          getattr(refused, "server_message", None) or str(refused or ""))
     finally:
         kubectl("-n", "kueue-system", "scale", "deploy/kueue-controller-manager", "--replicas=1")
         kubectl("-n", "kueue-system", "rollout", "status", "deploy/kueue-controller-manager",
                 "--timeout=300s", check=False, timeout=320)
-        _kind.wait_for(lambda: _kind.refusal(DRY_RUN_JOBS, _kind.built_job()),
-                       lambda err: err is None,
+        _kind.wait_for(_refusal_or_unavailable, lambda err: err is None,
                        what="Kueue's webhook answering again", timeout=120, interval=3)
     observe("kueue-down", **rec)
     assert rec["deployment_elsewhere"][0] == 0, (
