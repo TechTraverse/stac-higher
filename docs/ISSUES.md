@@ -1192,20 +1192,31 @@ A `processRuns` family may name a node pool the chart does not own
 (`families.<name>.placement`: a node selector and tolerations used
 verbatim, K-11; chart README "Two ways to place a family"). What then rests
 with the pool's owner, not the chart:
-- **Kueue mode places by order plus taint.** Kueue matches a pod only
-  against the label keys of the flavor it tries, so a non-default explicit
-  family's flavor comes first in the ClusterQueue and must have a
-  `NoSchedule` or `NoExecute` taint (one of the family's tolerations): its
-  own runs are assigned it first, everything else skips it (I-195). A pool
-  whose only taints are `PreferNoSchedule` can be a non-default family in
-  postgres mode only. Because order and taint alone miss some layouts (an
-  explicit default beside a derived CPU family; two explicit families where
-  one tolerates every taint of the other), the render simulates Kueue's
-  flavor assignment for a pod of every family and for a scan, and refuses
-  any family Kueue would place on another family's flavor. The simulation
+- **Kueue mode: no flavor but a family's own may admit its pods.** Kueue
+  matches a pod only against the label keys of the flavor it tries, and
+  under its default `whenCanPreempt: TryNextFlavor` moves on to a later
+  flavor whenever one has no room, so any flavor that admits a pod can be
+  chosen. The chart lists non-default explicit families' flavors first,
+  requires each to have a `NoSchedule` or `NoExecute` taint (one of the
+  family's tolerations; a pool whose only taints are `PreferNoSchedule` can
+  be a non-default family in postgres mode only), and simulates Kueue's
+  flavor assignment for a pod of every family and for a scan: it refuses
+  any layout where a flavor other than the family's own (for a scan, the
+  default family's) would admit the pod. In practice an explicit family
+  beside others works in kueue mode only when every other family's flavor
+  rejects its pods, by a label key its selector names with another value or
+  by a taint it does not tolerate. The chart's derived CPU flavors never do
+  (no taint a run lacks; a label key, `stac-higher.io/flavor`, explicit pods
+  do not constrain), so an explicit family cannot sit beside a derived CPU
+  family in kueue mode: every CPU family goes on its own tainted pool,
+  told apart by one label key, or the deployment uses postgres admission.
+  A ClusterQueue per explicit family would be the real fix. The simulation
   follows Kueue's rules as the chart reads them (own label keys, untolerated
-  `NoSchedule`/`NoExecute` taints, zero quota for a requested resource); a
-  Kueue release that assigns flavors differently would need it revisited.
+  `NoSchedule`/`NoExecute` taints, zero quota for a requested resource,
+  fall-through to later flavors); a Kueue release that assigns flavors
+  differently would need it revisited. Kueue-mode flavor choice for
+  explicit families is proven by render tests only: no kind leg runs an
+  explicit family under Kueue.
 - **Nothing about the pool is checked.** The chart cannot see the cluster:
   not that any node carries the selector's labels, not that the taints match
   the tolerations, not how many runs the pool holds. A placement that matches
@@ -2673,11 +2684,12 @@ the flavor's label and toleration injected (I-195); the NodePool headroom is
 enough when the quota is full; the placement policy admits every Job the
 executor builds and refuses one with another family's or a hand-made
 placement. The R-11 issue carries the ordered list. For a family with an
-explicit `placement` (K-11, I-198), both kind legs run a run of a
-non-default such family (the kind values' `existing-pool`) on a real API
-server and, in kueue mode, Kueue assigns it that family's flavor; the
-default family's explicit placement on a tainted pool, scans included, is
-proven only on the first deployment (GitHub #275).
+explicit `placement` (K-11, I-198), the postgres kind leg runs a run of a
+non-default such family (the postgres kind values' `existing-pool`) on a
+real API server; the kueue leg has no such family (I-198), so Kueue's
+flavor choice for one is render-proven only, and the default family's
+explicit placement on a tainted pool, scans included, is proven only on the
+first deployment (GitHub #275).
 
 Tracked in: GitHub #147.
 
@@ -2758,12 +2770,16 @@ explicit `placement` (K-11, I-198) follows the same rule: the default
 family's flavor carries its tolerations and Kueue injects them into a scan;
 any other such family's tolerations are its flavor's `nodeTaints`. Kueue
 matches a pod's node selector only against the label keys of the flavor it
-is trying (proven on the kind leg: an explicit family's run was assigned the
-label-less `cpu-default` flavor listed before its own), so such flavors come
-first in the ClusterQueue, before the default, and each must carry a
-`NoSchedule` or `NoExecute` taint (the render refuses one without; Kueue
-ignores `PreferNoSchedule`): its own runs are assigned it, scans and other
-families' runs skip it on the taint.
+is trying (seen on the kind leg: an explicit family's run was assigned the
+label-less `cpu-default` flavor listed before its own) and falls through to
+later flavors when one has no room, so such flavors come first in the
+ClusterQueue, each must carry a `NoSchedule` or `NoExecute` taint (Kueue
+ignores `PreferNoSchedule`), and the render refuses any layout where a scan
+could be admitted on a flavor other than the default family's, or a
+family's runs on any flavor but their own. The chart's derived CPU flavors
+reject no explicit pod, so in kueue mode an explicit family cannot sit
+beside one (I-198); a ClusterQueue per explicit family would be the real
+fix.
 
 ### I-196 · What the `isolated` level still allows 🟡
 

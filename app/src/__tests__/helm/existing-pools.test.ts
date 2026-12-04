@@ -124,11 +124,13 @@ describe.skipIf(!helmReady())("explicit placement: values contract", () => {
       "processRuns.families.shared.placement",
       "processRuns.families.pool-b",
     );
-    // The kind shape: a default family without dedicated nodes beside an explicit family (D7: only families
-    // without placement must be dedicated to be told apart).
-    renders(
+    // The kind postgres shape: a default family without dedicated nodes beside an explicit family (D7: only families
+    // without placement must be dedicated to be told apart). In kueue mode Kueue could assign the explicit family's
+    // runs the default's flavor (no labels, no taints), which the render refuses.
+    failsNaming(
       shared({}, "kueue", false, { defaultFamily: "cpu-default", families: { "cpu-default": { enabled: true, dedicatedNodes: false } } }),
-      "kind shape",
+      "processRuns.families",
+      "Kueue would admit shared's runs on flavor cpu-default",
     );
     renders(
       shared({}, "postgres", true, { defaultFamily: "cpu-default", families: { "cpu-default": { enabled: true, dedicatedNodes: false } } }),
@@ -183,6 +185,11 @@ const POOL_B = {
     { key: "example.com/pool", operator: "Equal", value: "b", effect: "NoSchedule" },
     { key: "example.com/spot", operator: "Exists", effect: "NoExecute" },
   ],
+};
+/** A third pool on the same label key as POOL and POOL_B, with its own taint. */
+const POOL_A = {
+  nodeSelector: { "example.com/pool": "a" },
+  tolerations: [{ key: "example.com/pool", operator: "Equal", value: "a", effect: "NoSchedule" }],
 };
 /** `shared` plus family pool-b on POOL_B, which cpu-large maps to. */
 const withPoolB = (admission: "kueue" | "postgres" = "kueue") =>
@@ -256,26 +263,25 @@ describe.skipIf(!helmReady())("explicit placement: one source, both modes", () =
     const names = (docs: Doc[]) => docs.find((d) => d.kind === "ClusterQueue").spec.resourceGroups[0].flavors.map((f: any) => f.name);
     expect(names(render(withPoolB()))).toEqual(["pool-b", "shared"]);
     expect(names(render(shared()))).toEqual(["shared"]);
-    // A derived, dedicated default family and a derived GPU family keep their order after the explicit one.
+    // All-explicit CPU families on distinct tainted pools (one label key, other values) and a derived GPU family:
+    // the explicit non-default first, then the default, then the derived family.
     const mixed = {
       config: { hardwareProfiles: { version: 1, profiles: [...EKS_CPU.profiles, GPU_PROFILE] } },
       ...shared({}, "kueue", false, {
-        defaultFamily: "cpu-default",
-        families: { "cpu-default": { enabled: true }, "gpu-l4": GPU_FAMILY, "a-pool": { placement: POOL_B, quota: { cpu: 8, memoryGi: 32 } } },
-        profileFamilies: { "gpu-l4": "gpu-l4" },
+        families: { "gpu-l4": GPU_FAMILY, "a-pool": { placement: POOL_A, quota: { cpu: 8, memoryGi: 32 } } },
+        profileFamilies: { "gpu-l4": "gpu-l4", "cpu-large": "a-pool" },
       }),
     };
-    expect(names(render(mixed))).toEqual(["a-pool", "shared", "cpu-default", "gpu-l4"]);
+    expect(names(render(mixed))).toEqual(["a-pool", "shared", "gpu-l4"]);
     // The ResourceFlavor documents and the placement policy keep the default-first order.
     const docs = render(mixed);
-    expect(docs.filter((d) => d.kind === "ResourceFlavor").map((d) => d.metadata.name)).toEqual(["cpu-default", "a-pool", "gpu-l4", "shared"]);
+    expect(docs.filter((d) => d.kind === "ResourceFlavor").map((d) => d.metadata.name)).toEqual(["shared", "a-pool", "gpu-l4"]);
   });
 
   it("kueue mode: an explicit family other than the default must be tainted", () => {
     const untainted = (tolerations: object[], admission: "kueue" | "postgres" = "kueue") =>
       shared({}, admission, admission === "postgres", {
-        defaultFamily: "cpu-default",
-        families: { "cpu-default": { enabled: true }, "pool-b": { placement: { ...POOL_B, tolerations }, quota: { cpu: 8, memoryGi: 32 }, ...(admission === "postgres" ? { capacity: 1 } : {}) } },
+        families: { "pool-b": { placement: { ...POOL_B, tolerations }, quota: { cpu: 8, memoryGi: 32 }, ...(admission === "postgres" ? { capacity: 1 } : {}) } },
       });
     const soft = [{ key: "example.com/pool", operator: "Equal", value: "b", effect: "PreferNoSchedule" }];
     for (const tolerations of [[], soft]) {
@@ -288,7 +294,19 @@ describe.skipIf(!helmReady())("explicit placement: one source, both modes", () =
   });
 
   it("kueue mode: the render refuses a layout Kueue would assign to the wrong flavor", () => {
-    const misplaced = (f: string, g: string) => `processRuns.families: Kueue would admit ${f}'s runs on flavor ${g} (listed before ${f}`;
+    const misplaced = (f: string, g: string) =>
+      `processRuns.families: Kueue would admit ${f}'s runs on flavor ${g} when ${f}'s own flavor is full or not first`;
+    // The review's case: an explicit non-default pool-e (cpu-large mapped to it) beside the derived default cpu-default.
+    // pool-e comes first, but when it is full Kueue tries cpu-default (whose label key pool-e's pods do not
+    // constrain, with no taint), fits, injects stac-higher.io/flavor=cpu-default, and the pod never schedules.
+    const poolE = (admission: "kueue" | "postgres") =>
+      shared({}, admission, admission === "postgres", {
+        defaultFamily: "cpu-default",
+        families: { "cpu-default": { enabled: true }, shared: { enabled: false }, "pool-e": { placement: POOL_B, quota: { cpu: 8, memoryGi: 32 }, ...(admission === "postgres" ? { capacity: 1 } : {}) } },
+        profileFamilies: { "cpu-large": "pool-e" },
+      });
+    failsNaming(poolE("kueue"), "processRuns.families", misplaced("pool-e", "cpu-default"), "[stac-higher.io/flavor]", "processRuns.admission: postgres");
+    renders(poolE("postgres"), "pool-e, postgres");
     // An explicit default next to a derived, dedicated CPU family: the default flavor labels only the pool's key,
     // which that family's pods do not constrain, and has no taint, so Kueue would assign it to them first.
     const derivedBeside = (admission: "kueue" | "postgres") =>
@@ -298,37 +316,32 @@ describe.skipIf(!helmReady())("explicit placement: one source, both modes", () =
       });
     failsNaming(derivedBeside("kueue"), "processRuns.families", misplaced("cpu-b", "shared"), "[example.com/pool]", "processRuns.admission: postgres");
     renders(derivedBeside("postgres"), "postgres: no Kueue");
-    // Two explicit families A (b-pool) and B (a-pool, listed first): B labels a key A's pods do not constrain and A
-    // tolerates every taint B has.
-    const ab = (bTolerations: object[]) =>
-      shared({}, "kueue", false, {
-        defaultFamily: "cpu-default",
+    // Two explicit families A (b-pool) and B (a-pool): B labels a key A's pods do not constrain and A tolerates every
+    // taint B has. Every violation is named in one failure.
+    const spot = { key: "example.com/spot", operator: "Exists", effect: "NoExecute" };
+    const ab = (aSelector: Record<string, string>) =>
+      shared({ placement: { nodeSelector: { "example.com/pool": "shared" }, tolerations: [POOL.tolerations[0]] } }, "kueue", false, {
         families: {
-          "cpu-default": { enabled: true },
-          shared: { enabled: false },
-          "a-pool": { placement: { nodeSelector: { "example.com/a": "1" }, tolerations: bTolerations }, quota: { cpu: 8, memoryGi: 32 } },
+          "a-pool": { placement: { nodeSelector: aSelector, tolerations: [spot] }, quota: { cpu: 8, memoryGi: 32 } },
           "b-pool": {
             placement: {
-              nodeSelector: { "example.com/b": "1" },
-              tolerations: [
-                { key: "example.com/spot", operator: "Exists", effect: "NoExecute" },
-                { key: "example.com/b", operator: "Exists", effect: "NoSchedule" },
-              ],
+              nodeSelector: { "example.com/pool": "b" },
+              tolerations: [spot, { key: "example.com/pool", operator: "Equal", value: "b", effect: "NoSchedule" }],
             },
             quota: { cpu: 8, memoryGi: 32 },
           },
         },
       });
-    const spot = { key: "example.com/spot", operator: "Exists", effect: "NoExecute" };
-    failsNaming(ab([spot]), "processRuns.families", misplaced("b-pool", "a-pool"), "[example.com/a]", "processRuns.families.a-pool.placement");
-    renders(ab([spot, { key: "example.com/a", operator: "Exists", effect: "NoSchedule" }]), "a-pool has a taint b-pool lacks");
+    failsNaming(ab({ "example.com/zone": "a" }), "processRuns.families", misplaced("b-pool", "a-pool"), "[example.com/zone]", misplaced("a-pool", "shared"));
+    // Naming the pools' common key with its own value makes every other flavor reject each family's pods.
+    renders(ab({ "example.com/pool": "a", "example.com/zone": "a" }), "a-pool names example.com/pool");
     // A scan must land on the default family's flavor: a default with a taint a scan lacks fails.
     const taintedDefault = { processRuns: { families: { "cpu-default": { extraTaints: [{ key: "example.com/x", effect: "NoSchedule" }] } } } };
     failsNaming(taintedDefault, "processRuns.families", "image scans on no flavor", "cpu-default");
     failsNaming(
       { processRuns: { families: { "cpu-default": { extraTaints: [{ key: "example.com/x", effect: "NoSchedule" }] }, other: { quota: { cpu: 16, memoryGi: 64 }, nodePool: { requirements: [{ key: "kubernetes.io/arch", operator: "In", values: ["amd64"] }] } } } } },
       "processRuns.families",
-      "image scans on flavor other, not the default family cpu-default",
+      "image scans on flavor other when the default family cpu-default's flavor is full or not first",
     );
   });
 
@@ -340,13 +353,22 @@ describe.skipIf(!helmReady())("explicit placement: one source, both modes", () =
     };
     const docs = render(gpu);
     expect(docs.find((d) => d.kind === "ClusterQueue").spec.resourceGroups[0].flavors.map((f: any) => f.name)).toEqual(["shared", "gpu-l4"]);
-    // A non-default explicit family with a taint, beside an explicit or a derived default.
+    // A non-default explicit family with a taint beside an explicit default on the same label key; all-explicit
+    // families on distinct tainted pools.
     render(withPoolB());
-    render(shared({}, "kueue", false, { defaultFamily: "cpu-default", families: { "cpu-default": { enabled: true } } }));
-    // Every check-helm scenario rendered in kueue mode, and both kind values files' families in kueue mode.
+    render(shared({}, "kueue", false, {
+      families: {
+        "pool-b": { placement: POOL_B, quota: { cpu: 8, memoryGi: 32 } },
+        "a-pool": { placement: POOL_A, quota: { cpu: 8, memoryGi: 32 } },
+      },
+      profileFamilies: { "cpu-large": "a-pool" },
+    }));
+    // Every check-helm scenario in kueue mode, kind-kueue included.
     for (const scen of ["base", "existing-secrets", "irsa", "digests-mirror", "demo-seed", "kind-kueue", "cluster-owned", "gpu-family", "nodes-external"]) {
       render({}, scen);
     }
+    // kind-postgres.yaml's families in kueue mode are refused: existing-pool beside cpu-default (no labels, no
+    // taints). That is why kind-kueue.yaml has no such family.
     const pgKind = parse(readFileSync(join(VALUES_DIR, "kind-postgres.yaml"), "utf8"));
     delete pgKind.processRuns.admission;
     delete pgKind.processRuns.families["existing-pool"].capacity;
@@ -354,7 +376,9 @@ describe.skipIf(!helmReady())("explicit placement: one source, both modes", () =
       delete p.backend.kubernetes.capacity;
       p.backend.kubernetes.queue = "process-runs";
     }
-    expect(renderChart({ valuesFiles: [join(VALUES_DIR, "base.yaml")], values: pgKind }).ok).toBe(true);
+    const r = renderChart({ valuesFiles: [join(VALUES_DIR, "base.yaml")], values: pgKind });
+    expect(r.ok).toBe(false);
+    expect(r.stderr).toContain("Kueue would admit existing-pool's runs on flavor cpu-default");
   });
 
   it("postgres mode: scans carry the default explicit family's placement", () => {
@@ -421,34 +445,27 @@ describe.skipIf(!helmReady())("explicit placement: one source, both modes", () =
 });
 
 describe.skipIf(!helmReady())("explicit placement: the kind legs (plan D8)", () => {
-  it("the kind values' existing pool agrees with infra/kueue/kind", () => {
+  it("only the postgres kind values carry the existing pool; kind-kueue stays one family", () => {
     const kueueRuns = parse(readFileSync(join(VALUES_DIR, "kind-kueue.yaml"), "utf8")).processRuns;
     const pgRuns = parse(readFileSync(join(VALUES_DIR, "kind-postgres.yaml"), "utf8")).processRuns;
-    const placement = kueueRuns.families["existing-pool"].placement;
-    expect(pgRuns.families["existing-pool"].placement).toEqual(placement);
-    expect(placement).toEqual({
-      nodeSelector: { "kubernetes.io/os": "linux" },
-      tolerations: [
-        { key: "example.com/shared-pool", operator: "Exists", effect: "NoSchedule" },
-        { key: "example.com/capacity", operator: "Equal", value: "spot", effect: "NoExecute" },
-      ],
+    expect(Object.keys(kueueRuns.families)).toEqual(["cpu-default"]);
+    expect(pgRuns.families["existing-pool"]).toEqual({
+      placement: {
+        nodeSelector: { "kubernetes.io/os": "linux" },
+        tolerations: [
+          { key: "example.com/shared-pool", operator: "Exists", effect: "NoSchedule" },
+          { key: "example.com/capacity", operator: "Equal", value: "spot", effect: "NoExecute" },
+        ],
+      },
+      quota: { cpu: 1, memoryGi: 4, gpus: 0 },
+      capacity: 1,
     });
+    // kind-kueue renders exactly infra/kueue/kind's one flavor and ClusterQueue.
     const docs = render({}, "kind-kueue");
     const want = loadYamlDir(join(REPO_DIR, "infra/kueue/kind"));
-    const pick = (all: Doc[], kind: string, name: string) => all.find((d) => d.kind === kind && d.metadata.name === name);
-    // Not the default family: its tolerations are nodeTaints (plan D5), so no kind.json run and no scan is assigned it.
-    expect(stripChartMetadata(flavor(docs, "existing-pool"))).toEqual(pick(want, "ResourceFlavor", "existing-pool"));
-    expect(flavor(docs, "existing-pool").spec).toEqual({
-      nodeLabels: { "kubernetes.io/os": "linux" },
-      nodeTaints: [
-        { key: "example.com/shared-pool", effect: "NoSchedule" },
-        { key: "example.com/capacity", value: "spot", effect: "NoExecute" },
-      ],
-    });
-    const cq = (all: Doc[]) => pick(all, "ClusterQueue", "process-runs").spec.resourceGroups[0].flavors;
-    expect(cq(docs).map((f: any) => f.name)).toEqual(["existing-pool", "cpu-default"]);
-    expect(cq(docs)).toEqual(cq(want));
-    // No profile maps to it, so every kind.json profile stays on cpu-default (no placement).
+    const kueueObjects = (all: Doc[]) => all.filter((d) => ["ResourceFlavor", "ClusterQueue"].includes(d.kind)).map(stripChartMetadata);
+    expect(kueueObjects(docs)).toEqual(want);
+    // No profile maps to it, so every kind.json profile stays on cpu-default (no placement) in both legs.
     for (const scen of ["kind-kueue", "kind-postgres"]) {
       for (const p of profilesOf(render({}, scen)).profiles) expect(p.backend.kubernetes.node_selector, `${scen} ${p.id}`).toEqual({});
     }

@@ -1,4 +1,4 @@
-# K-6 (process-compute spec §7.1): the kind leg's flavor for the one
+# K-6 (process-compute spec §7.1): the kind leg's one flavor, for the one
 # profile family in infra/hardware-profiles/kind.json (CPU only). No
 # nodeLabels, so any node; a profile's node_selector must equal its flavor's
 # nodeLabels (spec §3.4, pinned by test_kueue_manifests.py). GPU flavors
@@ -9,22 +9,3 @@ kind: ResourceFlavor
 metadata:
   name: cpu-default
 spec: {}
----
-# K-11 (#271, plan D5, D8): the kind values' second family, existing-pool, placed explicitly as on a node pool the
-# chart does not own (infra/helm/stac-higher/tests/values/kind-kueue.yaml; the chart's drift test renders this
-# document). It is not the default family, so its tolerations are its nodeTaints and it injects none: Kueue
-# assigns it only to a workload that tolerates them (the kind tests' existing-pool run), never a kind.json run or
-# a scan. The kind node carries the label and neither taint.
-apiVersion: kueue.x-k8s.io/v1beta2
-kind: ResourceFlavor
-metadata:
-  name: existing-pool
-spec:
-  nodeLabels:
-    kubernetes.io/os: linux
-  nodeTaints:
-    - key: example.com/shared-pool
-      effect: NoSchedule
-    - key: example.com/capacity
-      value: spot
-      effect: NoExecute

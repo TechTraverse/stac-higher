@@ -730,8 +730,10 @@ The render refuses: a family with `placement` that also states
 family with `placement` while the chart renders NodePools
 (`processRuns.nodes.enabled` with `clusterObjects`); in postgres mode, such a
 family without `capacity`; in kueue mode, such a family other than the
-default without a `NoSchedule` or `NoExecute` toleration (its flavor's taint,
-"Image scans" below); and two enabled families with the same placement
+default without a `NoSchedule` or `NoExecute` toleration (its flavor's taint),
+and any layout where Kueue could admit a family's runs on another family's
+flavor ("Image scans" below: in kueue mode an explicit family cannot sit
+beside a derived CPU family); and two enabled families with the same placement
 (node selector, tolerations in any order, runtime class), which would be two
 flavors with the same labels. `dedicatedNodes: true` is required only when
 more than one family has no `placement`. `values.yaml` states all three
@@ -790,26 +792,30 @@ default family's flavor carries its `tolerations`, which Kueue injects into
 a scan, so the scan lands on that pool. Any other such family's flavor
 carries its tolerations as `nodeTaints` (`key`, `effect`, and `value` for an
 `Equal` toleration) and injects none. Kueue tries a ClusterQueue's flavors
-in order and matches a pod's node selector only against the label keys of
-the flavor it is trying, so a flavor that labels nothing the pod constrains
-fits the pod unless its taints are untolerated. Hence order plus taint, in
-kueue mode: such families' flavors come first in the ClusterQueue (then the
-default family, then the other derived families), so their own runs are
-assigned them before the default flavor; and each must have at least one
-`NoSchedule` or `NoExecute` toleration (Kueue ignores `PreferNoSchedule`
-taints), so scans and other families' runs, which do not tolerate its
-taints, skip it and fall through to the default. Order and taint do not
-cover every layout (an explicit default beside a derived CPU family, whose
-pods do not constrain the pool's label; two explicit families where one
-tolerates every taint of the other), so in kueue mode the render simulates
-Kueue's flavor assignment, quota amounts aside: for a pod of every family
-(its selector, tolerations and resources) and for a scan (none of them), the
-first flavor in ClusterQueue order whose resources, own node labels and
-`NoSchedule`/`NoExecute` taints admit it must be the family's own (a scan:
-the default family's). It refuses any family that Kueue would place on
-another family's flavor, naming both and the fix. In postgres mode the scan
-placement is the default family's block, explicit or derived, and no taint
-is required.
+in order, matches a pod's node selector only against the label keys of the
+flavor it is trying, and, under its default `whenCanPreempt:
+TryNextFlavor`, moves on to a later flavor whenever one has no room. So any
+flavor whose resources, own node labels and `NoSchedule`/`NoExecute` taints
+admit a pod can be the one Kueue picks, not only the first. In kueue mode
+the chart therefore lists such families' flavors first in the ClusterQueue
+(then the default family, then the other derived families), requires each
+to have at least one `NoSchedule` or `NoExecute` toleration (Kueue ignores
+`PreferNoSchedule` taints), and simulates Kueue's flavor assignment, quota
+amounts aside: for a pod of every family (its selector, tolerations and
+resources) no flavor but the family's own may admit it, and for a scan (no
+selector, no tolerations) none but the default family's. Any other layout
+is refused, naming both flavors. In practice an explicit family other than
+the default works in kueue mode only when every other family's flavor
+rejects its pods, by a node label key its selector names with another value
+or by a taint it does not tolerate. The chart's derived CPU flavors never
+do: they have no taint a run lacks, and their label key
+(`stac-higher.io/flavor`) is one an explicit family's pods do not constrain.
+(A derived GPU flavor does, by its GPU taint.) So in kueue mode, put every
+CPU family on its own pool with `placement`, the pools told apart by one
+label key with different values and each non-default pool tainted, or use
+postgres admission. A ClusterQueue per explicit family would be the real
+fix. In postgres mode the scan placement is the default family's block,
+explicit or derived, and no taint is required.
 
 **Runs nodes (EKS Auto Mode).** The NodeClass sets `podPidsLimit` (4096;
 I-180) and `networkPolicy: DefaultDeny` (pods no policy selects are denied,

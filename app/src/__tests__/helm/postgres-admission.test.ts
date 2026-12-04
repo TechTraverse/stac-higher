@@ -102,14 +102,16 @@ describe("postgres admission: carried files", () => {
     expect(readFileSync(join(copy, "admission-policy.yaml")).equals(want)).toBe(true);
   });
 
-  it("kind-postgres.yaml is kind-kueue.yaml plus the mode, kind.json's capacity and the existing pool's, minus the queue", () => {
+  it("kind-postgres.yaml is kind-kueue.yaml plus the mode, kind.json's capacity and the existing-pool family, minus the queue", () => {
     const kueue = parse(readFileSync(join(VALUES_DIR, "kind-kueue.yaml"), "utf8"));
     const postgres = parse(readFileSync(join(VALUES_DIR, "kind-postgres.yaml"), "utf8"));
     expect(postgres.processRuns.admission).toBe("postgres");
     expect(postgres.config.hardwareProfiles).toEqual(KIND_JSON_POSTGRES);
-    // K-11 (plan D4): an explicit family states its capacity in postgres mode (kueue mode refuses one).
+    // K-11 (plan D8): the postgres leg's explicit family, which states its capacity (plan D4). The kueue values have
+    // none: beside cpu-default (no labels, no taints) Kueue could assign its runs cpu-default's flavor.
     expect(postgres.processRuns.families["existing-pool"].capacity).toBe(1);
-    delete postgres.processRuns.families["existing-pool"].capacity;
+    expect(kueue.processRuns.families).not.toHaveProperty("existing-pool");
+    delete postgres.processRuns.families["existing-pool"];
     delete postgres.processRuns.admission;
     for (const p of postgres.config.hardwareProfiles.profiles) delete p.backend.kubernetes.capacity;
     for (const p of kueue.config.hardwareProfiles.profiles) delete p.backend.kubernetes.queue;

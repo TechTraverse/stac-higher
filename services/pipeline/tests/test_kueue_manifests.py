@@ -12,9 +12,7 @@ import copy
 import importlib.util
 import json
 import re
-from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
 
 import pytest
 import yaml
@@ -429,10 +427,8 @@ def _quantity(raw: str) -> float:
 
 
 def _quota() -> dict[str, float]:
-    """The ``cpu-default`` flavor's quota: every kind.json profile maps to that
-    family (K-11's ``existing-pool`` flavor takes none of them)."""
     [group] = _cluster_queue()["spec"]["resourceGroups"]
-    [flavor] = [f for f in group["flavors"] if f["name"] == "cpu-default"]
+    [flavor] = group["flavors"]
     return {r["name"]: _quantity(str(r["nominalQuota"])) for r in flavor["resources"]}
 
 
@@ -454,40 +450,6 @@ def test_kind_profiles_name_the_local_queue_and_existing_flavors():
         assert block.queue == queue, profile.id
         # spec §3.4: the selector must equal its flavor's labels.
         assert dict(block.node_selector) in flavor_labels, profile.id
-
-
-def _tolerates(toleration: Mapping[str, Any], taint: Mapping[str, Any]) -> bool:
-    """Kubernetes' rule: an empty key with Exists tolerates every taint, an
-    empty effect every effect; Exists ignores the value."""
-    operator = toleration.get("operator") or "Equal"
-    return ((not toleration.get("key") and operator == "Exists")
-            or toleration.get("key") == taint["key"]) and (
-        not toleration.get("effect") or toleration.get("effect") == taint["effect"]) and (
-        operator == "Exists" or (toleration.get("value") or "") == (taint.get("value") or ""))
-
-
-def test_the_kind_existing_pool_flavor_takes_only_runs_that_tolerate_it():
-    """K-11 (#271, plan D5, D8): the kind leg's second flavor is an explicit
-    family that is not the default, so its tolerations are its nodeTaints
-    and it injects none: Kueue assigns it only to a workload that tolerates
-    every one of them. No kind.json profile does, so a ``standard`` run or a
-    scan is never assigned it and test_a_second_run_waits_for_capacity_then_runs
-    stays a one-CPU test."""
-    flavors = {d["metadata"]["name"]: d.get("spec") or {}
-               for d in _load(KIND / "resourceflavors.yaml")}
-    assert sorted(flavors) == ["cpu-default", "existing-pool"]
-    # Kueue matches a pod only against the label keys of the flavor it tries:
-    # the explicit, tainted flavor comes first, or its own runs would be
-    # assigned cpu-default (which labels nothing).
-    [group] = _cluster_queue()["spec"]["resourceGroups"]
-    assert [f["name"] for f in group["flavors"]] == ["existing-pool", "cpu-default"]
-    pool = flavors["existing-pool"]
-    assert pool.get("nodeTaints") and "tolerations" not in pool, pool
-    assert {t["effect"] for t in pool["nodeTaints"]} <= {"NoSchedule", "NoExecute"}, pool
-    for profile in load_hardware_profiles(KIND_PROFILES).profiles:
-        tolerations = kubernetes_backend(profile).tolerations
-        for taint in pool["nodeTaints"]:
-            assert not any(_tolerates(t, taint) for t in tolerations), (profile.id, taint)
 
 
 # -- Task 4: the kind cluster's pins -------------------------------------------

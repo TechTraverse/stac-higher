@@ -560,11 +560,17 @@ Kubernetes too. Any value other than `kueue` or `postgres` fails startup.
   flavor carries the family's tolerations so Kueue injects them, and any
   other explicit family's tolerations are its flavor's `nodeTaints`, so a
   scan is never assigned it. Because Kueue matches a pod only against the
-  label keys of the flavor it tries, those other explicit flavors come
-  first in the ClusterQueue and each must carry a `NoSchedule` or
-  `NoExecute` taint (I-195). The render then simulates Kueue's flavor
-  assignment for a pod of every family and for a scan, and refuses any
-  family Kueue would place on another family's flavor (I-198).
+  label keys of the flavor it tries, and falls through to later flavors
+  when one has no room, those other explicit flavors come first in the
+  ClusterQueue, each must carry a `NoSchedule` or `NoExecute` taint
+  (I-195), and the render simulates Kueue's flavor assignment for a pod of
+  every family and for a scan: no flavor but a family's own may admit its
+  pods, none but the default family's a scan. In practice an explicit
+  family beside others works in kueue mode only when every other family's
+  flavor rejects its pods by a label key or a taint; the chart's derived
+  CPU flavors never do, so an explicit family cannot sit beside a derived
+  CPU family in kueue mode (I-198). A ClusterQueue per explicit family
+  would be the real fix.
 - **Admission policies.** `infra/kubernetes/postgres-admission/admission-policy.yaml`
   holds the same three policies and bindings as
   `infra/kueue/common/admission-policy.yaml`, without the four rules that
@@ -639,13 +645,13 @@ drain first (wait until no run is `running`).
   the node has (waiting for a node, then `lost` with the scheduler's words,
   then its Job deleted by `discard_lost`), a run past the ResourceQuota (no
   pod, `lost`), and a cancel of a run that never started (its Job deleted).
-  **K-11:** both legs' values carry a second family, `existing-pool`, with
-  an explicit placement (the kind node's `kubernetes.io/os` label and
-  tolerations of two `example.com` taints no node has) that no profile maps
-  to. Both legs run a run of it and refuse its selector without its
-  tolerations at submit; in the kueue leg Kueue assigns that run the
-  family's own flavor (`infra/kueue/kind/`), whose `nodeTaints` keep every
-  `kind.json` run off it.
+  **K-11:** the postgres leg's values carry a second family,
+  `existing-pool`, with an explicit placement (the kind node's
+  `kubernetes.io/os` label and tolerations of two `example.com` taints no
+  node has) that no profile maps to; the leg runs a run of it and refuses
+  its selector without its tolerations at submit. The kueue leg has no such
+  family: beside `cpu-default` (no labels, no taints) the chart refuses it
+  in kueue mode, as Kueue could assign its runs that flavor.
 - **Linux dev with a GPU**: NVIDIA's `nvkind` (kind + CDI) works;
   `k3d` needs a custom CUDA-enabled K3s image and `runtimeClassName:
   nvidia` (the profile's `runtime_class` field exists for this). Neither

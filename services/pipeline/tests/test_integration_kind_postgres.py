@@ -21,6 +21,9 @@ What only this mode shows on a real API server:
   default family's placement) and the chart's placement policy, without the
   scan-without-placement branch, admits it and refuses a scan placed
   elsewhere;
+- K-11: a run of a family placed explicitly on a node pool the chart does
+  not own (the kind values' ``existing-pool``) is admitted and runs; its
+  selector without its tolerations is refused at submit;
 - the claim, not Kueue, holds a second run on a one-slot profile as
   *Waiting for capacity* (``pending_capacity``) until the first one's verdict
   frees the slot, then it starts (claim -> executor -> Reconciler, against
@@ -155,12 +158,57 @@ def test_a_scan_placed_outside_every_family_is_refused():
     assert _jobs_of_run(spec.run_id) == []
 
 
-@pytest.mark.parametrize("mutate", _kind.FOREIGN_PLACEMENTS,
+@pytest.mark.parametrize("mutate",
+                         _kind.FOREIGN_PLACEMENTS + _kind.EXISTING_POOL_FOREIGN_PLACEMENTS,
                          ids=lambda f: f.__name__.lstrip("_"))
 def test_the_charts_placement_policy_refuses_a_foreign_placement(mutate):
     """R-8's case in postgres mode (the policy rendered from
     tests/values/kind-postgres.yaml by kind-up.sh)."""
     _kind.check_foreign_placement_refused(mutate)
+
+
+# -- K-11: a family on a node pool the chart does not own --------------------------
+# Postgres mode only: in kueue mode the chart refuses an explicit family beside
+# the kind values' cpu-default, whose flavor Kueue could assign its runs.
+
+
+def test_a_run_on_an_existing_pool_family_runs():
+    """K-11 (#271, plan D8): a run whose profile carries the postgres kind
+    values' existing-pool family's explicit placement (the node's own label, two
+    tolerations with keys outside stac-higher.io, one Exists without a value)
+    is admitted by the chart's placement policy and runs; its pod carries the
+    placement as given."""
+    placement = _kind.existing_pool_placement()
+    ex = _kind.executor()
+    handle = ex.submit(code_spec("pass", profile=_kind.existing_pool_profile()))
+    with _kind.reaping(ex, handle):
+        seen: list[tuple[str, str | None]] = []
+        state = _kind.wait_state(ex, handle, {"exited", "lost"}, seen=seen)
+        pod_spec = (_kind.pod_of(handle) or {}).get("spec") or {}
+        selector = pod_spec.get("nodeSelector") or {}
+        tolerations = pod_spec.get("tolerations") or []
+        observe("existing-pool-run", seen=seen, node_selector=selector, tolerations=tolerations)
+        assert state.phase == "exited" and state.exit == ExitStatus(0), (state, seen)
+        assert {k: selector.get(k) for k in placement["node_selector"]} == (
+            placement["node_selector"]), selector
+        for want in placement["tolerations"]:
+            assert any(all(t.get(k) == v for k, v in want.items()) for t in tolerations), (
+                want, tolerations)
+
+
+def test_a_run_placed_on_no_family_is_refused_at_submit():
+    """K-11: the existing pool's node selector without its tolerations is no
+    family's placement: the chart's placement policy refuses the Job at
+    create and the run dies naming the rule; nothing is left on the cluster."""
+    placement = _kind.existing_pool_placement()
+    spec = code_spec("pass", profile=_kind.profile_with(
+        node_selector=placement["node_selector"], tolerations=()))
+    ex = _kind.executor()
+    with pytest.raises(RunRejected) as err:
+        ex.submit(spec)
+    observe("existing-pool-selector-only", error=str(err.value))
+    assert _kind.PLACEMENT_RULE in str(err.value), err.value
+    assert _jobs_of_run(spec.run_id) == []
 
 
 # -- the variant admission policy -------------------------------------------------

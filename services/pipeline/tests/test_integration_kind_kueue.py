@@ -379,28 +379,6 @@ def test_an_evicted_pod_is_lost_not_failed():
             "(no DisruptionTarget on the pod): a fix/ PR on K-5's A6 mapping.")
 
 
-def test_an_existing_pool_run_is_admitted_on_its_own_flavor():
-    """K-11 (#271, plan D5, D8): Kueue assigns a run of the existing-pool
-    family that family's flavor (its nodeLabels match the run's selector,
-    its nodeTaints are tolerated), never cpu-default's, and the run exits 0.
-    Kueue matches a pod only against the label keys of the flavor it tries,
-    and cpu-default labels nothing, so existing-pool comes first in the
-    ClusterQueue; its nodeTaints send every other run on to cpu-default."""
-    ex = _kind.executor()
-    handle = ex.submit(code_spec(printing(10), profile=_kind.existing_pool_profile()))
-    with _kind.reaping(ex, handle):
-        _kind.wait_state(ex, handle, {"running", "exited"})
-        workload = _kind.wait_for(
-            lambda: _kind.workload_of(handle),
-            lambda w: bool(((w or {}).get("status") or {}).get("admission")),
-            what="the existing-pool run's Workload admitted", timeout=60)
-        assignment = workload["status"]["admission"]["podSetAssignments"][0]
-        observe("existing-pool-flavor", flavors=assignment.get("flavors"))
-        assert assignment["flavors"]["cpu"] == _kind.EXISTING_POOL, assignment
-        state = _kind.wait_state(ex, handle, {"exited", "lost"})
-        assert state.phase == "exited" and state.exit == ExitStatus(0), state
-
-
 #: A taint only this test puts on the node, and the flavor that tolerates it.
 TAINT = "k6.example/runs-node"
 

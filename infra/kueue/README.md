@@ -27,8 +27,8 @@ policy and the pipeline's Role are replaced by the variants in
 | `common/workloadpriorityclasses.yaml` | `interactive` (1000) and `triggered` (100). |
 | `common/localqueue.yaml` | LocalQueue `process-runs` in `stac-higher-runs`, feeding ClusterQueue `process-runs`. |
 | `common/admission-policy.yaml` | Three ValidatingAdmissionPolicies (and bindings) on the runs namespace: what a Job must look like, that the pipeline may change a pod only by lowering its deadline, and which Secret types may exist (below). |
-| `kind/resourceflavors.yaml` | The kind cluster's two flavors: `cpu-default` (no node labels), every `kind.json` profile's; `existing-pool` (K-11), an explicit family's: the node's `kubernetes.io/os` label and, as `nodeTaints`, two taints no node has, so only a run tolerating them is assigned it. |
-| `kind/clusterqueue.yaml` | The kind cluster's ClusterQueue: 1 CPU and 4 Gi per flavor, `existing-pool` first (Kueue matches a pod only against the label keys of the flavor it tries), only the runs namespace, `LowerPriority` preemption, `BestEffortFIFO`. |
+| `kind/resourceflavors.yaml` | The kind cluster's one flavor, `cpu-default` (no node labels). |
+| `kind/clusterqueue.yaml` | The kind cluster's ClusterQueue: 1 CPU, 4 Gi, only the runs namespace, `LowerPriority` preemption, `BestEffortFIFO`. |
 
 `common/` is deployment-independent except the runs namespace and, in the
 admission policy, the run ServiceAccount (`stac-higher-run`) and the

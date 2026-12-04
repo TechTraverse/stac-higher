@@ -1,8 +1,7 @@
 # K-6 (process-compute spec §7.1, §8; K6-R10, K6-R11): the kind leg's
-# ClusterQueue. One CPU for the kind.json profiles (flavor cpu-default), so a
-# second run waits for capacity and pending_capacity is exercised; memory is
-# deliberately not the binding resource. K-11: the existing-pool flavor has
-# its own CPU, which only a run tolerating its nodeTaints can be assigned. Admits only the runs namespace's LocalQueues. R-8 renders a
+# ClusterQueue. One CPU in total, so a second run waits for capacity and
+# pending_capacity is exercised; memory is deliberately not the binding
+# resource. Admits only the runs namespace's LocalQueues. R-8 renders a
 # deployment's ClusterQueue from values (quota = the node pool's limits) with
 # a drift test that kind-equivalent values reproduce this file.
 apiVersion: kueue.x-k8s.io/v1beta2
@@ -20,16 +19,6 @@ spec:
   resourceGroups:
     - coveredResources: ["cpu", "memory"]
       flavors:
-        # K-11: the existing-pool family's flavor (resourceflavors.yaml), its own CPU.
-        # First: Kueue matches a pod only against the label keys of the flavor it
-        # tries, so its own runs must reach it before cpu-default (which labels
-        # nothing); its nodeTaints send every other pod on to cpu-default.
-        - name: existing-pool
-          resources:
-            - name: cpu
-              nominalQuota: "1"
-            - name: memory
-              nominalQuota: 4Gi
         - name: cpu-default
           resources:
             - name: cpu

@@ -3,10 +3,13 @@
 # ResourceQuota from it). The profile set is infra/hardware-profiles/kind.json without backend.kubernetes.queue:
 # in postgres mode the chart derives backend.kubernetes.capacity (plan D1; 1 for the kind quota) and no queue (run
 # Jobs name none), so the file must say the same. postgres-admission.test.ts checks this file equals
-# kind-kueue.yaml plus the mode and the capacities, minus the queue, and that the render reproduces kind.json so;
-# keep the three in step.
-# K-11 (#271, plan D8): kind-kueue.yaml's existing-pool family (explicit placement, no profile maps to it), which
-# states its capacity here (plan D4); the kind tests (tests/_kind.py) read its placement from this file.
+# kind-kueue.yaml plus the mode, the capacity and the existing-pool family, minus the queue, and that the render
+# reproduces kind.json so; keep the three in step.
+# K-11 (#271, plan D8): a second family, existing-pool, placed explicitly as on a node pool the chart does not own:
+# the kind node's own label and two tolerations of taints no node has, keys outside stac-higher.io; no profile maps
+# to it, and it states its capacity (plan D4). The postgres leg's kind tests (tests/_kind.py) read its placement
+# from this file and run a Job on it. kind-kueue.yaml has no such family: in kueue mode the chart refuses it beside
+# cpu-default, whose flavor (no labels, no taints) Kueue could assign its runs.
 processRuns:
   admission: postgres
   families:
