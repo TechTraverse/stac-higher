@@ -18,7 +18,7 @@ import {
   stripChartMetadata,
 } from "../../../../infra/helm/stac-higher/tests/render.mjs";
 import { hardwareProfileSetSchema } from "@/lib/processes/hardware";
-import { GPU_FAMILY, GPU_PROFILE } from "./runs-fixtures";
+import { GPU_FAMILY, GPU_PROFILE, asLegacy, release } from "./runs-fixtures";
 
 type Doc = any;
 type Opts = Parameters<typeof renderChart>[0];
@@ -138,6 +138,15 @@ describe.skipIf(!helmReady())("postgres admission: objects", () => {
     expect(got).toHaveLength(want.length);
     const role = got.find((d: Doc) => d.kind === "Role");
     expect(role.rules.flatMap((r: any) => r.apiGroups)).not.toContain("kueue.x-k8s.io");
+  });
+
+  it("a second release's policies and Role equal infra/kubernetes/postgres-admission modulo its names (R-12)", () => {
+    const want = loadYamlDir(PG_DIR);
+    const r = renderChart(release("second", pg()));
+    expect(r.ok, r.stderr).toBe(true);
+    const got = variantObjects(asLegacy(r.docs.map(stripChartMetadata), "second") as Doc[]);
+    expect(byKey(got)).toEqual(byKey(want));
+    expect(got).toHaveLength(want.length);
   });
 
   it("the policies and the Role follow the namespace and the pipeline identity", () => {

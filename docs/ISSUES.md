@@ -1972,7 +1972,10 @@ Kueue's webhook is down no pod, Deployment or StatefulSet anywhere outside
 those two namespaces can be created, and no Deployment or StatefulSet rolled.
 **Mitigation (K-6):** `scripts/kueue-narrow-webhooks.py` rewrites every
 webhook that has a namespaceSelector to match only the runs namespace before
-the manifests are applied; the seven without one (ClusterQueue,
+the manifests are applied (R-12: with several kueue-mode releases in the
+cluster, the runs namespace of each, `--namespace` once per release, as
+`matchExpressions` `kubernetes.io/metadata.name In [...]`; one namespace
+keeps `matchLabels`); the seven without one (ClusterQueue,
 ResourceFlavor, Cohort, Workload) match only Kueue's own API. Kueue does not
 undo it: its only writer to webhook configurations, the cert-controller
 rotator, sets `clientConfig.caBundle` alone. `scripts/check-kueue.sh` fails
@@ -2703,25 +2706,54 @@ non-default such family (the postgres kind values' `existing-pool`) on a
 real API server; the kueue leg has no such family (I-198), so Kueue's
 flavor choice for one is render-proven only, and the default family's
 explicit placement on a tainted pool, scans included, is proven only on the
-first deployment (GitHub #275).
+first deployment (GitHub #275). A second release in the same cluster (R-12)
+is render-verified only: render tests prove its derived names, that two
+releases share no object and that its objects equal `infra/kubernetes/` and
+`infra/kueue/common/` once its names are mapped back; the kind leg installs
+the release in namespace `stac-higher`, and a unit test proves the
+multi-namespace narrowing's selector.
 
 Tracked in: GitHub #147.
 
-### I-190 · One stac-higher release per cluster 🟡
+### I-190 · What one cluster's releases share 🟡
 
-The runs plane's names are fixed: the runs namespace (`processRuns.namespace`
-can move it, but the executor and the chart then follow one value), the
-ClusterQueue and LocalQueue `process-runs`, the WorkloadPriorityClasses
-`interactive` and `triggered` (generic names another Kueue user in the cluster
-may also want), the four admission policies, the NodeClass
-`stac-higher-runs` and the NodePools `stac-higher-runs-<family>`. A second
-release in the same cluster would fight over them. A cluster that already
-has its own `interactive` / `triggered` priority classes must reconcile
-them by hand or set `processRuns.clusterObjects: false`. With
-`processRuns.admission: postgres` (K-10) the chart renders no Kueue object
-(no ClusterQueue, LocalQueue, priority classes or ResourceFlavors), so only
-the runs namespace, the four admission policies, the NodeClass and the
-NodePools can collide.
+Several stac-higher releases can share a cluster (R-12): every name the runs
+plane puts outside a release's namespace derives from that namespace
+(`<namespace>-runs…`), so two releases in two namespaces render no object
+with the same kind and name. What remains shared or unchecked:
+
+- **Kueue is one per cluster**: one install, one version
+  (`infra/kueue/kueue.env`; releases of different chart versions must agree
+  on it), one controller configuration and one webhook narrowing, which lists
+  the runs namespace of every kueue-mode release. Adding a release means
+  re-running `scripts/kueue-narrow-webhooks.py` with its runs namespace and
+  re-applying Kueue's manifests; a kueue-mode release left out has every run
+  refused by `[suspended]` (I-186).
+- **Uniqueness rests on one release per namespace** (the ServiceAccounts'
+  fixed names and `identity.namespace` make it so) and on the render's
+  guards: a release namespace containing `-runs-` or ending in `-runs`, a
+  family name containing `-runs-`, and a derived name past 63 characters are
+  refused. An explicit `processRuns.namespace` or `nodes.nodeClass.name` is
+  the operator's to keep unique: the chart cannot see other releases (no
+  `lookup`).
+- **The release in namespace `stac-higher` keeps the bare Kueue names**
+  `process-runs`, `interactive`, `triggered` and family-named
+  ResourceFlavors (its renders stay byte-identical). A cluster where another
+  Kueue user already has an `interactive` or `triggered` class, a
+  ClusterQueue `process-runs` or a ResourceFlavor named like a family takes
+  a release outside namespace `stac-higher` (whose names carry its prefix),
+  or `processRuns.clusterObjects: false` and reconciliation by hand.
+- **Two keys are cluster-wide**: the node label key `stac-higher.io/flavor`
+  and the runs taint `stac-higher.io/runs`. Every release's runs tolerate the
+  taint; the label's value (the release's flavor name) keeps each release's
+  runs on its own nodes. A pool named by two releases' explicit families
+  (I-198) is shared by design.
+- **No rename path** for a release installed outside namespace `stac-higher`
+  by an earlier chart: an upgrade renames its runs namespace (the old one is
+  deleted with its Jobs: drain first) and its cluster-scoped objects, and in
+  kueue mode with the runs namespace pinned to its old name the LocalQueue's
+  immutable `spec.clusterQueue` must be cleared by deleting the LocalQueue
+  first (chart README, "Several releases in one cluster").
 
 ### I-191 · Runs isolation is IPv4 only; DNS and nodes come from the cluster 🟡
 

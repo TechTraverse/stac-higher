@@ -14,7 +14,7 @@ import {
   stripChartMetadata,
 } from "../../../../infra/helm/stac-higher/tests/render.mjs";
 import { hardwareProfileSetSchema } from "@/lib/processes/hardware";
-import { GPU_FAMILY, GPU_PROFILE, shared } from "./runs-fixtures";
+import { GPU_FAMILY, GPU_PROFILE, asLegacy, release, shared } from "./runs-fixtures";
 
 type Doc = any;
 type Opts = Parameters<typeof renderChart>[0];
@@ -185,6 +185,15 @@ describe.skipIf(!helmReady())("Kueue objects and admission policies", () => {
   it("common objects equal infra/kueue/common", () => {
     const want = loadYamlDir(join(REPO_DIR, "infra/kueue/common"));
     const got = commonObjects(render()).map(stripChartMetadata);
+    expect(byKey(got)).toEqual(byKey(want));
+    expect(got).toHaveLength(want.length);
+  });
+
+  it("a second release's common objects equal infra/kueue/common modulo its names (R-12)", () => {
+    const want = loadYamlDir(join(REPO_DIR, "infra/kueue/common"));
+    const r = renderChart(release("second"));
+    expect(r.ok, r.stderr).toBe(true);
+    const got = commonObjects(asLegacy(r.docs.map(stripChartMetadata), "second") as Doc[]);
     expect(byKey(got)).toEqual(byKey(want));
     expect(got).toHaveLength(want.length);
   });

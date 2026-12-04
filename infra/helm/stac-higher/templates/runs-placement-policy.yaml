@@ -9,6 +9,7 @@ family's placement (scans the default family's, PROCESS_K8S_SCAN_PLACEMENT); the
 branch and no isScan variable. */ -}}
 {{- if .Values.processRuns.clusterObjects }}
 {{- $pg := eq .Values.processRuns.admission "postgres" -}}
+{{- $name := include "stac-higher.runsPrefixed" (dict "root" . "name" "stac-higher-runs-placement") -}}
 {{- $labels := include "stac-higher.labels" (dict "root" . "component" "process-runs") | fromYaml -}}
 {{- $vars := list (dict "name" "pod" "expression" "object.spec.template.spec") -}}
 {{- if not $pg -}}
@@ -19,7 +20,7 @@ branch and no isScan variable. */ -}}
 {{- $policy := dict
   "apiVersion" "admissionregistration.k8s.io/v1"
   "kind" "ValidatingAdmissionPolicy"
-  "metadata" (dict "name" "stac-higher-runs-placement" "labels" $labels)
+  "metadata" (dict "name" $name "labels" $labels)
   "spec" (dict
     "failurePolicy" "Fail"
     "matchConstraints" (dict "resourceRules" (list (dict "apiGroups" (list "batch") "apiVersions" (list "v1") "operations" (list "CREATE") "resources" (list "jobs"))))
@@ -33,11 +34,11 @@ branch and no isScan variable. */ -}}
 {{- $binding := dict
   "apiVersion" "admissionregistration.k8s.io/v1"
   "kind" "ValidatingAdmissionPolicyBinding"
-  "metadata" (dict "name" "stac-higher-runs-placement" "labels" $labels)
+  "metadata" (dict "name" $name "labels" $labels)
   "spec" (dict
-    "policyName" "stac-higher-runs-placement"
+    "policyName" $name
     "validationActions" (list "Deny")
-    "matchResources" (dict "namespaceSelector" (dict "matchLabels" (dict "kubernetes.io/metadata.name" .Values.processRuns.namespace)))) }}
+    "matchResources" (dict "namespaceSelector" (dict "matchLabels" (dict "kubernetes.io/metadata.name" (include "stac-higher.runsNamespace" .))))) }}
 ---
 {{ toYaml $binding }}
 {{- end }}

@@ -2,7 +2,10 @@
 # default (PROCESS_K8S_DEFAULT_QUEUE), in the runs namespace, feeding the
 # ClusterQueue of the same name (each deployment supplies its own ClusterQueue:
 # infra/kueue/kind/ for the kind leg). Deployment-independent. R-8 renders
-# this from the chart with a drift test — edit both.
+# this from the chart with a drift test — edit both. The names here are the
+# legacy release's (namespace stac-higher); for a release in another
+# namespace the chart sets its runs namespace and its ClusterQueue
+# (<namespace>-runs-process-runs), R-12.
 apiVersion: kueue.x-k8s.io/v1beta2
 kind: LocalQueue
 metadata:

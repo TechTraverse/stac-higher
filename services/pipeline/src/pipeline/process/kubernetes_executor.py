@@ -85,6 +85,7 @@ from pipeline.process.kube_api import KubeApi, KubeApiError, KubeNotFound
 from pipeline.process.kubernetes_manifests import (
     CONTAINER,
     DEFAULT_DENY_POLICY,
+    DEFAULT_PRIORITY_CLASSES,
     KUEUE_API_VERSION,
     KUEUE_JOB_UID_LABEL,
     POD_JOB_LABEL,
@@ -178,9 +179,9 @@ _WATCH_MIN_LIFETIME_SECONDS = 1.0
 #: per minute per namespace, not one per run. A failed check is never cached.
 ISOLATION_CHECK_TTL_SECONDS = 60.0
 
-#: (api_url, namespace) -> when the isolation check last passed (monotonic).
+#: (api_url, namespace, policy name) -> when the isolation check last passed (monotonic).
 #: Module-level because executors are built per tick (K5-R18).
-_isolation_passed: dict[tuple[str, str], float] = {}
+_isolation_passed: dict[tuple[str, str, str], float] = {}
 _isolation_lock = threading.Lock()
 
 
@@ -486,6 +487,12 @@ class KubernetesExecutor(Executor):
     admission: str = DEFAULT_PROCESS_K8S_ADMISSION
     #: K-10 (plan D3): an image scan's placement in postgres mode.
     scan_placement: KubernetesBackend | None = None
+    #: R-12: ``PROCESS_K8S_PRIORITY_CLASSES`` (logical priority -> class name).
+    priority_classes: Mapping[str, str] = field(
+        default_factory=lambda: dict(DEFAULT_PRIORITY_CLASSES)
+    )
+    #: R-12: ``PROCESS_K8S_DEFAULT_DENY_POLICY``, the policy ``require_isolation`` reads.
+    default_deny_policy: str = DEFAULT_DENY_POLICY
     #: K-10 review (postgres mode): :data:`NODE_WAIT_SECONDS`; tests shorten it.
     node_wait_seconds: int = NODE_WAIT_SECONDS
     name: str = "kubernetes"
@@ -505,6 +512,8 @@ class KubernetesExecutor(Executor):
             registry_mirrors=dict(settings.process_k8s_registry_mirrors),
             admission=settings.process_k8s_admission,
             scan_placement=settings.process_k8s_scan_placement,
+            priority_classes=dict(settings.process_k8s_priority_classes),
+            default_deny_policy=settings.process_k8s_default_deny_policy,
         )
 
     @property
@@ -559,6 +568,7 @@ class KubernetesExecutor(Executor):
             registry_mirrors=self.registry_mirrors,
             admission=self.admission,
             scan_placement=self.scan_placement,
+            priority_classes=self.priority_classes,
         )
 
     def _job_pods(self, name: str) -> list[dict]:
@@ -572,12 +582,13 @@ class KubernetesExecutor(Executor):
 
     def require_isolation(self) -> None:
         """Raise :class:`ExecutorUnavailable` unless the runs namespace's
-        :data:`DEFAULT_DENY_POLICY` exists and denies all ingress and egress
-        to every run pod (addendum A18). A passed check is cached for
+        default-deny policy (``default_deny_policy``, R-12; :data:`DEFAULT_DENY_POLICY`
+        by default) exists and denies all ingress and egress to every run pod
+        (addendum A18). A passed check is cached for
         :data:`ISOLATION_CHECK_TTL_SECONDS`; a failure is not. Through
         ``submit`` the run is requeued without spending an attempt, and
         ``/health`` names the missing policy."""
-        key = (self.api.config.api_url, self.namespace)
+        key = (self.api.config.api_url, self.namespace, self.default_deny_policy)
         now = self._monotonic()
         with _isolation_lock:
             passed = _isolation_passed.get(key)
@@ -585,11 +596,11 @@ class KubernetesExecutor(Executor):
             return
         try:
             policy: dict | None = self.api.get(
-                self._item(self._network_policies, DEFAULT_DENY_POLICY)
+                self._item(self._network_policies, self.default_deny_policy)
             )
         except KubeNotFound:
             policy = None
-        problem = isolation_problem(policy, self.namespace)
+        problem = isolation_problem(policy, self.namespace, self.default_deny_policy)
         with _isolation_lock:
             if problem is None:
                 _isolation_passed[key] = now

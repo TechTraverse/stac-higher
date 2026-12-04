@@ -26,7 +26,10 @@
 # binding) and the pipeline ServiceAccount (the pod-update match
 # condition). Apply it instead of infra/kueue/common/ (no Kueue object is
 # needed in this mode); the chart renders it with those names parameterised
-# and a drift test against this file -- edit both.
+# and a drift test against this file -- edit both. The names here are the
+# legacy release's (namespace stac-higher); for a release in another
+# namespace the chart also substitutes the policy and binding names
+# (<namespace>-runs-...), R-12.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:

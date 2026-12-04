@@ -3,7 +3,7 @@ infra/kubernetes/{run-serviceaccount,pipeline-role,pipeline-rolebinding}.yaml (K
 edit both). Fixed names: the executor's defaults (PROCESS_K8S_RUN_SERVICE_ACCOUNT is not set by the chart). K-10
 (plan D6): with processRuns.admission: postgres the Role is infra/kubernetes/postgres-admission/pipeline-role.yaml,
 the same Role without the Kueue grant (drift-tested by postgres-admission.test.ts). */ -}}
-{{- $ns := .Values.processRuns.namespace -}}
+{{- $ns := include "stac-higher.runsNamespace" . -}}
 {{- $pg := eq .Values.processRuns.admission "postgres" -}}
 # The ServiceAccount every run pod runs as: no token, no permissions, and NEVER an annotation (no IRSA role,
 # whatever identity.mode is) or a Pod Identity association. A run's only cloud identity is its run-scoped STS

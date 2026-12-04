@@ -50,10 +50,15 @@ The minors between (1.35, 1.36) are not run here; what kind cannot show is
   with `infra/kueue/config/production.yaml` (`waitForPodsReady`,
   `manageJobsWithoutQueueName: false`). The chart does not install Kueue; it
   renders Kueue's objects for the runs plane (see Process runs).
-  **The narrowing script's `--namespace` must equal `processRuns.namespace`**
-  (both default to `stac-higher-runs`). If they differ, Kueue's webhooks never
-  see the run Jobs, nothing suspends them, and the jobs policy's `[suspended]`
-  rule refuses every run. The chart cannot detect this. With
+  **The narrowing lists the runs namespace of every kueue-mode release in the
+  cluster**: `--namespace` once per release, each release's runs namespace
+  (`processRuns.namespace`, by default `<release namespace>-runs`:
+  `stac-higher-runs` for the release in namespace `stac-higher`). Kueue is one
+  per cluster, so adding a release means re-running the narrowing and
+  re-applying Kueue's manifests. A kueue-mode release left out has its run
+  Jobs never seen by Kueue's webhooks: nothing suspends them, and its jobs
+  policy's `[suspended]` rule refuses every run. The chart cannot detect
+  this. With
   `processRuns.admission: postgres` Kueue is not a prerequisite (see Process
   runs, "Admission mode").
 - The runs plane's cluster inputs, which Terraform's `helm_values` does not
@@ -90,8 +95,8 @@ The minors between (1.35, 1.36) are not run here; what kind cannot show is
 - IPv4. Runs are not supported on an IPv6 cluster (policies there do not
   filter a pod's IPv4 egress; the chart refuses IPv6 CIDRs in the runs
   values, `docs/ISSUES.md` I-191).
-- One stac-higher release per cluster: the runs plane's names are fixed
-  (`docs/ISSUES.md` I-190).
+- One release per namespace; several per cluster (Process runs, "Several
+  releases in one cluster"; `docs/ISSUES.md` I-190).
 - External Secrets Operator with a `ClusterSecretStore` for Secrets Manager,
   or Secrets the deployment creates itself (see Secrets modes).
 - An IngressClass and TLS: an ACM ARN in annotations on the ALB, or cert-manager
@@ -171,7 +176,7 @@ Rendering fails with a message starting with the offending key path.
 | `demoDestination` | | The demo's destination bucket (R-5's `demo-destination` module); read only by the demo seed Job with `demoSeed.deliver`. |
 | `demoDestination.bucket`, `demoDestination.region`, `demoDestination.credentialsSecretArn` | `""` | Bucket, its region (blank: `aws.region`), and the Secrets Manager entry holding the write-only user's key (JSON `access_key_id`/`secret_access_key`). |
 | `processRuns` | | The process-runs plane (see Process runs). |
-| `processRuns.namespace` | `stac-higher-runs` | The runs namespace: the pipeline's `PROCESS_K8S_NAMESPACE`, where the Kubernetes executor creates every run Job and Secret. Must differ from the release namespace. |
+| `processRuns.namespace` | `""` | The runs namespace: the pipeline's `PROCESS_K8S_NAMESPACE`, where the Kubernetes executor creates every run Job and Secret. `""`: `<release namespace>-runs` (`stac-higher-runs` in namespace `stac-higher`). Must differ from the release namespace. |
 | `processRuns.createNamespace` | `true` | Render the Namespace with Pod Security `restricted`. `false`: the cluster team creates it with K-5's two labels (`pod-security.kubernetes.io/enforce: restricted`, `enforce-version: latest`). |
 | `processRuns.networkMax` | `isolated` | `PROCESS_NETWORK_MAX` (app and pipeline). |
 | `processRuns.credentialGraceSeconds` | `300` | `PROCESS_CREDENTIAL_GRACE_SECONDS` (app and pipeline). |
@@ -182,7 +187,7 @@ Rendering fails with a message starting with the offending key path.
 | `processRuns.profileFamilies` | `{}` | Hardware-profile id to family name. Required for every GPU profile. |
 | `processRuns.families` | `{cpu-default: …}` | The single source of ResourceFlavors, the ClusterQueue's quota, the NodePools and every profile's `backend.kubernetes`. Per family: `enabled`, `dedicatedNodes`, `extraTaints`, `gpuResource`, `runtimeClass`, `quota` (`cpu`, `memoryGi`, `gpus`), `nodePool` (`requirements`, `headroom`), and in postgres admission mode only `capacity` (integer >= 1; refused in kueue mode). A family on a node pool the chart does not own states `placement` (`nodeSelector`, `tolerations`) instead of `dedicatedNodes`, `extraTaints` and `nodePool` ("Two ways to place a family" below). |
 | `processRuns.network` | | The runs NetworkPolicies' peers: `dns` (required; one IPv4 `/32`, or a namespace + pod selector), `objectStore` (extra peers; a private `ipBlock` must be `/24` or narrower), `objectStorePorts` (`[443]`), `scannerEgressExcept` (more IPv4 CIDRs carved out of the scanner's 443), `scannerPrivateCidrs` (private IPv4 CIDRs, `/24` or narrower, a scan may reach on 443; see Process runs). |
-| `processRuns.nodes` | | The EKS Auto Mode NodeClass and NodePools for runs: `enabled`, `consolidateAfter` (`5m`), `expireAfterHours` (`336`), `terminationGracePeriodHours` (`25`), `nodeClass` (`create`, `name`, `role`, `subnetSelectorTerms`, `securityGroupSelectorTerms`, `networkPolicy`, `networkPolicyEventLogs`, `podPidsLimit`, `ephemeralStorage`, `tags`). |
+| `processRuns.nodes` | | The EKS Auto Mode NodeClass and NodePools for runs: `enabled`, `consolidateAfter` (`5m`), `expireAfterHours` (`336`), `terminationGracePeriodHours` (`25`), `nodeClass` (`create`, `name` (`""`: `<release namespace>-runs`), `role`, `subnetSelectorTerms`, `securityGroupSelectorTerms`, `networkPolicy`, `networkPolicyEventLogs`, `podPidsLimit`, `ephemeralStorage`, `tags`). |
 | `config` | | Content for the config ConfigMap. |
 | `config.hardwareProfiles` | `null` | `null` uses the chart's `files/hardware-profiles/eks-cpu.json`. |
 | `config.imagePolicy` | `null` | `null` uses `files/image-policy/default.json`. |
@@ -547,17 +552,20 @@ The pipeline runs every process run and image scan as a Kubernetes Job in
 `processRuns.namespace` (`PROCESS_EXECUTOR=kubernetes`, K-5): one Job and one
 Secret per submission, admitted by Kueue or, with `processRuns.admission:
 postgres`, by the pipeline itself (K-10). The chart renders everything the
-executor needs there (R-8). The names are fixed (the executor's defaults and
-the cluster-scoped objects), so one cluster holds one release.
+executor needs there (R-8). Every name outside the release namespace derives
+from the release namespace `N` (R-12, "Several releases in one cluster"
+below); the release in namespace `stac-higher` has the names in parentheses,
+which are the executor's defaults. Objects in the runs namespace have the same
+names in every release.
 
 | Rendered | When | Objects |
 |---|---|---|
-| Runs namespace | `processRuns.createNamespace` | Namespace with Pod Security `restricted` (`enforce`, `enforce-version: latest`) |
+| Runs namespace | `processRuns.createNamespace` | Namespace `processRuns.namespace`, default `<N>-runs` (`stac-higher-runs`), with Pod Security `restricted` (`enforce`, `enforce-version: latest`) |
 | Runs RBAC | always | ServiceAccount `stac-higher-run` (no token, never an annotation); Role and RoleBinding `stac-higher-pipeline` for the pipeline ServiceAccount |
 | Runs NetworkPolicies | always (`networkPolicy.enabled` is the release namespace's toggle and does not apply) | `stac-higher-runs-default-deny`, `stac-higher-runs-process-isolated`, `stac-higher-runs-image-scan` |
-| Kueue, namespaced | `admission: kueue` | LocalQueue `process-runs` |
-| Cluster objects | `processRuns.clusterObjects` | ValidatingAdmissionPolicies and bindings `stac-higher-runs-jobs`, `-pod-updates`, `-secrets` and `-placement`; with `admission: kueue` also WorkloadPriorityClasses `interactive` and `triggered`, one ResourceFlavor per family and ClusterQueue `process-runs` |
-| Runs nodes | `clusterObjects` and `processRuns.nodes.enabled` (never beside a family with `placement`) | NodeClass `stac-higher-runs` (`nodes.nodeClass.create`); NodePool `stac-higher-runs-<family>` per family |
+| Kueue, namespaced | `admission: kueue` | LocalQueue `process-runs`, naming the release's ClusterQueue |
+| Cluster objects | `processRuns.clusterObjects` | ValidatingAdmissionPolicies and bindings `<N>-runs-jobs`, `-pod-updates`, `-secrets` and `-placement` (`stac-higher-runs-jobs`, …); with `admission: kueue` also WorkloadPriorityClasses `<N>-runs-interactive` and `<N>-runs-triggered` (`interactive`, `triggered`), one ResourceFlavor per family `<N>-runs-<family>` (`<family>`) and ClusterQueue `<N>-runs-process-runs` (`process-runs`) |
+| Runs nodes | `clusterObjects` and `processRuns.nodes.enabled` (never beside a family with `placement`) | NodeClass `nodes.nodeClass.name`, default `<N>-runs` (`stac-higher-runs`; `nodes.nodeClass.create`); NodePool `<N>-runs-<family>` (`stac-higher-runs-<family>`) per family, its nodes labelled `stac-higher.io/flavor: <N>-runs-<family>` (`<family>`) |
 
 The namespace's objects, the LocalQueue, the priority classes and K-6's
 three admission policies are reproductions of `infra/kubernetes/` and
@@ -565,7 +573,10 @@ three admission policies are reproductions of `infra/kubernetes/` and
 (`app/src/__tests__/helm/runs.test.ts`, `kueue.test.ts`) fail when either
 side changes alone. K-6's policy files are carried byte for byte in
 `files/kueue/common/`; only the runs namespace and the pipeline's identity
-are substituted. In postgres admission mode the admission policies come from
+are substituted, and for a release outside namespace `stac-higher` the
+names above (the policies and bindings, the priority classes, the
+LocalQueue's ClusterQueue, and the `[priority-class]` rule's two classes),
+under drift tests that map them back. In postgres admission mode the admission policies come from
 `infra/kubernetes/postgres-admission/admission-policy.yaml` (carried in
 `files/kubernetes/postgres-admission/`) and the Role equals
 `infra/kubernetes/postgres-admission/pipeline-role.yaml`, under the same
@@ -650,9 +661,9 @@ None is rendered in kueue mode.
 
 **Cluster-scoped objects in postgres mode.** Without Kueue, the runs
 namespace still depends on cluster-scoped objects: the three admission
-policies and their bindings (`stac-higher-runs-jobs`, `-pod-updates`,
-`-secrets`) and the placement policy and its binding
-(`stac-higher-runs-placement`), plus the NodeClass and NodePools when the
+policies and their bindings (`<N>-runs-jobs`, `-pod-updates`, `-secrets`)
+and the placement policy and its binding (`<N>-runs-placement`), plus the
+NodeClass and NodePools when the
 chart renders them. With `processRuns.clusterObjects: false` the chart
 renders none of these, and they are left to whoever owns the cluster's
 cluster-scoped objects; without them nothing bounds what the pipeline's
@@ -855,7 +866,9 @@ reference.
 
 **Self-managed Karpenter** (no Auto Mode): set `processRuns.nodes.enabled:
 false` and apply a NodeClass and NodePool per family yourself, keeping the
-chart's label, taint and limits rule. For example:
+chart's label, taint and limits rule. For example (the release in namespace
+`stac-higher`; for any other release `N` the names are `<N>-runs` and
+`<N>-runs-cpu-default`, and the label value is `<N>-runs-cpu-default`):
 
 ```yaml
 apiVersion: karpenter.k8s.aws/v1
@@ -907,6 +920,114 @@ namespace with every run Job and run Secret in it, so runs in flight die:
 drain first (stop triggers, wait until no run is `running`). Switching
 `PROCESS_EXECUTOR` with runs in flight strands them for the same reason
 (`docs/ISSUES.md` I-182).
+
+### Several releases in one cluster
+
+A release namespace holds one release: the ServiceAccounts' names are fixed
+values (`identity.serviceAccounts`, so Pod Identity associations can name
+them) and `identity.namespace` must equal the release namespace. The release
+namespace `N` is therefore a release's key in the cluster, and every name
+the runs plane puts outside it derives from `N`, never from the release
+name: `helm install stac-higher -n staging` beside the release in namespace
+`stac-higher` has the same fullname and still shares no object with it.
+
+| Object (scope) | In namespace `stac-higher` | In any other namespace `N` |
+|---|---|---|
+| Runs namespace, `processRuns.namespace: ""` (cluster) | `stac-higher-runs` | `N-runs` |
+| NodeClass, `nodes.nodeClass.name: ""` (cluster) | `stac-higher-runs` | `N-runs` |
+| Admission policies and bindings `jobs`, `pod-updates`, `secrets`, `placement` (cluster) | `stac-higher-runs-<x>` | `N-runs-<x>` |
+| NodePool per family (cluster) | `stac-higher-runs-<family>` | `N-runs-<family>` |
+| ClusterQueue (cluster) | `process-runs` | `N-runs-process-runs` |
+| WorkloadPriorityClasses (cluster) | `interactive`, `triggered` | `N-runs-interactive`, `N-runs-triggered` |
+| ResourceFlavor per family, and a derived family's `stac-higher.io/flavor` value | `<family>` | `N-runs-<family>` |
+
+The release in namespace `stac-higher` keeps the names the chart has always
+rendered, so its upgrades and the kind leg's renders stay byte-identical; a
+first install into any other namespace takes the derived names from the
+start. The release namespace's own objects (`<fullname>-…`) and the runs
+namespace's objects (LocalQueue `process-runs`, ServiceAccount
+`stac-higher-run`, Role and RoleBinding `stac-higher-pipeline`, the three
+NetworkPolicies, ResourceQuota `stac-higher-runs`) keep their names in every
+release: they never meet another release's. An explicit
+`processRuns.namespace` or `nodes.nodeClass.name` wins, and is the
+operator's to keep unique: the chart cannot see other releases. Because the
+flavor label's value is the flavor's name, one release's runs never land on
+another release's nodes, though both tolerate the shared runs taint.
+
+The pipeline follows: the chart sets `PROCESS_K8S_NAMESPACE` to the runs
+namespace and, for a kueue-mode release outside namespace `stac-higher`,
+`PROCESS_K8S_PRIORITY_CLASSES` to the release's classes
+(`{"interactive": "<N>-runs-interactive", "triggered": "<N>-runs-triggered"}`);
+`pipeline.env` may not set it. A Job naming a class the release's
+`[priority-class]` rule does not list is refused at create, naming the rule.
+
+**Guards.** The render refuses a release namespace that contains `-runs-` or
+ends in `-runs` (it could derive another release's names, or be another
+release's runs namespace), and a family name that contains `-runs-` (it could
+equal another release's prefixed name). Every derived name that is a DNS
+label or a label value (the runs namespace, the NodeClass, each NodePool and,
+in kueue mode, the ClusterQueue, the priority classes and each ResourceFlavor)
+must be at most 63 characters, or the render fails naming the object and what
+to shorten: in kueue mode a release namespace of at most 45 characters
+(`<N>-runs-process-runs`), and `N` plus a family name of at most 57
+(`<N>-runs-<family>`).
+
+**What stays one per cluster.** Kueue: one install, one version
+(`infra/kueue/kueue.env`; releases of different chart versions in one cluster
+must agree on it), one controller configuration, and one webhook narrowing
+that lists the runs namespace of every kueue-mode release (Cluster
+prerequisites). The node label key `stac-higher.io/flavor` and the runs
+taint `stac-higher.io/runs`: the taint says "runs node", the label's value
+says whose. Everything else is per release: each release's ResourceFlavors,
+ClusterQueue, priority classes, the four admission policies and their
+bindings (each binding selects only its release's runs namespace; the
+pod-update policy names only its release's pipeline identity), and its
+NodeClass and NodePools. A NodeClass can still be shared
+(`nodes.nodeClass.create: false` with another release's name), and two
+releases' explicit families (`placement`) may name one node pool
+(`docs/ISSUES.md` I-198). Kueue-mode and postgres-mode releases can share a
+cluster; only the kueue-mode ones go in the narrowing.
+
+**A cluster team per release.** With `processRuns.clusterObjects: false` the
+cluster team applies each release's cluster-scoped objects under that
+release's names: `helm template <release> … --namespace <N> --set
+processRuns.clusterObjects=true` is the reference.
+
+**The smallest footprint.** A release without cluster-scoped rights, for
+example in namespace `demo-dev`, with `processRuns.admission: postgres`,
+`processRuns.clusterObjects: false` and `processRuns.createNamespace: false`
+(the cluster team creates `demo-dev-runs` with K-5's Pod Security labels),
+renders in its runs namespace exactly:
+
+| Kind | Name | Namespace |
+|---|---|---|
+| ServiceAccount | `stac-higher-run` | `demo-dev-runs` |
+| Role | `stac-higher-pipeline` | `demo-dev-runs` |
+| RoleBinding | `stac-higher-pipeline` | `demo-dev-runs` |
+| NetworkPolicy | `stac-higher-runs-default-deny` | `demo-dev-runs` |
+| NetworkPolicy | `stac-higher-runs-process-isolated` | `demo-dev-runs` |
+| NetworkPolicy | `stac-higher-runs-image-scan` | `demo-dev-runs` |
+| ResourceQuota | `stac-higher-runs` | `demo-dev-runs` |
+
+and no cluster-scoped object (with `createNamespace` left `true`, the
+Namespace `demo-dev-runs` is the only one). The cluster team applies the
+release's admission policies (`demo-dev-runs-jobs`, `-pod-updates`,
+`-secrets`, `-placement`) and the runs nodes; without the policies nothing
+bounds what the pipeline's `jobs create` grant can create
+(`docs/ISSUES.md` I-184).
+
+**A release installed outside `stac-higher` by an earlier chart.** Its
+names were the fixed ones (`stac-higher-runs`, `process-runs`, …); an
+upgrade renames its runs namespace and its cluster-scoped objects. Drain
+first (stop triggers, wait until no run is `running`): Helm deletes the old
+runs namespace with its Jobs and Secrets, and the old ClusterQueue,
+priority classes, policies, NodeClass and NodePools. Setting
+`processRuns.namespace: stac-higher-runs` and
+`nodes.nodeClass.name: stac-higher-runs` keeps those two names. In kueue
+mode with the runs namespace kept, the LocalQueue's `spec.clusterQueue`
+changes, and Kueue v0.20.8's CRD makes that field immutable
+(`self == oldSelf`): delete the LocalQueue `process-runs` in the runs
+namespace (after draining) before the upgrade, or it fails.
 
 ## Uninstall
 
