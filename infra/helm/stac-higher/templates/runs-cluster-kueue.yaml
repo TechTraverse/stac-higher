@@ -22,26 +22,7 @@ carries its nodeSelector as nodeLabels; the default family's flavor tolerates (i
 lands on its pool, while any other's flavor has them as nodeTaints, so only workloads that tolerate them (its own
 profiles) are assigned it and a scan never spills onto it. */ -}}
 {{- range $name := $order }}
-{{- $f := get $fams $name -}}
-{{- $spec := dict -}}
-{{- if hasKey $f "placement" -}}
-{{- $_ := set $spec "nodeLabels" $f.placement.nodeSelector -}}
-{{- with $f.placement.tolerations -}}
-{{- if eq $name $.Values.processRuns.defaultFamily -}}
-{{- $_ := set $spec "tolerations" . -}}
-{{- else -}}
-{{- $_ := set $spec "nodeTaints" (include "stac-higher.runsTolerationTaints" . | fromJsonArray) -}}
-{{- end -}}
-{{- end -}}
-{{- else -}}
-{{- if $f.dedicatedNodes -}}
-{{- $_ := set $spec "nodeLabels" (dict (include "stac-higher.runsFlavorLabel" $) $name) -}}
-{{- $_ := set $spec "tolerations" (list (include "stac-higher.runsToleration" $ | fromJson)) -}}
-{{- end -}}
-{{- with include "stac-higher.runsExtraTaints" $f | fromJsonArray -}}
-{{- $_ := set $spec "nodeTaints" . -}}
-{{- end -}}
-{{- end }}
+{{- $spec := include "stac-higher.runsFlavorSpec" (dict "root" $ "name" $name "family" (get $fams $name)) | fromJson }}
 ---
 apiVersion: kueue.x-k8s.io/v1beta2
 kind: ResourceFlavor

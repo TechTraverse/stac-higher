@@ -83,6 +83,140 @@ and nodePool (validateRuns refuses them stated beside it, plan D2).
 {{- end -}}
 
 {{/*
+One family's ResourceFlavor spec (R8-R6; JSON object, {} for none): a dedicated family's flavor carries its node
+label and TOLERATES the runs taint (Kueue injects both on admission); only extraTaints (GPU) are nodeTaints, which a
+workload must tolerate itself. K-11 (plan D5): a family with placement carries its nodeSelector as nodeLabels; the
+default family's flavor tolerates (injects) its tolerations, any other's has them as nodeTaints.
+(dict "root" $ "name" <family> "family" <normalised family>)
+*/}}
+{{- define "stac-higher.runsFlavorSpec" -}}
+{{- $r := .root -}}
+{{- $f := .family -}}
+{{- $spec := dict -}}
+{{- if hasKey $f "placement" -}}
+{{- $_ := set $spec "nodeLabels" $f.placement.nodeSelector -}}
+{{- with $f.placement.tolerations -}}
+{{- if eq $.name $r.Values.processRuns.defaultFamily -}}
+{{- $_ := set $spec "tolerations" . -}}
+{{- else -}}
+{{- $_ := set $spec "nodeTaints" (include "stac-higher.runsTolerationTaints" . | fromJsonArray) -}}
+{{- end -}}
+{{- end -}}
+{{- else -}}
+{{- if $f.dedicatedNodes -}}
+{{- $_ := set $spec "nodeLabels" (dict (include "stac-higher.runsFlavorLabel" $r) .name) -}}
+{{- $_ := set $spec "tolerations" (list (include "stac-higher.runsToleration" $r | fromJson)) -}}
+{{- end -}}
+{{- with include "stac-higher.runsExtraTaints" $f | fromJsonArray -}}
+{{- $_ := set $spec "nodeTaints" . -}}
+{{- end -}}
+{{- end -}}
+{{- toJson $spec -}}
+{{- end -}}
+
+{{/*
+K-11: the first flavor of the ClusterQueue (in runsQueueOrder) Kueue would assign a pod, quota amounts aside, or ""
+for none. A flavor is a candidate when (a) it covers every resource the pod requests (cpu and memory always, the
+minimum quota being 1; a GPU pod's resource only on a flavor whose family has that gpuResource and quota.gpus > 0,
+as a zero nominal quota admits nothing), (b) each of its nodeLabels the pod's nodeSelector also names has the same
+value there (Kueue reads no other key), and (c) every NoSchedule or NoExecute nodeTaint is tolerated by the pod's
+tolerations (Kubernetes' rule: Exists matches any value, an empty-key Exists every taint; an empty effect every
+effect). (dict "root" $ "selector" <map> "tolerations" <list> "gpu" <resource or "">) -> a family name or ""
+*/}}
+{{- define "stac-higher.runsKueueFirstFlavor" -}}
+{{- $r := .root -}}
+{{- $fams := include "stac-higher.runsFamilies" $r | fromJson -}}
+{{- $out := "" -}}
+{{- range $g := include "stac-higher.runsQueueOrder" $r | fromJsonArray -}}
+{{- if not $out -}}
+{{- $gf := get $fams $g -}}
+{{- $spec := include "stac-higher.runsFlavorSpec" (dict "root" $r "name" $g "family" $gf) | fromJson -}}
+{{- $ok := true -}}
+{{- if $.gpu -}}
+{{- if not (and (eq $gf.gpuResource $.gpu) (gt (int $gf.quota.gpus) 0)) -}}
+{{- $ok = false -}}
+{{- end -}}
+{{- end -}}
+{{- range $k, $v := ($spec.nodeLabels | default dict) -}}
+{{- if and (hasKey $.selector $k) (ne (toString (get $.selector $k)) (toString $v)) -}}
+{{- $ok = false -}}
+{{- end -}}
+{{- end -}}
+{{- range $t := ($spec.nodeTaints | default list) -}}
+{{- if has $t.effect (list "NoSchedule" "NoExecute") -}}
+{{- $tolerated := false -}}
+{{- range $x := $.tolerations -}}
+{{- $op := $x.operator | default "Equal" -}}
+{{- $key := $x.key | default "" -}}
+{{- $keyOk := or (eq $key $t.key) (and (eq $key "") (eq $op "Exists")) -}}
+{{- $effectOk := or (eq ($x.effect | default "") "") (eq ($x.effect | default "") $t.effect) -}}
+{{- $valueOk := or (eq $op "Exists") (eq (toString ($x.value | default "")) (toString ($t.value | default ""))) -}}
+{{- if and $keyOk $effectOk $valueOk -}}
+{{- $tolerated = true -}}
+{{- end -}}
+{{- end -}}
+{{- if not $tolerated -}}
+{{- $ok = false -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if $ok -}}
+{{- $out = $g -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- $out -}}
+{{- end -}}
+
+{{/*
+K-11: kueue admission mode only. Simulates Kueue's flavor assignment (runsKueueFirstFlavor) for a pod of every
+enabled family (its backend block's selector and tolerations, its gpuResource) and for an image scan (no selector,
+no tolerations, cpu and memory): a family's pod must be assigned its own flavor and a scan the default family's.
+Kueue checks only a flavor's own node labels and taints, so any other outcome places runs on another family's
+nodes (or nowhere: the injected labels of two families) and is refused.
+*/}}
+{{- define "stac-higher.runsCheckKueueAssignment" -}}
+{{- $fams := include "stac-higher.runsFamilies" . | fromJson -}}
+{{- $def := .Values.processRuns.defaultFamily -}}
+{{- $order := include "stac-higher.runsQueueOrder" . | fromJsonArray -}}
+{{- range $name := include "stac-higher.runsFamiliesOrdered" . | fromJsonArray -}}
+{{- $f := get $fams $name -}}
+{{- $b := include "stac-higher.runsBackendBlock" (dict "root" $ "name" $name "family" $f) | fromJson -}}
+{{- $got := include "stac-higher.runsKueueFirstFlavor" (dict "root" $ "selector" ($b.node_selector | default dict) "tolerations" ($b.tolerations | default list) "gpu" $f.gpuResource) -}}
+{{- /* Only another family's flavor listed before this one's misplaces its runs (a GPU family with no GPU quota has
+no candidate of its own; the quota checks name that). */ -}}
+{{- if and $got (ne $got $name) (lt (int (include "stac-higher.runsIndexOf" (dict "list" $order "item" $got))) (int (include "stac-higher.runsIndexOf" (dict "list" $order "item" $name)))) -}}
+{{- $g := get $fams $got -}}
+{{- $labels := keys ((include "stac-higher.runsFlavorSpec" (dict "root" $ "name" $got "family" $g) | fromJson).nodeLabels | default dict) | sortAlpha | join ", " | default "none" -}}
+{{- $fix := printf "place %s on its own node pool with placement and a NoSchedule or NoExecute toleration of that pool's taint (explicit families other than the default come first), or use processRuns.admission: postgres" $name -}}
+{{- if and (hasKey $g "placement") (ne $got $def) -}}
+{{- $fix = printf "give %s's node pool a taint %s's runs do not tolerate and add its toleration to processRuns.families.%s.placement, or use processRuns.admission: postgres" $got $name $got -}}
+{{- end -}}
+{{- fail (printf "processRuns.families: Kueue would admit %s's runs on flavor %s (listed before %s; it checks only its own node labels [%s] and taints): %s" $name $got $name $labels $fix) -}}
+{{- end -}}
+{{- end -}}
+{{- $scan := include "stac-higher.runsKueueFirstFlavor" (dict "root" . "selector" dict "tolerations" list "gpu" "") -}}
+{{- if not $scan -}}
+{{- fail (printf "processRuns.families: Kueue would admit image scans on no flavor: every flavor has a NoSchedule or NoExecute taint a scan (no tolerations) does not tolerate; the default family %s must have none (extraTaints)" $def) -}}
+{{- end -}}
+{{- if ne $scan $def -}}
+{{- $labels := keys ((include "stac-higher.runsFlavorSpec" (dict "root" . "name" $scan "family" (get $fams $scan)) | fromJson).nodeLabels | default dict) | sortAlpha | join ", " | default "none" -}}
+{{- fail (printf "processRuns.families: Kueue would admit image scans on flavor %s, not the default family %s (it checks only its own node labels [%s] and taints; a scan has no selector and no tolerations): give %s a taint (extraTaints) and its runs the toleration, or remove the default family's extraTaints" $scan $def $labels $scan) -}}
+{{- end -}}
+{{- end -}}
+
+{{/* The position of .item in .list, as text (-1 when absent). */}}
+{{- define "stac-higher.runsIndexOf" -}}
+{{- $i := -1 -}}
+{{- range $n, $x := .list -}}
+{{- if and (lt $i 0) (eq $x $.item) -}}
+{{- $i = $n -}}
+{{- end -}}
+{{- end -}}
+{{- $i -}}
+{{- end -}}
+
+{{/*
 K-11: the ClusterQueue's flavor order (JSON array). Kueue tries a ClusterQueue's flavors in order and matches a
 pod's node selector only against the label keys of the flavor it is trying, so a flavor that labels nothing the
 pod constrains fits it unless its nodeTaints are untolerated. The explicit families other than the default come
@@ -463,6 +597,9 @@ them, tolerations in any order; the explicit family of a pair is named (the late
 {{- include "stac-higher.runsCheckCidr" (dict "key" "processRuns.network.scannerPrivateCidrs" "cidr" $cidr "publicMin" 24 "privateMin" 24) -}}
 {{- end -}}
 {{- include "stac-higher.validateRunsProfiles" . -}}
+{{- if ne $pr.admission "postgres" -}}
+{{- include "stac-higher.runsCheckKueueAssignment" . -}}
+{{- end -}}
 {{- $fixed := list -}}
 {{- range $f := include "stac-higher.runsScannerExcept" . | fromJsonArray -}}
 {{- $p := include "stac-higher.runsCidr" $f | fromJson -}}

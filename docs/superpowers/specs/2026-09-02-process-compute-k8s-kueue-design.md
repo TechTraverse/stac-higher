@@ -562,7 +562,9 @@ Kubernetes too. Any value other than `kueue` or `postgres` fails startup.
   scan is never assigned it. Because Kueue matches a pod only against the
   label keys of the flavor it tries, those other explicit flavors come
   first in the ClusterQueue and each must carry a `NoSchedule` or
-  `NoExecute` taint (I-195).
+  `NoExecute` taint (I-195). The render then simulates Kueue's flavor
+  assignment for a pod of every family and for a scan, and refuses any
+  family Kueue would place on another family's flavor (I-198).
 - **Admission policies.** `infra/kubernetes/postgres-admission/admission-policy.yaml`
   holds the same three policies and bindings as
   `infra/kueue/common/admission-policy.yaml`, without the four rules that

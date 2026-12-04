@@ -798,7 +798,16 @@ default family, then the other derived families), so their own runs are
 assigned them before the default flavor; and each must have at least one
 `NoSchedule` or `NoExecute` toleration (Kueue ignores `PreferNoSchedule`
 taints), so scans and other families' runs, which do not tolerate its
-taints, skip it and fall through to the default. In postgres mode the scan
+taints, skip it and fall through to the default. Order and taint do not
+cover every layout (an explicit default beside a derived CPU family, whose
+pods do not constrain the pool's label; two explicit families where one
+tolerates every taint of the other), so in kueue mode the render simulates
+Kueue's flavor assignment, quota amounts aside: for a pod of every family
+(its selector, tolerations and resources) and for a scan (none of them), the
+first flavor in ClusterQueue order whose resources, own node labels and
+`NoSchedule`/`NoExecute` taints admit it must be the family's own (a scan:
+the default family's). It refuses any family that Kueue would place on
+another family's flavor, naming both and the fix. In postgres mode the scan
 placement is the default family's block, explicit or derived, and no taint
 is required.
 

@@ -1198,7 +1198,14 @@ with the pool's owner, not the chart:
   `NoSchedule` or `NoExecute` taint (one of the family's tolerations): its
   own runs are assigned it first, everything else skips it (I-195). A pool
   whose only taints are `PreferNoSchedule` can be a non-default family in
-  postgres mode only.
+  postgres mode only. Because order and taint alone miss some layouts (an
+  explicit default beside a derived CPU family; two explicit families where
+  one tolerates every taint of the other), the render simulates Kueue's
+  flavor assignment for a pod of every family and for a scan, and refuses
+  any family Kueue would place on another family's flavor. The simulation
+  follows Kueue's rules as the chart reads them (own label keys, untolerated
+  `NoSchedule`/`NoExecute` taints, zero quota for a requested resource); a
+  Kueue release that assigns flavors differently would need it revisited.
 - **Nothing about the pool is checked.** The chart cannot see the cluster:
   not that any node carries the selector's labels, not that the taints match
   the tolerations, not how many runs the pool holds. A placement that matches
