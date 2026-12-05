@@ -154,6 +154,8 @@ DEFAULT_DELIVERY_STALL_SECONDS = 1800  # 30 min
 # soft-deleted associations (plus itemless terminal deliveries) past the
 # window — live flows keep their full ledgers.
 DEFAULT_CONNECTION_CHECKS_RETENTION_DAYS = 30
+#: #55: finished (`done`/`failed`) UI test-run requests are pruned past this.
+DEFAULT_PROCESS_CHECKS_RETENTION_DAYS = 30
 DEFAULT_HISTORY_RETENTION_DAYS = 365
 
 # Retention & GC (M2-F, ADR 0011). Batch size bounds one sweep tick's work;
@@ -234,6 +236,13 @@ DEFAULT_PROCESS_STS_ROLE_ARN = "arn:aws:iam::000000000000:role/stac-higher-proce
 #: (M5-C, the M2-0 sweep pattern). Comfortably above the default run timeout
 #: so a legitimately slow run is never mistaken for a stranded one.
 DEFAULT_PROCESS_RUN_STALL_SECONDS = 3600
+#: #55 D5: a UI test-run request still `pending` after this is failed as
+#: expired instead of started, so a backlog (or an executor outage) never runs
+#: a stale revision long after someone clicked "Run once".
+DEFAULT_PROCESS_CHECK_MAX_AGE_SECONDS = 900
+#: #55 D6: grace past the max age before a claimed check that never got a run
+#: is failed as lost (a worker died between claim and attach).
+DEFAULT_PROCESS_CHECK_LOST_GRACE_SECONDS = 600
 #: K-4 (plan addendum A3): how many EXEMPT extractor runs (an extractor on the
 #: default profile, `repo.capacity_exempt`) may be admitted at once across the
 #: deployment. Before K-4 the worker ran one process run at a time, which was
@@ -652,6 +661,18 @@ def _parse_credential_grace_seconds(raw: str | None) -> int:
     return int(value)
 
 
+def _parse_positive_int(name: str, raw: str | None, default: int) -> int:
+    """A whole number >= 1; blank means the default. Zero is refused: a zero
+    max age would expire every test request before it could start, and a zero
+    retention would delete a verdict before the UI polls it (#55)."""
+    value = _optional(raw)
+    if value is None:
+        return default
+    if not _SECONDS.fullmatch(value) or int(value) < 1:
+        raise ValueError(f"{name} must be a whole number >= 1, got {raw!r}")
+    return int(value)
+
+
 def _parse_extract_max_running(raw: str | None) -> int:
     """K-4 A3: a whole number >= 1; blank means the default. Zero or a sign
     is refused rather than read as "unbounded" -- an unbounded exempt pool is
@@ -721,6 +742,7 @@ class Settings:
     cube_repo_warn_bytes: int = DEFAULT_CUBE_REPO_WARN_BYTES
     #: History-table retention windows (M2-G).
     connection_checks_retention_days: int = DEFAULT_CONNECTION_CHECKS_RETENTION_DAYS
+    process_checks_retention_days: int = DEFAULT_PROCESS_CHECKS_RETENTION_DAYS
     history_retention_days: int = DEFAULT_HISTORY_RETENTION_DAYS
     #: Webhook notification dispatch (M2-C) — see the DEFAULT_WEBHOOK_* constants.
     webhook_max_attempts: int = DEFAULT_WEBHOOK_MAX_ATTEMPTS
@@ -744,6 +766,8 @@ class Settings:
     #: resolve. None => fall back to the pipeline's staging endpoint.
     process_run_s3_endpoint: str | None = None
     process_run_stall_seconds: int = DEFAULT_PROCESS_RUN_STALL_SECONDS
+    process_check_max_age_seconds: int = DEFAULT_PROCESS_CHECK_MAX_AGE_SECONDS
+    process_check_lost_grace_seconds: int = DEFAULT_PROCESS_CHECK_LOST_GRACE_SECONDS
     process_extract_max_running: int = DEFAULT_PROCESS_EXTRACT_MAX_RUNNING
     process_network_max: str = DEFAULT_PROCESS_NETWORK_MAX
     #: K-1: path of the hardware-profile document — see DEFAULT_PROCESS_HARDWARE_PROFILES_FILE.
@@ -886,6 +910,11 @@ class Settings:
                     str(DEFAULT_CONNECTION_CHECKS_RETENTION_DAYS),
                 )
             ),
+            process_checks_retention_days=_parse_positive_int(
+                "PROCESS_CHECKS_RETENTION_DAYS",
+                env.get("PROCESS_CHECKS_RETENTION_DAYS"),
+                DEFAULT_PROCESS_CHECKS_RETENTION_DAYS,
+            ),
             history_retention_days=int(
                 env.get("HISTORY_RETENTION_DAYS", str(DEFAULT_HISTORY_RETENTION_DAYS))
             ),
@@ -923,6 +952,16 @@ class Settings:
                     "PROCESS_RUN_STALL_SECONDS",
                     str(DEFAULT_PROCESS_RUN_STALL_SECONDS),
                 )
+            ),
+            process_check_max_age_seconds=_parse_positive_int(
+                "PROCESS_CHECK_MAX_AGE_SECONDS",
+                env.get("PROCESS_CHECK_MAX_AGE_SECONDS"),
+                DEFAULT_PROCESS_CHECK_MAX_AGE_SECONDS,
+            ),
+            process_check_lost_grace_seconds=_parse_positive_int(
+                "PROCESS_CHECK_LOST_GRACE_SECONDS",
+                env.get("PROCESS_CHECK_LOST_GRACE_SECONDS"),
+                DEFAULT_PROCESS_CHECK_LOST_GRACE_SECONDS,
             ),
             process_extract_max_running=_parse_extract_max_running(
                 env.get("PROCESS_EXTRACT_MAX_RUNNING")

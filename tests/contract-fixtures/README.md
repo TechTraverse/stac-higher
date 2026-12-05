@@ -272,6 +272,16 @@ are not in the registry (I-107).
   `pipeline/config.py` (`test_contract_fixtures.py`) and the app's
   `PROCESS_EXECUTOR_BACKENDS` / `DEFAULT_EXECUTOR_BACKEND` in
   `app/src/lib/processes/executor.ts` (`contract-fixtures.test.ts`) consume it.
+- `process-check.json` (#55) is style `pinned-enum`. `statuses` is the
+  `process_checks.status` vocabulary in canonical order (migration 022's
+  CHECK); `terminal` is where the test-run card stops polling and the
+  pipeline never rewrites a verdict; `result_keys` are a finished check's
+  `result` keys, in order. The app's `PROCESS_CHECK_STATUSES`,
+  `TERMINAL_CHECK_STATUSES` and `ProcessCheckResult` in
+  `app/src/lib/processes/check-status.ts` (`contract-fixtures.test.ts`, which
+  also checks the migration CHECK) and the pipeline's `CHECK_STATUSES`,
+  `CHECK_TERMINAL`, `RESULT_KEYS` and `run_result` in
+  `pipeline/process/checks.py` (`test_contract_fixtures.py`) consume it.
 
 ## Additional fixture styles (R queue, R-1/R-2)
 

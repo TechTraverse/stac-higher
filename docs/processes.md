@@ -786,6 +786,42 @@ for or against the process's health. You can re-run it like a dead run (the
 same revision). An **extractor** run can be cancelled too; its files are
 picked up again by the ingest sweep. Every cancel is audited.
 
+## Test runs ("Run once")
+
+The **Run once** button on a process page runs the revision that was current
+when you clicked it, once, with no input items, in the same isolated
+container a triggered run uses. What to expect:
+
+- **It starts within about a minute**, not seconds: the request is picked up
+  by a one-minute pipeline job (`pipeline.process_check_drain`), which turns
+  it into an ordinary run flagged as a test. The run appears in the runs
+  list like any other.
+- **It never publishes.** Whatever your code writes to its staging prefix
+  stays there and is never added to the catalog, emitted or delivered; the
+  staged files age out with the rest of staging. The result shows how many
+  output items the run reported, so you can check your code without touching
+  the output collection.
+- **The card ends `done` or `failed`.** `done` means the run succeeded;
+  `failed` means it died or was cancelled. The result shows `run_id`,
+  `run_status`, `output_items` and the run's `error`. A run that fails and
+  still has attempts left keeps the card `running` while it retries.
+- **It counts toward `max_runs_per_hour`.** A test over the ceiling is
+  deferred like any run, and the card stays `running` until it gets to run.
+  On a cluster it runs at *interactive* priority (see "Running on
+  Kubernetes").
+- **A request not started within 15 minutes expires** (for example while
+  the executor is down) and the card shows `failed` with "expired": click
+  again once the deployment is healthy. An expired request is never started
+  later. A request that does start runs the revision it was made for, even
+  if you deployed another one in the meantime.
+- A **disabled** process can be tested (that is how you check it before
+  enabling it); a **deleted** one cannot.
+
+Finished test requests are kept for 30 days. Deployment settings:
+`PROCESS_CHECK_MAX_AGE_SECONDS` (the 15 minutes),
+`PROCESS_CHECK_LOST_GRACE_SECONDS` and `PROCESS_CHECKS_RETENTION_DAYS`
+(`services/pipeline/README.md`).
+
 ## Rate ceiling
 
 Each process has a `max_runs_per_hour`. A trigger over the ceiling does not

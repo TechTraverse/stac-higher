@@ -34,6 +34,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { CANCELLABLE_RUN_STATUSES } from "@/lib/processes/run-status";
+import { TERMINAL_CHECK_STATUSES } from "@/lib/processes/check-status";
 import { toast } from "sonner";
 import { EnvEditor } from "@/components/processes/EnvEditor";
 import { CodeEditor } from "@/components/processes/CodeEditor";
@@ -850,8 +851,6 @@ function OutputsCard({ id, canMutate }: { id: string; canMutate: boolean }) {
 // test run (ADR 0004 bridge)
 // ---------------------------------------------------------------------------
 
-const TERMINAL_CHECK: ProcessCheck["status"][] = ["done", "failed"];
-
 function TestRunCard({
   id,
   hasRevision,
@@ -869,7 +868,7 @@ function TestRunCard({
   // so polling is the only way to observe one, and it stops at a terminal
   // status rather than running forever.
   useEffect(() => {
-    if (!check || TERMINAL_CHECK.includes(check.status)) return;
+    if (!check || TERMINAL_CHECK_STATUSES.includes(check.status)) return;
     const timer = setInterval(async () => {
       try {
         setCheck(await getTestRun(id, check.id));

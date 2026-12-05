@@ -133,6 +133,37 @@ async def test_a_failing_exit_on_the_last_attempt_is_dead_and_fails_an_extract_b
     assert h.finalized == []
 
 
+# -- #55 D1: a test run never publishes ----------------------------------------
+
+
+async def test_a_succeeded_test_run_does_not_finalize():
+    """A UI test run's outputs stay in staging: no catalog write (#55 D1)."""
+    h = Harness(MemoryExecutor(default_states=[exited(0)], log_output=b"ok"))
+    run = await h.submitted()  # no source, no association: a test run
+    assert run.is_test
+    assert await h.reconciler().reconcile(run) == "succeeded"
+    assert h.row(run.id)["status"] == "succeeded"
+    assert h.finalized == []
+    assert h.executor.reaped == [run.handle]
+
+
+async def test_a_succeeded_production_run_still_finalizes():
+    h = Harness(MemoryExecutor(default_states=[exited(0)]))
+    run = await h.submitted(source_id="s1")
+    assert not run.is_test
+    assert await h.reconciler().reconcile(run) == "succeeded"
+    assert h.finalized == [(run.id, "p1")]
+
+
+async def test_a_dead_extractor_test_run_fails_no_batch():
+    """No association, so there is no ingest batch to fail (pinned for #55)."""
+    h = Harness(MemoryExecutor(default_states=[exited(1)]))
+    run = await h.submitted(attempts=2)  # the claim makes it 3 of 3
+    assert run.is_test and run.association_id is None
+    assert await h.reconciler().reconcile(run) == "dead"
+    assert h.dead == [] and h.finalized == []
+
+
 # -- row 1: cancel ------------------------------------------------------------
 
 
@@ -299,7 +330,7 @@ async def test_a_restart_mid_collection_still_finalizes_once():
 
 async def test_the_watcher_and_the_tick_racing_collect_once():
     h = Harness(MemoryExecutor(default_states=[exited(0)]))
-    run = await h.submitted()
+    run = await h.submitted(source_id="s1")  # a production run: it publishes
     rec = h.reconciler()
     outcomes = await asyncio.gather(rec.reconcile(run), rec.reconcile(run))
     assert sorted(outcomes) == ["skipped", "succeeded"]
@@ -472,7 +503,7 @@ async def test_publish_happens_before_the_reap():
 
     executor.reap = reap
     h = Harness(executor)
-    run = await h.submitted()
+    run = await h.submitted(source_id="s1")  # a production run: it publishes
 
     async def finalize(run_id, process_id):
         order.append("finalize")

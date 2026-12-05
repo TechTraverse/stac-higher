@@ -684,6 +684,21 @@ def test_process_run_status_vocabulary_matches_golden():
     assert not set(ledger.OPEN_STATUSES) & set(ledger.TERMINAL_STATUSES)
 
 
+def test_process_check_vocabulary_matches_golden():
+    """#55: the drain's check statuses and result keys agree with the app."""
+    from pipeline.process import checks
+
+    fixture = _load("process-check.json")
+    assert list(checks.CHECK_STATUSES) == fixture["statuses"]
+    assert list(checks.CHECK_TERMINAL) == fixture["terminal"]
+    assert list(checks.RESULT_KEYS) == fixture["result_keys"]
+    # What the drain actually writes for a finished run, key for key.
+    result = checks.run_result(run_id="r", run_status="succeeded", output_items=0, error=None)
+    assert list(result) == fixture["result_keys"]
+    for run_status in ("succeeded", "dead", "cancelled"):
+        assert checks.check_status_for_run(run_status) in fixture["terminal"]
+
+
 def test_process_executor_vocabulary_matches_golden():
     """K-5: PROCESS_EXECUTOR's values (and executor_backend's) on both sides."""
     from pipeline.config import DEFAULT_PROCESS_EXECUTOR, PROCESS_EXECUTORS
