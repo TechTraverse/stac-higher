@@ -265,6 +265,15 @@ are not in the registry (I-107).
   pipeline's `STATUSES`, `TERMINAL_STATUSES`, `CANCELLABLE_STATUSES` and
   `CANCEL_CHANNEL` in `pipeline/process/ledger.py`
   (`test_contract_fixtures.py`) consume it.
+- `ingest-file-status.json` (#75) is style `pinned-enum`. `statuses` is the
+  `ingest_files.status` vocabulary in canonical order (migration 034's
+  `ingest_files_status_check`); `alert_counted` is what `ingest_failed`
+  counts; `operator_moves` are the app's retry and dismiss verbs on an
+  ingest association's failed files. The app's `INGEST_FILE_STATUSES`,
+  `ALERT_COUNTED_INGEST_STATUSES` and `INGEST_FILE_MOVES`
+  (`contract-fixtures.test.ts`, which also checks migration 034's CHECK) and
+  the pipeline's `STATUSES` / `STATUS_*` in `pipeline/ingest/repo.py`
+  (`test_contract_fixtures.py`) consume it.
 - `process-executor.json` (K-5) is style `pinned-enum`. `backends` is the
   `PROCESS_EXECUTOR` vocabulary (and what `process_runs.executor_backend`
   holds); `default` is the backend used when the variable is unset. The

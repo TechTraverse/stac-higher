@@ -777,3 +777,15 @@ def test_process_k8s_cluster_mirror_rewrite_matches_golden():
     assert _parse_registry_mirrors(json.dumps(mirrors)) == mirrors
     for case in fixture["mirrorCases"]:
         assert rewrite_image(case["ref"], mirrors) == case["pulled"], case["ref"]
+
+
+def test_ingest_file_status_vocabulary_matches_golden():
+    """#75: migration 034's CHECK, the app's operator moves and the ledger agree."""
+    from pipeline.ingest import repo
+
+    fixture = _load("ingest-file-status.json")
+    assert list(repo.STATUSES) == fixture["statuses"]
+    assert fixture["alert_counted"] == [repo.STATUS_FAILED]
+    moves = fixture["operator_moves"]
+    assert moves["retry"] == {"from": repo.STATUS_FAILED, "to": repo.STATUS_SETTLED}
+    assert moves["dismiss"] == {"from": repo.STATUS_FAILED, "to": repo.STATUS_ABANDONED}

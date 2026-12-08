@@ -26,7 +26,8 @@ from typing import Any
 from pipeline.connections.repo import ConnectionRow, _to_connection_row
 from pipeline.flow.stats import apply_ingest_activity
 
-# ledger statuses (mirrors the CHECK constraint, migration 005, widened by 027).
+# ledger statuses (mirrors the CHECK constraint, migration 005, widened by 027
+# and 034; pinned by tests/contract-fixtures/ingest-file-status.json).
 STATUS_SEEN = "seen"
 STATUS_SETTLED = "settled"
 STATUS_FETCHING = "fetching"
@@ -34,6 +35,20 @@ STATUS_STORED = "stored"
 STATUS_EXTRACTING = "extracting"
 STATUS_ITEMIZED = "itemized"
 STATUS_FAILED = "failed"
+#: #75: an operator dismissed the file (the app's "Dismiss"). Terminal: no
+#: sweep moves it and no alert counts it; discover starts a new version only
+#: if the source bytes change, like a failed file.
+STATUS_ABANDONED = "abandoned"
+STATUSES = (
+    STATUS_SEEN,
+    STATUS_SETTLED,
+    STATUS_FETCHING,
+    STATUS_STORED,
+    STATUS_EXTRACTING,
+    STATUS_ITEMIZED,
+    STATUS_FAILED,
+    STATUS_ABANDONED,
+)
 
 
 @dataclass
@@ -152,7 +167,8 @@ class IngestRepo(abc.ABC):
         """Bounded retry (ISSUES I-52): reset ``failed`` rows with remaining
         retry budget (``retries < max_retries``) and a cooled-off updated_at
         back to ``settled``, incrementing ``retries``. Rows at the cap stay
-        ``failed`` (terminal until the Phase 8 operator backfill). Clears
+        ``failed``: terminal until an operator retries or dismisses them
+        (#75, the app's ingest-files actions) or the source bytes change. Clears
         ``reason`` so the failure text being retried out of does not outlive
         it. Returns the number of rows reset."""
 
@@ -165,8 +181,8 @@ class IngestRepo(abc.ABC):
         (worker crash, persistent upsert failure). Rows with retry budget go
         back to ``settled`` (incrementing ``retries``) so the normal
         GROUP → FETCH → ITEMIZE chain re-drives them (each stage is
-        idempotent); rows at the cap go to ``failed`` terminal, visible to the
-        Phase 8 operator backfill. Returns ``(resettled, dead_ended)``."""
+        idempotent); rows at the cap go to ``failed`` terminal, which an operator can
+        retry or dismiss (#75). Returns ``(resettled, dead_ended)``."""
 
     @abc.abstractmethod
     async def set_ledger_status_many(

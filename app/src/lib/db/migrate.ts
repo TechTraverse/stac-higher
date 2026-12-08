@@ -1774,6 +1774,34 @@ const MIGRATIONS = [
       $do$;
     `,
   },
+  {
+    // #75: an operator can dismiss an ingest file that will never succeed
+    // (its source is gone or permanently bad). It parks as `abandoned`,
+    // which no sweep moves and no alert counts; discover starts a new
+    // version only if the source bytes change. Vocabulary pinned by
+    // tests/contract-fixtures/ingest-file-status.json.
+    //
+    // Locking: ingest_files is hot (every poll, fetch and itemize writes
+    // it), and swapping a constraint takes ACCESS EXCLUSIVE. lock_timeout
+    // bounds the wait behind a pipeline transaction (on timeout the whole
+    // migration transaction rolls back and the next request retries) and is
+    // reset before the entry ends, the 029 pattern. The new CHECK is NOT
+    // VALID and never VALIDATEd: every existing row passed 027's narrower
+    // list, so it passes this one, and a VALIDATE here would scan the ledger
+    // under the swap's lock, which all pending migrations hold to COMMIT.
+    // New writes are checked either way.
+    name: "034_ingest_abandoned",
+    sql: `
+      SET LOCAL lock_timeout = '10s';
+      ALTER TABLE stac_higher.ingest_files
+        DROP CONSTRAINT IF EXISTS ingest_files_status_check;
+      ALTER TABLE stac_higher.ingest_files
+        ADD CONSTRAINT ingest_files_status_check
+        CHECK (status IN ('seen', 'settled', 'fetching', 'stored', 'extracting', 'itemized', 'failed', 'abandoned'))
+        NOT VALID;
+      SET LOCAL lock_timeout TO DEFAULT;
+    `,
+  },
 ];
 
 // Idempotent reconcile: attach the outbox trigger to pgstac.items whenever that

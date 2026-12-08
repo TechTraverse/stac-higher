@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import datetime as dt
 
+import pytest
+
 from _ingest_fake import FakeAdapter, FakeIngestRepo
 from pipeline.connections.adapters.base import FileEntry
 from pipeline.connections.repo import ConnectionRow
@@ -188,6 +190,39 @@ async def test_itemized_unchanged_is_noop():
     )
     assert result.unchanged == 1
     assert (await repo.get_latest_ledger("assoc1", "a.tif")).version == 1
+
+
+@pytest.mark.parametrize("status", ["failed", "abandoned"])
+async def test_a_parked_file_with_unchanged_bytes_stays_parked(status):
+    """#75: a dismissed (abandoned) file behaves like a failed one: a poll
+    that sees the same bytes leaves it alone."""
+    repo = FakeIngestRepo()
+    cfg = parse_ingest_config({"source_path": "products/"})
+    await repo.insert_ledger_version(
+        "assoc1", "a.tif", version=1, status=status, size=100, fingerprint="v1"
+    )
+    result = await discover_stage(
+        repo, _assoc({}), cfg, FakeAdapter(entries=[_entry("products/a.tif", etag="v1")])
+    )
+    assert result.reingest == 0
+    row = await repo.get_latest_ledger("assoc1", "a.tif")
+    assert (row.version, row.status) == (1, status)
+
+
+@pytest.mark.parametrize("status", ["failed", "abandoned"])
+async def test_a_parked_file_with_new_bytes_starts_a_new_version(status):
+    """#75: new bytes are a new file: even a dismissed one gets a fresh try."""
+    repo = FakeIngestRepo()
+    cfg = parse_ingest_config({"source_path": "products/"})
+    await repo.insert_ledger_version(
+        "assoc1", "a.tif", version=1, status=status, size=100, fingerprint="v1"
+    )
+    result = await discover_stage(
+        repo, _assoc({}), cfg, FakeAdapter(entries=[_entry("products/a.tif", etag="v2")])
+    )
+    assert result.reingest == 1
+    row = await repo.get_latest_ledger("assoc1", "a.tif")
+    assert (row.version, row.status) == (2, "seen")
 
 
 # --- settle mode (G-3) ----------------------------------------------------- #
