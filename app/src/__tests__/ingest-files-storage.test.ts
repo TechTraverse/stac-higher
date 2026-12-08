@@ -35,6 +35,8 @@ function row(id: string, updated: string) {
     reason: "run exited 1",
     updated_at: new Date(updated),
     extract_run_id: null,
+    // what Postgres formats: microseconds a Date would drop
+    cursor_ts: updated.replace("Z", ".123456Z"),
   };
 }
 
@@ -97,8 +99,9 @@ describe("listIngestFiles", () => {
       retries: 3,
       updated_at: "2026-12-08T10:00:00.000Z",
     });
+    // The cursor keeps the microseconds; a Date-built one would skip rows.
     expect(decodeCursor(listing.next_cursor!)).toEqual({
-      updatedAt: "2026-12-08T09:00:00.000Z",
+      updatedAt: "2026-12-08T09:00:00.123456Z",
       id: FILE_B,
     });
     const [pageSql, pageParams] = mockQuery.mock.calls.find(
@@ -106,6 +109,7 @@ describe("listIngestFiles", () => {
     )!;
     expect(pageSql).toMatch(LATEST_ONLY);
     expect(pageSql).toContain("ORDER BY f.updated_at DESC, f.id DESC");
+    expect(pageSql).toContain(`'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_ts`);
     expect(pageParams).toEqual([ASSOC, "failed", 3]);
   });
 

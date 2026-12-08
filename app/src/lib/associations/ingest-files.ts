@@ -79,10 +79,17 @@ interface IngestFileRow {
   reason: string | null;
   updated_at: Date | string;
   extract_run_id: string | null;
+  /** updated_at at full (microsecond) precision, for the keyset cursor. */
+  cursor_ts: string;
 }
 
 const COLUMNS =
   "f.id, f.source_path, f.version, f.status, f.retries, f.reason, f.updated_at, f.extract_run_id";
+
+/** A JS Date keeps milliseconds; the column keeps microseconds. A cursor
+ * built from the Date sorts before every row sharing its millisecond, so the
+ * next page would skip them. Postgres formats the cursor's timestamp. */
+const CURSOR_TS = `to_char(f.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_ts`;
 
 /** `f` is the latest version of its (association, source_path). */
 const LATEST_VERSION = `NOT EXISTS (
@@ -149,7 +156,7 @@ export async function listIngestFiles(
   params.push(limit + 1);
   const [page, count] = await Promise.all([
     query<IngestFileRow>(
-      `SELECT ${COLUMNS}
+      `SELECT ${COLUMNS}, ${CURSOR_TS}
          FROM stac_higher.ingest_files f
         WHERE f.association_id = $1 AND f.status = $2 AND ${LATEST_VERSION}
           ${after}
@@ -170,7 +177,7 @@ export async function listIngestFiles(
   return {
     files: rows.map(toApi),
     total: Number(count.rows[0]?.total ?? 0),
-    next_cursor: hasMore && last ? encodeCursor(iso(last.updated_at), last.id) : null,
+    next_cursor: hasMore && last ? encodeCursor(last.cursor_ts, last.id) : null,
   };
 }
 
