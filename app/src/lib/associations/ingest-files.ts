@@ -9,9 +9,11 @@
  * ADR 0004), on LATEST-version rows only: an older version superseded by a
  * newer one is history, the same rule the ingest_failed alert uses.
  *
- * - retry:   failed → settled, with a fresh budget and no stale reason. The
- *            normal GROUP → FETCH → ITEMIZE chain re-drives it on the next
- *            poll, exactly where the failed-retry sweep would put it.
+ * - retry:   failed → settled, with a fresh budget, no stale reason and no
+ *            stale extractor-run stamp (a later fetch failure must not keep a
+ *            dead extractor run's process_failed alert firing). The normal
+ *            GROUP → FETCH → ITEMIZE chain re-drives it on the next poll,
+ *            exactly where the failed-retry sweep would put it.
  * - dismiss: failed → abandoned. Nothing retries it and no alert counts it;
  *            discover starts a new version only if the source bytes change.
  *            The failure reason is kept; who dismissed it is in audit_log.
@@ -193,6 +195,7 @@ export async function moveFailedFiles(
         SET status = $3,
             retries = CASE WHEN $4 THEN 0 ELSE f.retries END,
             reason = CASE WHEN $4 THEN NULL ELSE f.reason END,
+            extract_run_id = CASE WHEN $4 THEN NULL ELSE f.extract_run_id END,
             updated_at = now()
       WHERE f.association_id = $1 AND f.status = $2 AND ${LATEST_VERSION}
         ${only}

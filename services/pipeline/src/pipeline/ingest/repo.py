@@ -478,6 +478,10 @@ class PgIngestRepo(IngestRepo):
             cur = await conn.execute(
                 "UPDATE stac_higher.ingest_files"
                 " SET status = 'settled', retries = retries + 1, reason = NULL,"
+                # #75: the next ITEMIZE stamps the run that handles it next; a
+                # stale stamp would blame a dead extractor run for a later
+                # fetch failure (and keep its process_failed alert firing).
+                " extract_run_id = NULL,"
                 "     updated_at = now()"
                 " WHERE status = 'failed' AND retries < %s"
                 " AND updated_at < now() - make_interval(secs => %s)",

@@ -43,7 +43,7 @@ beforeEach(() => {
 });
 
 describe("moveFailedFiles", () => {
-  it("retry: failed → settled with a fresh budget and no stale reason", async () => {
+  it("retry: failed → settled with a fresh budget, no stale reason or run stamp", async () => {
     mockQuery.mockResolvedValue({ rows: [{ id: FILE_A }], rowCount: 1 } as never);
 
     await expect(moveFailedFiles(ASSOC, "retry", { all: true })).resolves.toBe(1);
@@ -52,6 +52,9 @@ describe("moveFailedFiles", () => {
     expect(sql).toContain("UPDATE stac_higher.ingest_files f");
     expect(sql).toMatch(LATEST_ONLY);
     expect(sql).not.toContain("ANY(");
+    expect(sql).toContain(
+      "extract_run_id = CASE WHEN $4 THEN NULL ELSE f.extract_run_id END",
+    );
     expect(params).toEqual([ASSOC, "failed", "settled", true]);
   });
 
