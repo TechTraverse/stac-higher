@@ -138,7 +138,17 @@ class FlowMonitorRepo(abc.ABC):
     @abc.abstractmethod
     async def list_dead_process_runs(self) -> list[tuple[str, int]]:
         """(process_id, count) of runs currently `dead` — the `delivery_dead`
-        analog for processes."""
+        analog for processes.
+
+        #75: a dead TRANSFORM run counts until it is rerun. A dead EXTRACTOR
+        run counts only while a file it handled is still failed: the latest
+        version of an ``ingest_files`` row stamped with the run's id is
+        ``failed``, on an enabled, live association (the ``ingest_failed``
+        scope). Extractor runs cannot be rerun (the files are retried
+        instead), so the alert is derived from the files: a later run that
+        succeeds, an operator's retry or dismiss, or new source bytes clear
+        it. A run whose files were failed before it stamped them never
+        counts; those files raise ``ingest_failed``."""
 
     @abc.abstractmethod
     async def list_rate_deferred_processes(self) -> list[tuple[str, int]]:
@@ -324,11 +334,27 @@ class PgFlowMonitorRepo(FlowMonitorRepo):
 
     async def list_dead_process_runs(self) -> list[tuple[str, int]]:  # pragma: no cover
         async with await self._connect() as conn:
+            # Starts from the latest-version failed files, the set
+            # list_terminal_ingest_failures already scans each tick, so no
+            # index on extract_run_id is needed (#75).
             cur = await conn.execute(
-                "SELECT r.process_id, count(*)::int"
+                "WITH still_failed AS ("
+                "  SELECT f.extract_run_id FROM ("
+                "    SELECT DISTINCT ON (association_id, source_path)"
+                "           association_id, status, extract_run_id"
+                "    FROM stac_higher.ingest_files"
+                "    ORDER BY association_id, source_path, version DESC"
+                "  ) f"
+                "  JOIN stac_higher.collection_connections cc ON cc.id = f.association_id"
+                "  WHERE f.status = 'failed' AND f.extract_run_id IS NOT NULL"
+                "    AND cc.enabled = true AND cc.deleted_at IS NULL"
+                ")"
+                " SELECT r.process_id, count(*)::int"
                 "  FROM stac_higher.process_runs r"
                 "  JOIN stac_higher.processes p ON p.id = r.process_id"
                 " WHERE r.status = 'dead' AND p.deleted_at IS NULL"
+                "   AND (p.kind <> 'extractor'"
+                "        OR r.id IN (SELECT extract_run_id FROM still_failed))"
                 " GROUP BY r.process_id"
             )
             rows = await cur.fetchall()
