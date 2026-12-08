@@ -16,7 +16,8 @@
  *
  * Compatibility (Phase 1 hard constraint): in dev-bypass mode the static
  * identity is an operator, so local dev, unit tests, and the e2e suite keep
- * working without logging in. Reads are never gated.
+ * working without logging in. Reads are never gated here (the login-only
+ * utilities, `/api/proxy` among them, check `locals.auth` in-route).
  *
  * This is a plain function (no `astro:middleware` import) so unit tests can
  * exercise it directly with a structural context.
@@ -24,6 +25,24 @@
 import type { AuthContext } from "@/lib/auth/types";
 import { writeAudit } from "@/lib/audit/log";
 import { canMutate, matchGatedRoute } from "./permissions";
+
+/**
+ * The pathname the gate classifies and the audit row records. For
+ * `/api/catalog/*` it is the RAW request pathname — the very string the BFF
+ * route classifies and forwards — because `context.url` may already be
+ * decoded/normalised by Astro, and a decoded view can name a different
+ * resource (or none) than the route forwards. Everything else keeps
+ * `context.url.pathname`.
+ */
+function gatedPathname(context: GuardContext): string {
+  try {
+    const raw = new URL(context.request.url).pathname;
+    if (raw.startsWith("/api/catalog/")) return raw;
+  } catch {
+    // fall through
+  }
+  return context.url.pathname;
+}
 
 /** Structural subset of Astro's APIContext that the guard needs. */
 export interface GuardContext {
@@ -63,13 +82,14 @@ export async function applyApiGuard(
   context: GuardContext,
   next: () => Promise<Response>,
 ): Promise<Response> {
-  const gate = matchGatedRoute(context.request.method, context.url.pathname);
+  const gatedPath = gatedPathname(context);
+  const gate = matchGatedRoute(context.request.method, gatedPath);
   if (!gate) return next();
 
   const auth = context.locals.auth;
   const requestDetail = {
     method: context.request.method.toUpperCase(),
-    path: context.url.pathname,
+    path: gatedPath,
   };
 
   if (!auth?.authenticated) {

@@ -3,34 +3,42 @@ nodeSelector, tolerations and runtimeClassName of exactly one processRuns family
 them), or, for an image scan only, none. CREATE only: Kueue injects its flavor's labels and tolerations by an
 UPDATE at admission. The allowed list is rendered from values as a CEL literal (no param resource: Kubernetes CEL
 cannot decode a ConfigMap's JSON, and Helm renders both from the same values anyway). The kind leg renders this
-file alone (scripts/kind-up.sh) and applies it to a real API server. */ -}}
+file alone (scripts/kind-up.sh) and applies it to a real API server. K-10 (plan D5): with processRuns.admission:
+postgres nothing injects a placement after create, so every run Job, image scans included, carries exactly one
+family's placement (scans the default family's, PROCESS_K8S_SCAN_PLACEMENT); there is no scan-without-placement
+branch and no isScan variable. */ -}}
 {{- if .Values.processRuns.clusterObjects }}
+{{- $pg := eq .Values.processRuns.admission "postgres" -}}
+{{- $name := include "stac-higher.runsPrefixed" (dict "root" . "name" "stac-higher-runs-placement") -}}
 {{- $labels := include "stac-higher.labels" (dict "root" . "component" "process-runs") | fromYaml -}}
+{{- $vars := list (dict "name" "pod" "expression" "object.spec.template.spec") -}}
+{{- if not $pg -}}
+{{- $vars = append $vars (dict "name" "isScan" "expression" (include "stac-higher.runsIsScanCel" .)) -}}
+{{- end -}}
+{{- $vars = append $vars (dict "name" "allowed" "expression" (include "stac-higher.runsPlacementsCel" .)) -}}
+{{- $message := ternary "[placement-profile] A run Job's pods, image scans included, must carry the nodeSelector, tolerations and runtimeClassName of exactly one processRuns family." "[placement-profile] A run Job's pods may carry only the nodeSelector, tolerations and runtimeClassName of one processRuns family (an image scan may also carry none)." $pg -}}
 {{- $policy := dict
   "apiVersion" "admissionregistration.k8s.io/v1"
   "kind" "ValidatingAdmissionPolicy"
-  "metadata" (dict "name" "stac-higher-runs-placement" "labels" $labels)
+  "metadata" (dict "name" $name "labels" $labels)
   "spec" (dict
     "failurePolicy" "Fail"
     "matchConstraints" (dict "resourceRules" (list (dict "apiGroups" (list "batch") "apiVersions" (list "v1") "operations" (list "CREATE") "resources" (list "jobs"))))
-    "variables" (list
-      (dict "name" "pod" "expression" "object.spec.template.spec")
-      (dict "name" "isScan" "expression" (include "stac-higher.runsIsScanCel" .))
-      (dict "name" "allowed" "expression" (include "stac-higher.runsPlacementsCel" .)))
+    "variables" $vars
     "validations" (list (dict
       "expression" (include "stac-higher.runsPlacementCel" .)
-      "message" "[placement-profile] A run Job's pods may carry only the nodeSelector, tolerations and runtimeClassName of one processRuns family (an image scan may also carry none)."
+      "message" $message
       "reason" "Invalid"))) }}
 ---
 {{ toYaml $policy }}
 {{- $binding := dict
   "apiVersion" "admissionregistration.k8s.io/v1"
   "kind" "ValidatingAdmissionPolicyBinding"
-  "metadata" (dict "name" "stac-higher-runs-placement" "labels" $labels)
+  "metadata" (dict "name" $name "labels" $labels)
   "spec" (dict
-    "policyName" "stac-higher-runs-placement"
+    "policyName" $name
     "validationActions" (list "Deny")
-    "matchResources" (dict "namespaceSelector" (dict "matchLabels" (dict "kubernetes.io/metadata.name" .Values.processRuns.namespace)))) }}
+    "matchResources" (dict "namespaceSelector" (dict "matchLabels" (dict "kubernetes.io/metadata.name" (include "stac-higher.runsNamespace" .))))) }}
 ---
 {{ toYaml $binding }}
 {{- end }}

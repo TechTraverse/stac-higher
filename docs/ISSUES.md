@@ -361,12 +361,24 @@ Three accepted M2-C simplifications (ADR 0010):
 ### I-59 · GC residuals: grace-window item-id reuse; datetime-keyed retention; per-run collect counts 🟡
 Accepted M2-F simplifications (ADR 0011 "Consequences"):
 
-- **Item-id reuse inside the grace window loses the new bytes**: an open
-  `asset_gc` mark is prefix-scoped, so re-creating an item under the same id
-  before its old mark is collected means the collector later deletes the NEW
-  objects too. Operators should treat an id as unavailable until its mark
-  collects (or clear the mark by hand). A future refinement could snapshot the
-  key list at mark time instead of the prefix.
+- **Item-id reuse inside the grace window** (narrowed by #223 / PR #255): the
+  collector supersedes a due mark whose catalog item exists (closes it, no
+  bytes deleted, ten-minute overdue floor), so re-creating an item under the
+  same id no longer loses the new bytes and no longer blocks push finalize.
+  Remaining: a mark that is still open when a delete finally succeeds after
+  failing (or when an id is re-deleted before the old mark is superseded)
+  absorbs the new mark via the open-key index, so that delete gets only the
+  remainder of the old grace; and an id re-created and re-deleted entirely
+  between collector ticks is handled the same way. Supersedes are counted in
+  `pipeline_gc_marks_superseded_total`. The supersede is one atomic statement
+  guarded by item existence, and the sweep re-marks after a successful delete;
+  residual: the app's BFF delete mark has no such re-mark, so in a one-statement
+  window it can be swallowed by an open mark that is then superseded, and a
+  persistently failing delete with grace 0 produces a closed row + warning
+  every 10-15 minutes. The two narrow windows are additionally covered while the
+  dispatcher runs: every `pgstac.items` delete fires `item_events_capture_trg`
+  and the dispatcher marks the prefix when the item is absent at claim time
+  (not if the id was re-created first).
 - **Retention keys on `pgstac.items.datetime`** (observation time). Items
   without a usable datetime never age out; ingest-time-based retention would
   need a per-item ingest timestamp the catalog does not carry today.
@@ -848,12 +860,31 @@ accident. `POST /search` is exempt — STAC's item search is a read that speaks
 POST, which is also why `/api/proxy` cannot simply be narrowed to GET/HEAD.
 
 **Still open (deliberately):** `/api/proxy` is `export const ALL` — it will
-forward any method to the declared endpoint, ungated and unaudited. Nothing in
+forward any method to the declared endpoint. It is login-gated but not
+role-gated or audited: any signed-in account, even with no roles, can send
+POST/PUT/DELETE to the hosts it allows. Nothing in
 the app sends a write through it any more, but the capability is there for
 anything that can reach the route same-origin (`Sec-Fetch-Site: cross-site` is
 rejected and `PROXY_AUTH_TOKEN` can lock it down; `safeFetch` blocks
-private/loopback targets). Narrowing it is an `/api/*` change and needs the
-`/search` carve-out above.
+private/loopback targets, re-checks every redirect hop, and recognises the
+hex-form IPv4-mapped and the IANA special-purpose ranges, #212). Narrowing it is an
+`/api/*` change and needs the `/search` carve-out above.
+
+**Login required (#212):** `/api/proxy` answers 401 to anonymous callers, so it
+is no longer a public relay. Any signed-in user can still reach any public host
+through it, and anything on `SAFE_FETCH_ALLOW_HOSTS` (in the local stack, the
+catalog's write API): its `X-Proxy-Endpoint` check compares two
+caller-controlled headers (and is a plain prefix match), so it is not a gate.
+Restricting targets to registered catalogs would close that and is not done.
+Tracked in: GitHub #265. `safeFetch` also checks the address it resolved, then lets `fetch`
+resolve the name again, so DNS rebinding is not closed (pinning the connect
+address needs an undici dispatcher, a new dependency). `POST
+/api/extensions/preview` and `/resolve-schema` require a login too (401).
+Ranges knowingly left open: `2001::/23` outside the blocked parts (a few
+globally reachable anycast assignments live there, so it is not blocked whole),
+`5f00::/16` (SRv6 SIDs), and the IPv4-mapped form `::ffff:a.b.c.d` is judged by
+its embedded IPv4 address rather than blocked whole. Special-purpose lists
+change; this one is not auto-updated.
 
 ---
 
@@ -1089,6 +1120,142 @@ per group in a Cohort with fair-sharing weights (GA since v0.17); the
 profile's `queue` field and a per-run group label are in place so the split
 is a manifest + profile-file change.
 - Tracked in: spec §7.4; here.
+
+### I-197 · Without Kueue: no priorities, per-profile capacity only, no cluster-side bound 🟡
+With `PROCESS_K8S_ADMISSION=postgres` (K-10, spec §7.5; chart
+`processRuns.admission`) the pipeline's claim is the only queue on
+Kubernetes. What Kueue gives and this mode does not:
+- **No priorities or preemption.** Runs are admitted oldest first within
+  each profile's `backend.kubernetes.capacity` (waiters have no strict
+  order, I-170); an `interactive` test run waits behind older `triggered`
+  runs and never preempts one.
+- **Per-profile capacities can sum past the family quota.** The chart
+  derives each profile's capacity from its family's quota at the profile's
+  maximum size, and each profile of a family gets its own count: on the
+  default 16-CPU `cpu-default` quota, `standard` (4) and `cpu-large` (2)
+  together admit runs asking for 32 CPUs. A family's explicit `capacity`
+  applies to each of its profiles, so it cannot express a shared bound
+  either; it is the operator's statement of what the family's node pool
+  can hold (required for a family with `placement`, on a node pool the
+  chart does not own, I-198), and the chart checks it against nothing (on nodes the chart
+  does not render, not even one run's fit to the family quota). What runs
+  past the family quota is bounded by the nodes: such pods read *waiting
+  for a node* until the node pool grows, or the bounded wait below.
+- **Exempt runs sit outside per-profile capacity.** Extractor runs on the
+  default profile are admitted against `PROCESS_EXTRACT_MAX_RUNNING`
+  (`processRuns.extractMaxRunning`, default 4), not `standard`'s capacity,
+  and image scans against `IMAGE_SCAN_CONCURRENCY` (default 1), with the
+  default family's placement. So what the pipeline admits at once is each
+  profile's capacity × that profile's maxima, plus `extractMaxRunning` ×
+  `standard`'s maxima, plus the scan concurrency × (1 CPU,
+  `scan_limits.memory_mb`): on the chart's defaults 4 × 4 + 2 × 8 + 4 × 4 +
+  1 = 49 CPUs, 200 704 Mi and 11 pods, against a 16-CPU family quota.
+- **The cluster-side bound is a ResourceQuota, sized as a backstop.**
+  Kueue's ClusterQueue quota held every queue-labelled Job; here the chart
+  renders a ResourceQuota `stac-higher-runs` on the runs namespace equal to
+  the admitted maximum above (cpu and memory requests and limits, one
+  `requests.<gpuResource>` per GPU resource, and `pods`; spec §7.5). It
+  never refuses a run the claim admitted; it bounds the pods the pipeline
+  identity (I-184), or a second pipeline on another database, can have
+  there at once. The family `quota` does not size it; the quota is what a
+  derived capacity comes from and the NodePool limits. With
+  `processRuns.nodes.enabled: false` the chart renders no NodePool, so no
+  chart NodePool limit applies and the ResourceQuota is the only bound. It
+  does not count Jobs: a Job whose pod it refuses stays without a pod.
+- **A bounded wait for a node, instead of `waitForPodsReady`.** A Job with
+  no started pod 300 s after its creation (no node for its selector, an
+  instance shortage, a pod refused by the ResourceQuota) is `lost` with the
+  reason, deleted, and its run requeued without spending an attempt (spec
+  §7.5). The 300 s is fixed (`NODE_WAIT_SECONDS`, the executor's
+  constructor field), not a setting; making it one is a possible follow-up.
+  The bound is checked when the run is reconciled, so a pod that starts
+  just as it fires is requeued without an attempt spent and its Job
+  deleted. A run that never gets a node therefore loops, resubmitted every
+  pass with a WARNING, as I-175 describes; Kueue evicts such a run after 10
+  minutes and deactivates it after three requeues (I-92). A GPU node whose
+  cold start takes longer than 300 s requeues the run once; the
+  resubmission usually lands on the node the first attempt caused to be
+  provisioned.
+- **A Job suspended by something else** (Kueue installed with
+  `manageJobsWithoutQueueName: true`, or another controller) is refused at
+  create by `[not-suspended]`; one suspended later is a dead run naming the
+  likely cause.
+- **A hand-written profile file** whose `backend.kubernetes` has no
+  `capacity` admits that profile unbounded in this mode, as
+  `docker.capacity: null` does on Docker; the chart always writes one.
+- Tracked in: spec §7.5; the chart README "Process runs";
+  `services/pipeline/src/pipeline/process/kubernetes_executor.py`.
+- Found in: K-10 (2026-12-04).
+
+### I-198 · Runs on a node pool the chart does not own 🟡
+A `processRuns` family may name a node pool the chart does not own
+(`families.<name>.placement`: a node selector and tolerations used
+verbatim, K-11; chart README "Two ways to place a family"). What then rests
+with the pool's owner, not the chart:
+- **Kueue mode: no flavor but a family's own may admit its pods.** Kueue
+  matches a pod only against the label keys of the flavor it tries, and
+  under its default `whenCanPreempt: TryNextFlavor` moves on to a later
+  flavor whenever one has no room, so any flavor that admits a pod can be
+  chosen. The chart lists non-default explicit families' flavors first,
+  requires each to have a `NoSchedule` or `NoExecute` taint (one of the
+  family's tolerations; a pool whose only taints are `PreferNoSchedule` can
+  be a non-default family in postgres mode only), and simulates Kueue's
+  flavor assignment for a pod of every family and for a scan: it refuses
+  any layout where a flavor other than the family's own (for a scan, the
+  default family's) would admit the pod. In practice an explicit family
+  beside others works in kueue mode only when every other family's flavor
+  rejects its pods, by a label key its selector names with another value or
+  by a taint it does not tolerate. The chart's derived CPU flavors never do
+  (no taint a run lacks; a label key, `stac-higher.io/flavor`, explicit pods
+  do not constrain), so an explicit family cannot sit beside a derived CPU
+  family in kueue mode: every CPU family goes on its own tainted pool,
+  told apart by one label key, or the deployment uses postgres admission.
+  A ClusterQueue per explicit family would be the real fix. The simulation
+  follows Kueue's rules as the chart reads them (own label keys, untolerated
+  `NoSchedule`/`NoExecute` taints, zero quota for a requested resource,
+  fall-through to later flavors); a Kueue release that assigns flavors
+  differently would need it revisited.
+- **What kind proves, and what it does not.** The postgres kind leg proves,
+  on a real API server, that a run of an explicit family is admitted by the
+  chart's placement policy, carries its placement verbatim and completes,
+  and that the family's selector without its tolerations is refused. No
+  kind node carries a family's taints (the kind family tolerates taints no
+  node has), so scheduling onto a really tainted pool is first proven at a
+  real deployment. No kind leg runs an explicit family under Kueue, so
+  Kueue's flavor choice for explicit families is render-proven only (the
+  simulation above).
+- **Nothing about the pool is checked.** The chart cannot see the cluster:
+  not that any node carries the selector's labels, not that the taints match
+  the tolerations, not how many runs the pool holds. A placement that matches
+  no node (a typo, a label the pool lacks) leaves every run of the family
+  pending. In postgres mode each such run reads *waiting for a node*, is
+  `lost` 300 s after its Job's creation and requeued, every pass (I-175,
+  I-197); in kueue mode `waitForPodsReady` evicts it after 10 minutes and
+  Kueue deactivates it after three requeues (I-92).
+- **Node settings are the owner's.** The pool's kubelet `podPidsLimit`
+  (I-180) and its NetworkPolicy enforcement mode, which decides the start
+  window (I-188), are set by whoever owns its node class or launch template.
+- **Sharing nodes with the app and the pipeline.** When the pool also runs
+  the platform's own pods, nothing separates untrusted run code from them
+  but the container boundary: a container escape from a run reaches what
+  those pods hold on that node, the pipeline's identity among them (I-184).
+  Dedicated runs nodes (the derived placement, with the runs taint no
+  platform pod tolerates) keep that boundary.
+- **Spot interruption.** On a Spot pool an interruption under a run gives
+  its pod the `DisruptionTarget` condition; the Job's `podFailurePolicy`
+  fails it as a disruption, the executor reads `lost` ("the run's pod was
+  disrupted"), and the run is requeued without spending an attempt and
+  restarts from the beginning (the kueue leg's
+  `test_an_evicted_pod_is_lost_not_failed` pins the mapping). Repeated
+  interruptions loop the run (I-175). The pipeline itself, on the same Spot
+  pool, is restarted by its Deployment; runs in flight continue as Jobs and
+  are reconciled when it returns.
+- **The ResourceQuota is the only cluster-side bound in postgres mode.**
+  The chart renders no NodePool, so no NodePool limit applies; the family's
+  `capacity` (required with `placement` in this mode) sizes the runs
+  namespace's ResourceQuota (I-197).
+- Tracked in: the chart README "Process runs"; spec §7.3.
+- Found in: K-11 (2026-12-04).
 
 ## Ingest window + retention cap (W queue, 2026-09-02)
 
@@ -1518,7 +1685,12 @@ K-5's evicted pod), every time. Something that keeps deleting run
 containers therefore loops the run at 60 s spacing with a WARNING each time
 (`process run lost by the executor`) instead of exhausting its budget.
 On Kubernetes the same holds for a node that keeps refusing the run's pod
-(a pod `Failed` with a `status.reason` and no terminated container).
+(a pod `Failed` with a `status.reason` and no terminated container), and,
+with `PROCESS_K8S_ADMISSION=postgres` (K-10), for a run that never gets a
+node or a pod: its Job is `lost` 300 s after creation with no started pod
+(spec §7.5), deleted, and the run is resubmitted, every time, for a profile
+whose placement no node matches, a pod larger than any node, or a pod past
+the runs namespace's ResourceQuota.
 - Tracked in: `services/pipeline/src/pipeline/process/reconcile.py` (`_requeue_lost`).
 - Found in: K-4 (2026-11-25).
 
@@ -1638,6 +1810,20 @@ logs one WARNING a minute and `/health` reports `executor.reachable: false`.
 Two pipelines with different `PROCESS_EXECUTOR` values on one database are
 not supported either: each reaper removes the other backend's runs, whose
 recorded handle never matches what it launched.
+Switching `PROCESS_K8S_ADMISSION` (K-10) on Kubernetes strands runs the
+same way, though the backend stays `kubernetes`. A run submitted in kueue
+mode and still suspended when the pipeline restarts in postgres mode has a
+Job only Kueue would unsuspend; its row is still `status = 'running'` with
+`executor_backend` set, which is what the postgres-mode claim counts as
+admitted, so until the Reconciler reads it (a dead run: the executor reads
+a suspended Job in this mode as suspended by something else, an attempt
+spent) it holds its profile's slot, and enough of them hold a whole
+profile. A cluster switched to the postgres admission policy refuses the
+old mode's Jobs at create (`[no-kueue-keys]`), and the reverse
+(`[queue-label]`). Drain first: stop triggers, wait until no run is
+`running` (`SELECT count(*) FROM stac_higher.process_runs WHERE status =
+'running' AND executor_backend IS NOT NULL` returns 0), then switch the
+cluster's objects and the pipeline together.
 - Tracked in: `services/pipeline/src/pipeline/process/reconcile.py`, `docs/processes.md`, the chart README.
 - Found in: K-5 (2026-11-26).
 
@@ -1706,7 +1892,9 @@ requests differ from their limits (Kueue counts requests), a Job or pod
 without `activeDeadlineSeconds` or beyond the platform's maximum timeout (pod
 86 400 s, Job 87 000 s), a termination grace above 30 s, a volume that is not
 a memory-backed, sized `emptyDir` (node disk), probes and lifecycle hooks (a
-kubelet request from the node, outside NetworkPolicy), and any Job with an
+kubelet request from the node, outside NetworkPolicy), any Job that is not
+one pod run once (`[single-pod]`: `parallelism` 1, `completions` 1,
+`backoffLimit` 0), and any Job with an
 owner reference or that is not suspended on arrival (a Job controlled by a
 Kueue-managed Job is not suspended by Kueue and runs outside the quota), and
 any label or annotation in Kueue's domains (`kueue.x-k8s.io/`, its
@@ -1730,7 +1918,20 @@ running any image under the run ServiceAccount and get the scanner policy's
 egress (DNS, the object store, 443). Closing that needs the scan's image
 and arguments pinned at admission (the scanner image's digest) or scans in
 a namespace of their own with their own identity; not built.
-- Tracked in: `infra/kubernetes/pipeline-role.yaml`, `infra/kueue/common/admission-policy.yaml`; GitHub #14.
+**Postgres admission mode (K-10):** the cluster applies
+`infra/kubernetes/postgres-admission/admission-policy.yaml` instead, the same
+rules without the four that assume Kueue and with `[no-kueue-keys]` (no key
+in Kueue's domains at all) and `[not-suspended]`, and the placement policy
+requires every run Job, scans included, to carry one family's placement.
+With no ClusterQueue there is no quota for a Job to bypass; what bounds the
+identity instead is the chart's ResourceQuota `stac-higher-runs` on the runs
+namespace (the most the claim admits at once, scans and exempt extractors
+included, spec §7.5) together with `[single-pod]`: each Job is one pod, and
+the pods' count and summed requests and limits stay within the quota,
+whatever the identity creates. The identity can still create Jobs past it (Jobs
+are not counted); their pods are refused. Without the chart, or with a
+hand-applied setup, the quota must be applied as well (I-197).
+- Tracked in: `infra/kubernetes/pipeline-role.yaml`, `infra/kueue/common/admission-policy.yaml`, `infra/kubernetes/postgres-admission/`; GitHub #14.
 - Found in: K-5 review (2026-11-26).
 
 ### I-185 · What the kind leg cannot show 🟡
@@ -1751,10 +1952,13 @@ executor against a real API server, kubelet, Kueue and CNI, but not:
   shape is admitted by a server dry run).
 - **A real `410 Gone`** on a watch (the fake owns it; K6-R13).
 - **Production `waitForPodsReady` timing** (kind uses 30 s; K-9 measures).
-- **Kubernetes newer than 1.34** (one node image; a matrix is a one-line
-  addition).
+- **Kubernetes versions other than the two pinned** (K-12): the legs
+  run the floor, 1.34.11, and 1.37.0, the newest image kind v0.33.0
+  publishes (`infra/kind/versions.env`). Not 1.35 or 1.36, not a later 1.37
+  patch, and not a newer minor until kind publishes its image and the pins
+  move by hand.
 - Tracked in: `.github/workflows/kind.yml`; R-8 (#144), R-11, K-8 (#16), K-9.
-- Found in: K-6 (2026-11-26).
+- Found in: K-6 (2026-11-26); the version line amended in K-12.
 
 ### I-186 · Kueue's webhooks couple workloads in every namespace to Kueue 🟡
 Kueue v0.20.8's release manifests register 36 of their 43 admission
@@ -1768,14 +1972,21 @@ Kueue's webhook is down no pod, Deployment or StatefulSet anywhere outside
 those two namespaces can be created, and no Deployment or StatefulSet rolled.
 **Mitigation (K-6):** `scripts/kueue-narrow-webhooks.py` rewrites every
 webhook that has a namespaceSelector to match only the runs namespace before
-the manifests are applied; the seven without one (ClusterQueue,
+the manifests are applied (R-12: with several kueue-mode releases in the
+cluster, the runs namespace of each, `--namespace` once per release, as
+`matchExpressions` `kubernetes.io/metadata.name In [...]`; one namespace
+keeps `matchLabels`); the seven without one (ClusterQueue,
 ResourceFlavor, Cohort, Workload) match only Kueue's own API. Kueue does not
 undo it: its only writer to webhook configurations, the cert-controller
 rotator, sets `clientConfig.caBundle` alone. `scripts/check-kueue.sh` fails
 when a Kueue release's webhooks differ from `infra/kueue/webhooks.txt`. The
 kind leg installs Kueue this way, proves it still admits, preempts and
 validates, and that with Kueue stopped a Deployment in `default` still
-creates while a run Job is refused. **Residual:** the cluster installer (K-8)
+creates while a run Job is refused. On Kubernetes 1.34 that refusal is
+immediate; on 1.37 the API server waits out the webhook call and the
+executor's 10 s request timeout ends first, so the run requeues as
+infrastructure (`ExecutorUnavailable`) instead of reading a refusal; the
+Job is not admitted on either (K-12). **Residual:** the cluster installer (K-8)
 must apply the same transform; a plain `kubectl apply` of Kueue's manifests
 restores the coupling.
 - Tracked in: `scripts/kueue-narrow-webhooks.py`, `infra/kueue/README.md`; GitHub #16 (K-8).
@@ -2496,21 +2707,62 @@ addresses are in `scannerEgressExcept`, I-193); the CNI closes the start window 
 the flavor's label and toleration injected (I-195); the NodePool headroom is
 enough when the quota is full; the placement policy admits every Job the
 executor builds and refuses one with another family's or a hand-made
-placement. The R-11 issue carries the ordered list.
+placement. The R-11 issue carries the ordered list. For a family with an
+explicit `placement` (K-11, I-198), the postgres kind leg runs a run of a
+non-default such family (the postgres kind values' `existing-pool`) on a
+real API server; the kueue leg has no such family (I-198), so Kueue's
+flavor choice for one is render-proven only, and the default family's
+explicit placement on a tainted pool, scans included, is proven only on the
+first deployment (GitHub #275). A second release in the same cluster (R-12)
+is render-verified only: render tests prove its derived names, that two
+releases share no object and that its objects equal `infra/kubernetes/` and
+`infra/kueue/common/` once its names are mapped back; the kind leg installs
+the release in namespace `stac-higher`, and a unit test proves the
+multi-namespace narrowing's selector.
 
 Tracked in: GitHub #147.
 
-### I-190 · One stac-higher release per cluster 🟡
+### I-190 · What one cluster's releases share 🟡
 
-The runs plane's names are fixed: the runs namespace (`processRuns.namespace`
-can move it, but the executor and the chart then follow one value), the
-ClusterQueue and LocalQueue `process-runs`, the WorkloadPriorityClasses
-`interactive` and `triggered` (generic names another Kueue user in the cluster
-may also want), the four admission policies, the NodeClass
-`stac-higher-runs` and the NodePools `stac-higher-runs-<family>`. A second
-release in the same cluster would fight over them. A cluster that already
-has its own `interactive` / `triggered` priority classes must reconcile
-them by hand or set `processRuns.clusterObjects: false`.
+Several stac-higher releases can share a cluster (R-12): every name the runs
+plane puts outside a release's namespace derives from that namespace
+(`<namespace>-runs…`), so two releases in two namespaces render no object
+with the same kind and name. What remains shared or unchecked:
+
+- **Kueue is one per cluster**: one install, one version
+  (`infra/kueue/kueue.env`; releases of different chart versions must agree
+  on it), one controller configuration and one webhook narrowing, which lists
+  the runs namespace of every kueue-mode release. Adding a release means
+  re-running `scripts/kueue-narrow-webhooks.py` with its runs namespace and
+  re-applying Kueue's manifests; a kueue-mode release left out has every run
+  refused by `[suspended]` (I-186).
+- **Uniqueness rests on one release per namespace** (the ServiceAccounts'
+  fixed names and `identity.namespace` make it so) and on the render's
+  guards: a release namespace containing `-runs-` or ending in `-runs`, a
+  family name containing `-runs-`, and a derived name past 63 characters are
+  refused, and so is an explicit `processRuns.namespace` ending in `-runs`
+  unless it is `<release namespace>-runs` or `stac-higher-runs`. Any other
+  explicit `processRuns.namespace`, and an explicit `nodes.nodeClass.name`,
+  is the operator's to keep unique: the chart cannot see other releases (no
+  `lookup`).
+- **The release in namespace `stac-higher` keeps the bare Kueue names**
+  `process-runs`, `interactive`, `triggered` and family-named
+  ResourceFlavors (its renders stay byte-identical). A cluster where another
+  Kueue user already has an `interactive` or `triggered` class, a
+  ClusterQueue `process-runs` or a ResourceFlavor named like a family takes
+  a release outside namespace `stac-higher` (whose names carry its prefix),
+  or `processRuns.clusterObjects: false` and reconciliation by hand.
+- **Two keys are cluster-wide**: the node label key `stac-higher.io/flavor`
+  and the runs taint `stac-higher.io/runs`. Every release's runs tolerate the
+  taint; the label's value (the release's flavor name) keeps each release's
+  runs on its own nodes. A pool named by two releases' explicit families
+  (I-198) is shared by design.
+- **No rename path** for a release installed outside namespace `stac-higher`
+  by an earlier chart: an upgrade renames its runs namespace (the old one is
+  deleted with its Jobs: drain first) and its cluster-scoped objects, and in
+  kueue mode with the runs namespace pinned to its old name the LocalQueue's
+  immutable `spec.clusterQueue` must be cleared by deleting the LocalQueue
+  first (chart README, "Several releases in one cluster").
 
 ### I-191 · Runs isolation is IPv4 only; DNS and nodes come from the cluster 🟡
 
@@ -2563,7 +2815,26 @@ taint, and Kueue injects the flavor's node labels and tolerations when it
 admits the Job (proven on kind by K-6). If that injection ever stops, scans
 cannot schedule on the tainted runs nodes and `images-seed` fails; the
 fallback is a pipeline change that gives profile-less specs the default
-profile's `backend.kubernetes`.
+profile's `backend.kubernetes`. In postgres admission mode (K-10) no flavor
+exists: the scan Job carries `PROCESS_K8S_SCAN_PLACEMENT` itself, which the
+chart renders from `processRuns.defaultFamily`, and the placement policy
+refuses a scan without one family's placement. A hand-set placement that
+names no family's nodes is refused at create; one that names a family whose
+nodes cannot run scans leaves them waiting for a node. A family with an
+explicit `placement` (K-11, I-198) follows the same rule: the default
+family's flavor carries its tolerations and Kueue injects them into a scan;
+any other such family's tolerations are its flavor's `nodeTaints`. Kueue
+matches a pod's node selector only against the label keys of the flavor it
+is trying (seen on the kind leg: an explicit family's run was assigned the
+label-less `cpu-default` flavor listed before its own) and falls through to
+later flavors when one has no room, so such flavors come first in the
+ClusterQueue, each must carry a `NoSchedule` or `NoExecute` taint (Kueue
+ignores `PreferNoSchedule`), and the render refuses any layout where a scan
+could be admitted on a flavor other than the default family's, or a
+family's runs on any flavor but their own. The chart's derived CPU flavors
+reject no explicit pod, so in kueue mode an explicit family cannot sit
+beside one (I-198); a ClusterQueue per explicit family would be the real
+fix.
 
 ### I-196 · What the `isolated` level still allows 🟡
 

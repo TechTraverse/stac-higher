@@ -4,19 +4,25 @@ Every executor test runs against a fake API server that refuses whatever
 ``infra/kubernetes/pipeline-role.yaml`` does not grant -- that is
 sufficiency. Here one lifecycle must exercise EVERY grant (necessity), and
 the manifests are pinned to the settings, the chart's identities and Pod
-Security ``restricted``."""
+Security ``restricted``.
+
+K-10: in postgres admission mode the Role is
+``infra/kubernetes/postgres-admission/pipeline-role.yaml`` (no Kueue grants);
+the postgres-mode executor fixture enforces it, and the necessity test runs
+in both modes."""
 
 from __future__ import annotations
 
 import asyncio
 import copy
 import re
+from collections.abc import Collection
 from pathlib import Path
 
 import pytest
 import yaml
 
-from _fake_kube import ROLE_PATH, load_role_rules
+from _fake_kube import POSTGRES_ROLE_PATH, ROLE_PATH, load_role_rules
 from _kube_executor_fixtures import DIGEST, NAME, NOW, spec
 from pipeline.config import (
     DEFAULT_PROCESS_K8S_NAMESPACE,
@@ -26,6 +32,7 @@ from pipeline.process import kubernetes_executor as kx
 from pipeline.process import kubernetes_manifests as km
 from pipeline.process.config import MAX_TIMEOUT_SECONDS
 from pipeline.process.executor import RegistryAuth, RunHandle
+from pipeline.process.hardware import KubernetesBackend
 
 INFRA = ROLE_PATH.parent
 VALUES = INFRA.parent / "helm" / "stac-higher" / "values.yaml"
@@ -80,14 +87,56 @@ async def test_one_lifecycle_uses_every_grant_and_nothing_else(executor, fake):
     assert fake.used == fake.granted == load_role_rules()
 
 
-def test_the_role_is_namespaced_and_has_no_wildcards():
-    role = _doc("pipeline-role.yaml")
+async def test_one_postgres_mode_lifecycle_uses_every_grant_of_its_role(pg_executor, fake):
+    """K-10: the same necessity in postgres mode, against its own Role: no
+    Workload is read, so the Role grants none."""
+    executor = pg_executor
+    assert fake.granted == load_role_rules(POSTGRES_ROLE_PATH)
+    handle = RunHandle(NAME, "kubernetes")
+    await asyncio.to_thread(executor.probe)
+    auth = RegistryAuth(username="u", password="p", server="ghcr.io")
+    await asyncio.to_thread(executor.submit, spec(
+        image=f"ghcr.io/acme/private@{DIGEST}", user_image=True, registry_auth=auth,
+    ))
+    assert (await asyncio.to_thread(executor.status, handle)).phase == "starting"
+    fake.set_job_status(NAME, active=1, ready=1)
+    fake.add_pod(NAME, phase="Running", start_time=NOW, state={"running": {}}, log=b"hi")
+    assert (await asyncio.to_thread(executor.status, handle)).phase == "running"
+
+    agen = executor.watch()
+
+    async def consume():
+        async for _event in agen:
+            pass
+
+    task = asyncio.create_task(consume())
+    while fake.open_watches < 1:
+        await asyncio.sleep(0.02)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    await asyncio.to_thread(executor.cancel, handle)  # patches the running pod
+    assert await asyncio.to_thread(executor.logs, handle, 100) == b"hi"
+    await asyncio.to_thread(executor.reap, handle)
+    await asyncio.to_thread(executor.list_launched)
+    executor._suffix = lambda: "ffffff"
+    await asyncio.to_thread(executor.submit, spec(run_id=RUN2))
+    await asyncio.to_thread(executor.cancel, RunHandle(f"stac-run-{RUN2}-ffffff", "kubernetes"))
+
+    assert fake.used == fake.granted == load_role_rules(POSTGRES_ROLE_PATH)
+    assert not [c for c in fake.calls if c.group == "kueue.x-k8s.io"]
+
+
+@pytest.mark.parametrize("path", [ROLE_PATH, POSTGRES_ROLE_PATH], ids=["kueue", "postgres"])
+def test_the_role_is_namespaced_and_has_no_wildcards(path):
+    role = yaml.safe_load(path.read_text())
     assert role["kind"] == "Role"
     assert role["metadata"]["namespace"] == DEFAULT_PROCESS_K8S_NAMESPACE
     for rule in role["rules"]:
         for key in ("apiGroups", "resources", "verbs"):
             assert "*" not in rule[key]
-    granted = load_role_rules()
+    granted = load_role_rules(path)
     for verb in ("get", "list", "watch", "update", "patch"):
         assert ("", "secrets", verb) not in granted
     assert {v for g, r, v in granted if r == "networkpolicies"} == {"get"}
@@ -116,7 +165,10 @@ def test_the_manifests_agree_with_the_settings_and_the_chart():
         "name": values["identity"]["serviceAccounts"]["pipeline"],
         "namespace": values["identity"]["namespace"],
     }]
-    assert values["processRuns"]["namespace"] == DEFAULT_PROCESS_K8S_NAMESPACE
+    # R-12: the chart's default runs namespace is <release namespace>-runs, which in the
+    # legacy release's namespace (identity.namespace's default) is the executor's default.
+    assert values["processRuns"]["namespace"] == ""
+    assert f'{values["identity"]["namespace"]}-runs' == DEFAULT_PROCESS_K8S_NAMESPACE
 
 
 def _restricted_violations(pod: dict) -> list[str]:
@@ -175,8 +227,8 @@ def test_the_restricted_check_catches_a_violation():
 
 def test_the_readme_names_every_manifest():
     readme = (INFRA / "README.md").read_text()
-    for path in sorted(Path(INFRA).glob("*.yaml")):
-        assert path.name in readme
+    for path in sorted(Path(INFRA).rglob("*.yaml")):
+        assert str(path.relative_to(INFRA)) in readme, path
 
 
 # -- review D2: the admission policy K-6 renders, encoded against build_job -----
@@ -258,6 +310,16 @@ def _foreign_kueue_keys(job: dict) -> list[str]:
     return [k for k in keys if KUEUE_KEY.match(k)]
 
 
+def _kueue_domain_keys(job: dict) -> list[str]:
+    """K-10 ([no-kueue-keys]): every key in Kueue's domains on the Job or its
+    pod template, the executor's own two labels included."""
+    meta = job["metadata"]
+    template = job["spec"]["template"].get("metadata") or {}
+    keys = [*(meta.get("labels") or {}), *(meta.get("annotations") or {}),
+            *(template.get("labels") or {}), *(template.get("annotations") or {})]
+    return [k for k in keys if KUEUE_KEY.match(k)]
+
+
 def kueue_mutated(job: dict) -> dict:
     """The Job as validating admission sees it. Kueue's mutating job webhook
     (mjob, v0.20.8 ``ApplyDefaultForSuspend``) runs in the mutating phase,
@@ -280,14 +342,20 @@ def _disk_safe(volume: dict) -> bool:
             and empty_dir.get("medium") == "Memory" and "sizeLimit" in empty_dir)
 
 
-def vap_job_violations(job: dict) -> list[str]:
-    """Job CREATE in the runs namespace."""
+def vap_job_violations(
+    job: dict, mode: str = "kueue", priority_classes: Collection[str] = PRIORITIES
+) -> list[str]:
+    """Job CREATE in the runs namespace, under the admission policy of
+    ``mode`` (K-10: ``postgres`` drops the four rules that assume Kueue).
+    R-12: ``priority_classes`` is the release's ``[priority-class]`` list (the
+    chart substitutes another release's names; the default is the legacy set)."""
     problems = []
+    kueue = mode == "kueue"
     name = job["metadata"]["name"]
     labels = job["metadata"].get("labels") or {}
-    if not labels.get("kueue.x-k8s.io/queue-name"):
+    if kueue and not labels.get("kueue.x-k8s.io/queue-name"):
         problems.append("queue label")
-    if labels.get("kueue.x-k8s.io/priority-class") not in PRIORITIES:
+    if kueue and labels.get("kueue.x-k8s.io/priority-class") not in priority_classes:
         problems.append("priority class")
     template_labels = (job["spec"]["template"].get("metadata") or {}).get("labels") or {}
     expected = SCAN_PAIR if name.startswith(km.NAME_PREFIX["image_scan"]) else PROCESS_PAIR
@@ -316,8 +384,10 @@ def vap_job_violations(job: dict) -> list[str]:
         for source in container.get("envFrom") or []:
             if set(source) != {"secretRef"} or source["secretRef"].get("name") != name:
                 problems.append("envFrom")
-    if _foreign_kueue_keys(job):
+    if kueue and _foreign_kueue_keys(job):
         problems.append("kueue keys")
+    if not kueue and _kueue_domain_keys(job):
+        problems.append("no kueue keys")
     if _set_beyond_default(pod, PLACEMENT_FIELDS):
         problems.append("placement")
     if _set_beyond_default(pod, HOST_FIELDS):
@@ -332,10 +402,17 @@ def vap_job_violations(job: dict) -> list[str]:
             or pod_deadline is None or pod_deadline > MAX_POD_DEADLINE_SECONDS
             or pod.get("terminationGracePeriodSeconds", 30) > MAX_GRACE_SECONDS):
         problems.append("deadlines")
+    job_spec = job["spec"]
+    if (job_spec.get("parallelism"), job_spec.get("completions"),
+            job_spec.get("backoffLimit")) != (1, 1, 0):
+        problems.append("single pod")
+    # K-10 review: in postgres mode nothing would unsuspend it.
+    if not kueue and job_spec.get("suspend") not in (None, False):
+        problems.append("not suspended")
     # N1: Kueue does not suspend (or give a Workload to) a Job whose
     # controller owner is a Job it manages; such a Job would run outside the
     # quota. The executor's Jobs have no owner and are suspended by Kueue.
-    if job["spec"].get("suspend") is not True:
+    if kueue and job["spec"].get("suspend") is not True:
         problems.append("suspended")
     if job["metadata"].get("ownerReferences"):
         problems.append("owner references")
@@ -433,3 +510,51 @@ def test_the_deadline_bounds_admit_the_longest_run_the_platform_allows():
     assert vap_job_violations(kueue_mutated(job)) == []
     job["spec"]["template"]["spec"]["activeDeadlineSeconds"] += 1
     assert vap_job_violations(kueue_mutated(job)) == ["deadlines"]
+
+
+def test_jobs_with_configured_priority_classes_pass_their_rule_set():
+    """R-12: a release's Jobs name its own WorkloadPriorityClasses, which its
+    ``[priority-class]`` list allows and the legacy list refuses."""
+    ctx = km.JobContext("second-runs", "process-runs", "stac-higher-run", {},
+                        priority_classes={"interactive": "x-runs-interactive",
+                                          "triggered": "x-runs-triggered"})
+    custom = {"x-runs-interactive", "x-runs-triggered"}
+    for overrides in ({}, {"priority": "interactive"}, {"kind": "image_scan", "profile": None}):
+        run = spec(**overrides)
+        job = km.build_job(run, name=km.job_name(run.kind, run.run_id, "a1b2c3"), ctx=ctx,
+                           pull_secret=None)
+        assert vap_job_violations(kueue_mutated(job), priority_classes=custom) == []
+        assert vap_job_violations(kueue_mutated(job)) == ["priority class"]
+
+
+# -- K-10: postgres admission mode ------------------------------------------------
+
+
+def admitted_as(job: dict, mode: str) -> dict:
+    """The Job as validating admission sees it in ``mode``: Kueue's mutating
+    webhook runs only where Kueue is installed and admits."""
+    return kueue_mutated(job) if mode == "kueue" else copy.deepcopy(job)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {},
+        {"priority": "interactive"},
+        {"user_image": True, "image": f"ghcr.io/acme/private@{DIGEST}",
+         "registry_auth": RegistryAuth(username="u", password="p", server="ghcr.io")},
+        {"kind": "image_scan", "profile": None},
+    ],
+)
+def test_every_postgres_mode_job_passes_the_postgres_admission_policy(overrides):
+    placement = KubernetesBackend(node_selector={"stac-higher.io/flavor": "cpu-default"})
+    ctx = km.JobContext("stac-higher-runs", "process-runs", "stac-higher-run", {},
+                        admission="postgres", scan_placement=placement)
+    run = spec(**overrides)
+    name = km.job_name(run.kind, run.run_id, "a1b2c3")
+    pull = f"{name}-pull" if run.registry_auth else None
+    job = km.build_job(run, name=name, ctx=ctx, pull_secret=pull)
+    assert "suspend" not in job["spec"] and "ownerReferences" not in job["metadata"]
+    assert vap_job_violations(admitted_as(job, "postgres"), "postgres") == []
+    # The mode mismatch, one way: a postgres-mode Job under the Kueue policy.
+    assert "queue label" in vap_job_violations(admitted_as(job, "kueue"), "kueue")

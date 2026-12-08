@@ -7,6 +7,7 @@ import { FootprintLayer } from "@stac-higher/shared";
 import { LoadingState } from "@stac-higher/shared";
 import { EmptyState } from "@stac-higher/shared";
 import { ErrorState } from "@stac-higher/shared";
+import { loginHint } from "@/lib/stac-api/login-required";
 import { Button } from "@stac-higher/shared";
 import { Package, ChevronLeft, ChevronRight } from "lucide-react";
 import { extractToken, useTokenPaging } from "@/hooks/use-token-paging";
@@ -84,6 +85,7 @@ function BrowseItemsInner({
       ) : error ? (
         <ErrorState
           message={error instanceof Error ? error.message : "Failed to load items"}
+          hint={loginHint(error)}
           onRetry={() => refetch()}
         />
       ) : items.length === 0 ? (

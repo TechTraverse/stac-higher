@@ -1,4 +1,5 @@
-"""K-6: the Kubernetes executor on a real API server, kubelet and Kueue (kind).
+"""K-6: the Kubernetes executor on a real API server and kubelet (kind), in
+either admission mode.
 
 Skips unless ``KIND_INTEGRATION=1`` (the kind CI leg, `.github/workflows/
 kind.yml`; locally: services/pipeline/README.md). Every executor call runs
@@ -8,8 +9,12 @@ as the pipeline's ServiceAccount; the admin kubeconfig is the harness's
 This module: identity and transport (plan Task 5), the run lifecycle (Task 6)
 and the K-5 hand-off items about stopping a run, its log and the Job's
 deletion (infra/kubernetes/README.md, "What a real cluster must prove",
-items 3, 4, 7, 8, 9). Kueue behaviour, admission and network isolation are in
-``test_integration_kind_kueue.py``."""
+items 3, 4, 7, 8, 9). K-10: both legs of the kind workflow run it, the
+``kueue`` leg with Kueue and the ``postgres`` leg on a cluster without it
+(``_kind.ADMISSION``), so nothing here may need Kueue: what does is in
+``test_integration_kind_kueue.py`` (with admission and network isolation),
+and what only the postgres mode does is in
+``test_integration_kind_postgres.py``."""
 
 from __future__ import annotations
 
@@ -35,16 +40,13 @@ from pipeline.process.executor import (
     oom_error,
 )
 from pipeline.process.kube_api import KubeApiError
-from pipeline.process.kubernetes_manifests import (
-    CONTAINER,
-    DEFAULT_DENY_POLICY,
-    KUEUE_API_VERSION,
-)
+from pipeline.process.kubernetes_manifests import CONTAINER, DEFAULT_DENY_POLICY
 
 pytestmark = _kind.skip_unless_kind
 _kind.require()  # at import: a half-configured CI run fails, never skips
 
-ROLE_FILE = _kind.REPO / "infra" / "kubernetes" / "pipeline-role.yaml"
+#: K-10: the Role kind-up.sh applied for this leg's admission mode.
+ROLE_FILE = _kind.pipeline_role_file()
 GREETING = "hello-from-the-secret"
 #: Phases in the order a healthy run passes through them.
 ORDER = ["pending_capacity", "starting", "running", "exited"]
@@ -81,41 +83,66 @@ def test_the_tests_run_as_the_pipeline_service_account():
     assert review["status"]["userInfo"]["username"] == _kind.PIPELINE_USER
 
 
+#: K-12: a ServiceAccount name nothing binds, in the pipeline's namespace and
+#: with its groups: what the cluster's default roles grant every such identity.
+BASELINE_USER = f"system:serviceaccount:{_kind.PIPELINE_NAMESPACE}:stac-higher-k12-baseline"
+BASELINE_GROUPS = ("system:serviceaccounts",
+                   f"system:serviceaccounts:{_kind.PIPELINE_NAMESPACE}",
+                   "system:authenticated")
+
+
+def _baseline(namespace: str) -> set[tuple[str, str, str]]:
+    """The rules the cluster's default roles grant any ServiceAccount of the
+    pipeline's namespace (K-12: Kubernetes 1.37 adds clustertrustbundles
+    get/list/watch for every authenticated identity; 1.34 does not). Read
+    through the admin kubeconfig by impersonating an unbound ServiceAccount."""
+    review = {"apiVersion": "authorization.k8s.io/v1", "kind": "SelfSubjectRulesReview",
+              "spec": {"namespace": namespace}}
+    impersonate = [f"--as={BASELINE_USER}",
+                   *(f"--as-group={group}" for group in BASELINE_GROUPS)]
+    # --validate=false: kubectl's client-side schema check would list CRDs as
+    # the impersonated identity, which it may not; the server validates.
+    done = kubectl("create", "--validate=false", "-f", "-", "-o", "json", *impersonate,
+                   input=json.dumps(review))
+    status = json.loads(done.stdout)["status"]
+    assert status["incomplete"] is False, status
+    return _triples(status["resourceRules"])
+
+
 def test_the_pipeline_identity_has_exactly_the_roles_rules():
     """K6-R3: the real authorizer grants the pipeline exactly pipeline-role.yaml
-    in the runs namespace, and nothing namespaced elsewhere."""
-    everyone = {"authorization.k8s.io", "authentication.k8s.io"}  # self-reviews
+    in the runs namespace, and nothing namespaced elsewhere, beyond what the
+    cluster's default roles grant every ServiceAccount (K-12: that baseline
+    differs between Kubernetes minors, so it is read, not listed)."""
 
     def granted(namespace: str) -> set[tuple[str, str, str]]:
         review = _review("/apis/authorization.k8s.io/v1/selfsubjectrulesreviews",
                          "SelfSubjectRulesReview", {"namespace": namespace})
         assert review["status"]["incomplete"] is False, review["status"]
-        return {t for t in _triples(review["status"]["resourceRules"]) if t[0] not in everyone}
+        return _triples(review["status"]["resourceRules"])
 
     role = yaml.safe_load(ROLE_FILE.read_text())
     expected = _triples(role["rules"])
     assert not any("*" in part for t in expected for part in t)
-    assert granted(NAMESPACE) == expected
-    assert granted("default") == set()
+    # The baseline holds at least the self-reviews every identity may create,
+    # so an impersonation that silently failed cannot pass as "no defaults".
+    baseline = _baseline(NAMESPACE)
+    assert ("authorization.k8s.io", "selfsubjectrulesreviews", "create") in baseline, baseline
+    assert not expected & baseline, "the Role must not repeat a default grant"
+    assert granted(NAMESPACE) == baseline | expected
+    assert granted("default") == _baseline("default")
 
 
-def test_the_cluster_runs_the_pinned_versions():
+def test_the_cluster_runs_the_pinned_node_image():
+    """The leg's own node image (K-12: the floor or the current Kubernetes
+    version, scripts/kind-up.sh writes which to kind.env) is one of the pins and
+    is what the API server runs. The Kueue pins are test_integration_kind_kueue.py's
+    (K-10)."""
     kind_pins = _kind.env_file(_kind.REPO / "infra" / "kind" / "versions.env")
-    kueue_pins = _kind.env_file(_kind.REPO / "infra" / "kueue" / "kueue.env")
+    image = os.environ["KIND_NODE_IMAGE"]
+    assert image in (kind_pins["KIND_NODE_IMAGE"], kind_pins["KIND_NODE_IMAGE_CURRENT"])
     server = json.loads(kubectl("version", "-o", "json").stdout)["serverVersion"]["gitVersion"]
-    assert kind_pins["KIND_NODE_IMAGE"].startswith(f"kindest/node:{server}@")
-    image = kubectl("-n", "kueue-system", "get", "deploy", "kueue-controller-manager", "-o",
-                    "jsonpath={.spec.template.spec.containers[0].image}").stdout
-    assert image.endswith(f":{kueue_pins['KUEUE_VERSION']}"), image
-    live = kget("configmap", "kueue-manager-config", namespace="kueue-system")
-    shipped = (_kind.REPO / "infra" / "kueue" / "config" / "kind.yaml").read_text()
-    assert live["data"]["controller_manager_config.yaml"] == shipped
-
-
-def test_kueue_serves_the_executors_api_version():
-    group = _kind.api().get("/apis/kueue.x-k8s.io")  # discovery, as the pipeline
-    assert group["preferredVersion"]["version"] == KUEUE_API_VERSION
-    assert [v["version"] for v in group["versions"]] == [KUEUE_API_VERSION]
+    assert image.startswith(f"kindest/node:{server}@")
 
 
 def test_tls_rejects_an_untrusted_ca():
@@ -185,8 +212,12 @@ def test_a_run_succeeds_end_to_end_and_is_reaped():
     with _kind.reaping(ex, handle):
         job = _kind.job_of(handle)
         labels = job["metadata"]["labels"]
-        assert labels["kueue.x-k8s.io/queue-name"] == "process-runs"
-        assert labels["kueue.x-k8s.io/priority-class"] == "triggered"
+        if _kind.ADMISSION == "kueue":
+            assert labels["kueue.x-k8s.io/queue-name"] == "process-runs"
+            assert labels["kueue.x-k8s.io/priority-class"] == "triggered"
+        else:  # K-10: Postgres admitted it; Kueue never sees the Job
+            assert _kind.kueue_keys(job) == [], _kind.kueue_keys(job)
+            assert not job["spec"].get("suspend"), job["spec"].get("suspend")
         dumped = json.dumps(job)
         assert GREETING not in dumped  # C17: the env is in the Secret only
         assert spec.env["STAC_HIGHER_PROCESS_CODE_B64"] not in dumped
@@ -194,8 +225,9 @@ def test_a_run_succeeds_end_to_end_and_is_reaped():
             "get", "secret", handle.id, "-n", NAMESPACE, "-o",
             "jsonpath={.metadata.ownerReferences[0].uid},{.immutable}").stdout.split(",")
         assert owner == job["metadata"]["uid"] and immutable == "true"
-        _kind.wait_for(lambda: _kind.workload_of(handle), lambda w: w is not None,
-                       what="Kueue's Workload for the Job", timeout=30)
+        if _kind.ADMISSION == "kueue":
+            _kind.wait_for(lambda: _kind.workload_of(handle), lambda w: w is not None,
+                           what="Kueue's Workload for the Job", timeout=30)
 
         seen: list[tuple[str, str | None]] = []
         state = _kind.wait_state(ex, handle, {"exited", "lost"}, seen=seen)
@@ -366,21 +398,6 @@ def test_a_cancelled_runs_log_survives(cancelled_run):
     assert MARKER.encode() in cancelled_run["log"], cancelled_run["diagnosis"]
 
 
-def test_cancel_of_a_queued_run_deletes_it():
-    ex = _kind.executor()
-    a = ex.submit(code_spec(printing(60)))
-    b = ex.submit(code_spec("pass"))
-    with _kind.reaping(ex, a, b):
-        _kind.wait_state(ex, a, {"running"})
-        _kind.wait_state(ex, b, {"pending_capacity"}, timeout=60)
-        ex.cancel(b)
-        _kind.wait_for(lambda: (_kind.job_of(b), _kind.workload_of(b)),
-                       lambda objs: objs == (None, None),
-                       what="the queued run's Job and Workload gone", timeout=60)
-        assert ex.status(b).phase == "lost"
-        assert ex.status(a).phase == "running"  # cancel touched only B
-
-
 def test_a_job_deleted_behind_the_executors_back_is_lost():
     """K-5 hand-off item 8: a foreground delete leaves deletionTimestamp for a
     while (lost, JOB_DELETING_DETAIL), then the Job is gone (JOB_GONE_DETAIL)."""
@@ -418,20 +435,6 @@ def test_a_job_deleted_behind_the_executors_back_is_lost():
                "first (row 8 before rows 3-7)." if failed else "")
             + f" Job conditions seen: {job_conditions}")
         assert handle.id not in {r.handle.id for r in ex.list_launched()}
-
-
-def test_a_fresh_submission_reads_waiting_until_kueue_has_its_workload():
-    """K-5 hand-off item 8: Kueue creates the Workload asynchronously; until it
-    does the run reads as waiting, never as lost or exited."""
-    ex = _kind.executor()
-    handle = ex.submit(code_spec("pass"))
-    with _kind.reaping(ex, handle):
-        first = ex.status(handle)
-        had_workload = _kind.workload_of(handle) is not None
-        observe("fresh-submission", first=first, workload_at_first_read=had_workload)
-        assert first.phase in ("pending_capacity", "starting", "running"), first
-        state = _kind.wait_state(ex, handle, {"exited", "lost"})
-        assert state.phase == "exited" and state.exit.ok, state
 
 
 def test_pods_log_serves_text_to_the_executors_accept_header():

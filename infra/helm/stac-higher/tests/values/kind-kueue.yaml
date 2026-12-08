@@ -1,5 +1,6 @@
 # R-8: values equivalent to K-6's kind cluster. The rendered ResourceFlavor and ClusterQueue equal
-# infra/kueue/kind/ (kueue.test.ts), and the profile set mirrors infra/hardware-profiles/kind.json (the render test
+# infra/kueue/kind/ (kueue.test.ts), and the profile set mirrors infra/hardware-profiles/kind.json minus its
+# backend.kubernetes.capacity, which only postgres admission mode carries (K-10; the render test
 # reads the file itself; keep this copy in step).
 processRuns:
   families:

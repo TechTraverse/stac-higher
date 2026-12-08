@@ -98,3 +98,14 @@ variable "service_accounts" {
     error_message = "every service_accounts value must be a DNS-1123 label (lowercase letters, digits and hyphens, at most 63 characters, starting and ending with an alphanumeric)."
   }
 }
+
+variable "permissions_boundary_arn" {
+  description = "ARN of an IAM managed policy set as the permissions boundary of every IAM role this module creates (the four workload roles and the process-run role). null sets none. For accounts that refuse IAM principal creation without a boundary."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.permissions_boundary_arn == null || can(regex("^arn:[a-z-]+:iam::([0-9]{12}|aws):policy/.+$", var.permissions_boundary_arn))
+    error_message = "permissions_boundary_arn must be null or an IAM managed policy ARN (arn:<partition>:iam::<account or aws>:policy/<path and name>)."
+  }
+}

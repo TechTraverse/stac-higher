@@ -37,7 +37,7 @@ from test_kubernetes_rbac import (
     MAX_POD_DEADLINE_SECONDS,
     PLACEMENT_FIELDS,
     SECRET_TYPES,
-    kueue_mutated,
+    admitted_as,
     vap_job_violations,
     vap_pod_update_violations,
     vap_secret_violations,
@@ -142,6 +142,14 @@ def test_pods_ready_timeout_outlasts_the_executors_start_grace():
 COMMON = KUEUE / "common"
 KIND = KUEUE / "kind"
 K8S = REPO / "infra" / "kubernetes"
+#: K-10: the postgres admission mode's variants of the admission policy and the Role.
+POSTGRES_ADMISSION = K8S / "postgres-admission"
+POLICY_FILES = {
+    "kueue": COMMON / "admission-policy.yaml",
+    "postgres": POSTGRES_ADMISSION / "admission-policy.yaml",
+}
+#: The four validations that assume Kueue, absent from the postgres variant.
+KUEUE_ONLY_RULE_IDS = ("queue-label", "priority-class", "kueue-keys", "suspended")
 RBAC_TESTS = Path(__file__).resolve().parent / "test_kubernetes_rbac.py"
 
 
@@ -209,12 +217,13 @@ def test_the_runs_namespace_default_deny_is_what_the_executor_requires():
     assert km.isolation_problem(policy, DEFAULT_PROCESS_K8S_NAMESPACE) is None
 
 
-def _policies() -> list[dict]:
-    return _load(COMMON / "admission-policy.yaml")
+def _policies(mode: str = "kueue") -> list[dict]:
+    return _load(POLICY_FILES[mode])
 
 
-def test_the_admission_policies_cover_the_runs_namespace():
-    docs = _policies()
+@pytest.mark.parametrize("mode", rules.MODES)
+def test_the_admission_policies_cover_the_runs_namespace(mode):
+    docs = _policies(mode)
     assert {d["metadata"]["name"] for d in docs} == set(rules.POLICIES)
     for name in rules.POLICIES:
         policy = _one(docs, "ValidatingAdmissionPolicy", name)
@@ -297,20 +306,23 @@ def _pure_problems(function: str) -> set[str]:
     return found
 
 
-def test_the_cel_and_k5s_pure_rules_are_the_same_rules():
+@pytest.mark.parametrize("mode", rules.MODES)
+def test_the_cel_and_k5s_pure_rules_are_the_same_rules(mode):
     """K6-R21: the YAML's rule ids, _admission_rules' table and the problems
-    K-5's pure rules can report correspond exactly."""
-    docs = _policies()
+    K-5's pure rules can report correspond exactly (K-10: per admission mode,
+    each policy file against its mode's rule set)."""
+    docs = _policies(mode)
     yaml_ids = {
         rules.rule_id_of(v["message"])
         for name in rules.POLICIES
         for v in _one(docs, "ValidatingAdmissionPolicy", name)["spec"]["validations"]
     }
     assert None not in yaml_ids, "every validation message must start with [rule-id]"
-    assert yaml_ids == rules.RULE_IDS
+    assert yaml_ids == rules.rule_ids_for(mode)
     job_ids = {rules.rule_id_of(v["message"]) for v in _one(
         docs, "ValidatingAdmissionPolicy", rules.JOB_POLICY)["spec"]["validations"]}
-    assert job_ids == {i for r in rules.JOB_RULES for i in r.rule_ids}
+    assert job_ids == {i for r in rules.rules_for(mode) for i in r.rule_ids}
+    assert rules.rule_ids_for("kueue") | rules.rule_ids_for("postgres") == rules.RULE_IDS
     assert _pure_problems("vap_job_violations") == {
         p for r in rules.JOB_RULES for p in r.problems}
     assert _pure_problems("vap_pod_update_violations") == {
@@ -362,9 +374,9 @@ def test_the_placement_and_host_rules_name_every_field_the_twin_forbids():
                 assert f"'{default}'" in by_id[rule_id], field
 
 
-def _built_job() -> dict:
+def _built_job(mode: str = "kueue") -> dict:
     ctx = km.JobContext(DEFAULT_PROCESS_K8S_NAMESPACE, DEFAULT_PROCESS_K8S_DEFAULT_QUEUE,
-                        DEFAULT_PROCESS_K8S_RUN_SERVICE_ACCOUNT, {})
+                        DEFAULT_PROCESS_K8S_RUN_SERVICE_ACCOUNT, {}, admission=mode)
     return km.build_job(spec(), name=NAME, ctx=ctx, pull_secret=None)
 
 
@@ -378,12 +390,16 @@ def test_each_secret_mutation_breaks_exactly_its_rule(rule):
     assert vap_secret_violations(secret) == [rule.problem]
 
 
-@pytest.mark.parametrize("rule", rules.JOB_RULES, ids=lambda r: r.rule_id)
-def test_each_job_mutation_breaks_exactly_its_rule(rule):
-    job = _built_job()
-    assert vap_job_violations(kueue_mutated(job)) == []
+@pytest.mark.parametrize(
+    ("mode", "rule"),
+    [(mode, rule) for mode in rules.MODES for rule in rules.rules_for(mode)],
+    ids=lambda v: v if isinstance(v, str) else v.rule_id,
+)
+def test_each_job_mutation_breaks_exactly_its_rule(mode, rule):
+    job = _built_job(mode)
+    assert vap_job_violations(admitted_as(job, mode), mode) == []
     rule.mutate(job)
-    assert vap_job_violations(kueue_mutated(job)) == rule.problems
+    assert vap_job_violations(admitted_as(job, mode), mode) == rule.problems
 
 
 @pytest.mark.parametrize("rule", rules.POD_UPDATE_RULES, ids=lambda r: r.rule_id)
@@ -447,21 +463,44 @@ def _minor(version: str) -> str:
     return match.group(1)
 
 
+def _shell_value(path: Path, name: str) -> str:
+    [value] = re.findall(rf"^{name}=(\S+)$", path.read_text(), re.MULTILINE)
+    return value.strip('"')
+
+
 def test_kind_runs_the_charts_kubernetes_minor():
     env = _env_file(KIND_DIR / "versions.env")
     assert set(env) == {"KIND_VERSION", "KIND_SHA256", "KIND_NODE_IMAGE",
-                        "KUBECTL_VERSION", "KUBECTL_SHA256"}
-    # kind's release notes: a node image MUST be pinned by digest.
-    image = re.fullmatch(r"kindest/node:v(\d+\.\d+)\.\d+@sha256:[0-9a-f]{64}",
-                         env["KIND_NODE_IMAGE"])
-    assert image, env["KIND_NODE_IMAGE"]
-    [helm_kube] = re.findall(r"^kube=(\S+)$", (REPO / "scripts" / "check-helm.sh").read_text(),
-                             re.MULTILINE)
-    assert image.group(1) == _minor(helm_kube) == _minor(env["KUBECTL_VERSION"])
+                        "KUBECTL_VERSION", "KUBECTL_SHA256", "KIND_NODE_IMAGE_CURRENT",
+                        "KUBECTL_VERSION_CURRENT", "KUBECTL_SHA256_CURRENT"}
+    check_helm = REPO / "scripts" / "check-helm.sh"
+    # K-12: the floor (the chart's) and a current version, each a node image
+    # pinned by digest (kind's release notes) and its kubectl at the same patch.
+    versions = {}
+    for suffix, helm_var in (("", "kube"), ("_CURRENT", "kube_current")):
+        image = re.fullmatch(r"kindest/node:(v(\d+\.\d+)\.\d+)@sha256:[0-9a-f]{64}",
+                             env[f"KIND_NODE_IMAGE{suffix}"])
+        assert image, env[f"KIND_NODE_IMAGE{suffix}"]
+        assert image.group(1) == env[f"KUBECTL_VERSION{suffix}"]
+        helm_kube = _shell_value(check_helm, helm_var)
+        assert image.group(2) == _minor(helm_kube)
+        versions[helm_var] = helm_kube
+    floor, current = (tuple(int(x) for x in _minor(versions[v]).split("."))
+                      for v in ("kube", "kube_current"))
+    assert current > floor
+    # The same two versions everywhere the chart and the Kueue objects are
+    # validated: scripts/check-kueue.sh and helm.yml's kubeconform.
+    check_kueue = REPO / "scripts" / "check-kueue.sh"
+    assert _shell_value(check_kueue, "KUBE_VERSION") == versions["kube"]
+    assert _shell_value(check_kueue, "KUBE_VERSION_CURRENT") == versions["kube_current"]
+    helm_yml = (REPO / ".github" / "workflows" / "helm.yml").read_text()
+    assert f"validate {versions['kube']} rendered/*.yaml" in helm_yml
+    assert f"validate {versions['kube_current']} rendered/kube-{versions['kube_current']}/*.yaml" \
+        in helm_yml
     # K6-R20: kindnet enforces NetworkPolicy from kind v0.24.0.
     major, minor = (int(x) for x in _minor(env["KIND_VERSION"]).split("."))
     assert (major, minor) >= (0, 24)
-    for key in ("KIND_SHA256", "KUBECTL_SHA256"):
+    for key in ("KIND_SHA256", "KUBECTL_SHA256", "KUBECTL_SHA256_CURRENT"):
         assert re.fullmatch(r"[0-9a-f]{64}", env[key]), key
     [cluster] = _load(KIND_DIR / "cluster.yaml")
     assert "image" not in json.dumps(cluster)  # the digest lives once
@@ -505,7 +544,7 @@ webhooks:
 
 
 def test_the_narrowing_rewrites_only_selectors_of_webhook_configurations():
-    text, seen = _narrower().narrow(SAMPLE, DEFAULT_PROCESS_K8S_NAMESPACE)
+    text, seen = _narrower().narrow(SAMPLE, [DEFAULT_PROCESS_K8S_NAMESPACE])
     assert seen == {"mpod.kb.io": "narrowed", "mworkload.kb.io": "kueue-only"}
     assert "# a comment that must survive" in text  # other documents verbatim
     [_config, hooks] = [d for d in yaml.safe_load_all(text) if d]
@@ -518,7 +557,86 @@ def test_the_narrowing_rewrites_only_selectors_of_webhook_configurations():
 def test_the_narrowing_refuses_an_unscoped_webhook_on_another_api():
     unscoped = SAMPLE.replace("kueue.x-k8s.io", "apps")
     with pytest.raises(SystemExit, match=r"mworkload\.kb\.io has no namespaceSelector"):
-        _narrower().narrow(unscoped, DEFAULT_PROCESS_K8S_NAMESPACE)
+        _narrower().narrow(unscoped, [DEFAULT_PROCESS_K8S_NAMESPACE])
+
+
+def test_the_narrowing_covers_every_runs_namespace():
+    """R-12: one Kueue, several kueue-mode releases: every narrowed webhook
+    selects each release's runs namespace (sorted, deduplicated)."""
+    text, seen = _narrower().narrow(SAMPLE, ["second-runs", "stac-higher-runs", "second-runs"])
+    assert seen == {"mpod.kb.io": "narrowed", "mworkload.kb.io": "kueue-only"}
+    [_config, hooks] = [d for d in yaml.safe_load_all(text) if d]
+    by_name = {h["name"]: h for h in hooks["webhooks"]}
+    assert by_name["mpod.kb.io"]["namespaceSelector"] == {"matchExpressions": [{
+        "key": "kubernetes.io/metadata.name", "operator": "In",
+        "values": ["second-runs", "stac-higher-runs"],
+    }]}
+    assert "namespaceSelector" not in by_name["mworkload.kb.io"]
+    assert "&id" not in text  # each webhook its own selector, never a YAML alias
+
+
+def test_the_narrowing_refuses_a_bad_namespace():
+    with pytest.raises(SystemExit, match="'Bad_NS'"):
+        _narrower().narrow(SAMPLE, ["stac-higher-runs", "Bad_NS"])
+    with pytest.raises(SystemExit, match="no runs namespace"):
+        _narrower().narrow(SAMPLE, [])
+    with pytest.raises(TypeError):
+        _narrower().narrow(SAMPLE, "stac-higher-runs")
+
+
+def test_the_narrowing_cli_takes_one_namespace_per_release(tmp_path, capsys):
+    manifests = tmp_path / "manifests.yaml"
+    manifests.write_text(SAMPLE)
+    narrower = _narrower()
+
+    def selector_of(out):
+        hooks = [d for d in yaml.safe_load_all(out.read_text()) if d][1]["webhooks"]
+        return {h["name"]: h for h in hooks}["mpod.kb.io"]["namespaceSelector"]
+
+    two = tmp_path / "two.yaml"
+    assert narrower.main(["x", str(manifests), str(two),
+                          "--namespace", "stac-higher-runs", "--namespace", "second-runs"]) == 0
+    assert selector_of(two) == {"matchExpressions": [{
+        "key": "kubernetes.io/metadata.name", "operator": "In",
+        "values": ["second-runs", "stac-higher-runs"],
+    }]}
+    assert "second-runs, stac-higher-runs" in capsys.readouterr().out
+    default = tmp_path / "default.yaml"
+    assert narrower.main(["x", str(manifests), str(default)]) == 0
+    assert selector_of(default) == {
+        "matchLabels": {"kubernetes.io/metadata.name": DEFAULT_PROCESS_K8S_NAMESPACE}}
+    with pytest.raises(SystemExit, match="'Bad_NS'"):
+        narrower.main(["x", str(manifests), str(tmp_path / "bad.yaml"), "--namespace", "Bad_NS"])
+
+
+def test_the_narrowing_cli_names_the_default_namespace_on_stderr(tmp_path, capsys):
+    """R-12 follow-up: without --namespace the script says, on stderr only, that
+    it used the default and how to pass others; an explicit --namespace says
+    nothing of the kind. stdout and the output file are as before."""
+    manifests = tmp_path / "manifests.yaml"
+    manifests.write_text(SAMPLE)
+    narrower = _narrower()
+
+    default = tmp_path / "default.yaml"
+    assert narrower.main(["x", str(manifests), str(default)]) == 0
+    out, err = capsys.readouterr()
+    assert err.splitlines() == [
+        "kueue-narrow-webhooks: no --namespace given, narrowing to the default "
+        f"{DEFAULT_PROCESS_K8S_NAMESPACE}; give --namespace once per kueue-mode "
+        "release's runs namespace for others"
+    ]
+    assert out == (
+        f"kueue-narrow-webhooks: 1 webhooks narrowed to {DEFAULT_PROCESS_K8S_NAMESPACE}, "
+        "1 on Kueue's own API left as released\n"
+    )
+
+    explicit = tmp_path / "explicit.yaml"
+    assert narrower.main(["x", str(manifests), str(explicit),
+                          "--namespace", DEFAULT_PROCESS_K8S_NAMESPACE]) == 0
+    out_explicit, err_explicit = capsys.readouterr()
+    assert err_explicit == ""
+    assert out_explicit == out
+    assert explicit.read_text() == default.read_text()
 
 
 def test_the_webhook_list_is_well_formed():
@@ -527,3 +645,135 @@ def test_the_webhook_list_is_well_formed():
     assert {"mpod.kb.io", "vpod.kb.io", "mdeployment.kb.io", "vjob.kb.io"} <= set(expected)
     assert all(expected[n] == "narrowed"
                for n in ("mpod.kb.io", "vpod.kb.io", "mdeployment.kb.io", "vstatefulset.kb.io"))
+
+
+# -- K-10: the postgres admission mode's policy and Role variants ------------------
+
+
+def _validations(docs: list[dict]) -> list[dict]:
+    return _one(docs, "ValidatingAdmissionPolicy", rules.JOB_POLICY)["spec"]["validations"]
+
+
+#: The postgres variant's own rules, each in the place of a Kueue rule (K-10
+#: review): Kueue rule id -> the postgres rule id that replaces it.
+POSTGRES_REPLACEMENTS = {"kueue-keys": "no-kueue-keys", "suspended": "not-suspended"}
+
+
+def test_the_postgres_policy_is_the_kueue_policy_without_its_kueue_rules():
+    """Plan D4: the same three policies and bindings; the Job policy differs
+    only in its validations: the four Kueue rules go, [no-kueue-keys] takes
+    [kueue-keys]' place and [not-suspended] [suspended]'s, every other rule
+    ([no-owner], [single-pod] and the shape rules included) stays, in order,
+    with the same id and expression (its message may be worded for the
+    mode, K-10 review)."""
+    kueue, postgres = _policies("kueue"), _policies("postgres")
+    assert [(d["kind"], d["metadata"]["name"]) for d in postgres] == [
+        (d["kind"], d["metadata"]["name"]) for d in kueue]
+    for want, got in zip(kueue, postgres, strict=True):
+        if (want["kind"], want["metadata"]["name"]) != (
+                "ValidatingAdmissionPolicy", rules.JOB_POLICY):
+            assert got == want, got["metadata"]["name"]
+            continue
+        assert {k: v for k, v in got["spec"].items() if k != "validations"} == {
+            k: v for k, v in want["spec"].items() if k != "validations"}
+        assert {k: v for k, v in got.items() if k != "spec"} == {
+            k: v for k, v in want.items() if k != "spec"}
+        expected, replaced = [], set()
+        for validation in want["spec"]["validations"]:
+            rule_id = rules.rule_id_of(validation["message"])
+            if rule_id in POSTGRES_REPLACEMENTS:
+                expected.append(POSTGRES_REPLACEMENTS[rule_id])
+                replaced.add(rule_id)
+            elif rule_id not in KUEUE_ONLY_RULE_IDS:
+                expected.append(validation)
+        assert replaced == set(POSTGRES_REPLACEMENTS)
+        got_validations = got["spec"]["validations"]
+        assert len(got_validations) == len(expected)
+        for have, wanted in zip(got_validations, expected, strict=True):
+            if isinstance(wanted, str):
+                assert rules.rule_id_of(have["message"]) == wanted
+                assert have["reason"] == "Invalid"
+            else:
+                assert rules.rule_id_of(have["message"]) == rules.rule_id_of(wanted["message"])
+                assert have["expression"] == wanted["expression"], wanted["message"]
+                assert {k: v for k, v in have.items() if k != "message"} == {
+                    k: v for k, v in wanted.items() if k != "message"}
+    ids = {rules.rule_id_of(v["message"]) for v in _validations(postgres)}
+    assert ids.isdisjoint(KUEUE_ONLY_RULE_IDS)
+    assert {"no-owner", "run-labels", "service-account", "deadlines", "single-pod"} <= ids
+    # K-10 review: the postgres [no-owner] does not speak of Kueue.
+    [no_owner] = [v["message"] for v in _validations(postgres)
+                  if rules.rule_id_of(v["message"]) == "no-owner"]
+    assert "Kueue" not in no_owner
+
+
+def test_the_postgres_policy_and_the_rule_table_agree():
+    """Every rule id in the postgres file has postgres among its modes in
+    _admission_rules, and every rule there with postgres is in the file."""
+    in_file = {rules.rule_id_of(v["message"])
+               for name in rules.POLICIES
+               for v in _one(_policies("postgres"), "ValidatingAdmissionPolicy", name)[
+                   "spec"]["validations"]}
+    assert in_file == rules.rule_ids_for("postgres")
+    assert {i for r in rules.JOB_RULES if "postgres" in r.modes for i in r.rule_ids} == {
+        i for i in in_file if i in {j for r in rules.JOB_RULES for j in r.rule_ids}}
+    assert {r.rule_id for r in rules.JOB_RULES if r.modes == ("kueue",)} == set(
+        KUEUE_ONLY_RULE_IDS)
+    assert {r.rule_id for r in rules.JOB_RULES if r.modes == ("postgres",)} == set(
+        POSTGRES_REPLACEMENTS.values())
+
+
+def test_the_no_kueue_keys_rule_is_the_twins():
+    """[no-kueue-keys]' key pattern is the pure twin's, with no allowlist,
+    over the Job's and its pod template's labels and annotations."""
+    [cel] = [v["expression"] for v in _validations(_policies("postgres"))
+             if rules.rule_id_of(v["message"]) == "no-kueue-keys"]
+    patterns = re.findall(r"matches\('([^']*)'\)", cel)
+    assert set(patterns) == {KUEUE_KEY.pattern.replace("\\", "\\\\")}
+    assert len(patterns) == 4
+    for field in ("object.metadata.labels", "object.metadata.annotations",
+                  "object.spec.template.metadata.labels",
+                  "object.spec.template.metadata.annotations"):
+        assert f"{field}.all(k," in cel, field
+    assert " in [" not in cel
+    built = _built_job("postgres")
+    assert vap_job_violations(built, "postgres") == []
+    assert "kueue.x-k8s.io" not in json.dumps(built)
+
+
+def test_the_postgres_role_is_the_role_without_its_kueue_grants():
+    """Scope change to D6: in postgres mode the pipeline's Role carries no
+    Kueue grant (the necessity test runs in both modes); everything else,
+    the name and namespace included, is the Role's."""
+    kueue = _one(_load(K8S / "pipeline-role.yaml"), "Role")
+    postgres = _one(_load(POSTGRES_ADMISSION / "pipeline-role.yaml"), "Role")
+    assert {k: v for k, v in postgres.items() if k != "rules"} == {
+        k: v for k, v in kueue.items() if k != "rules"}
+    kueue_rules = [r for r in kueue["rules"]
+                   if any(group == "kueue.x-k8s.io" for group in r["apiGroups"])]
+    assert kueue_rules and all(r["apiGroups"] == ["kueue.x-k8s.io"] for r in kueue_rules)
+    assert postgres["rules"] == [r for r in kueue["rules"] if r not in kueue_rules]
+
+
+@pytest.mark.parametrize("mode", rules.MODES)
+def test_the_single_pod_rule_is_the_executors_job_shape(mode):
+    """K-10 review: [single-pod] (both modes) requires exactly the three
+    fields build_job sets, each present, at build_job's values."""
+    [cel] = [v["expression"] for v in _validations(_policies(mode))
+             if rules.rule_id_of(v["message"]) == "single-pod"]
+    built = _built_job(mode)["spec"]
+    for field, value in (("parallelism", 1), ("completions", 1), ("backoffLimit", 0)):
+        assert f"has(object.spec.{field}) && object.spec.{field} == {value}" in cel, field
+        assert built[field] == value, field
+    assert sorted(re.findall(r"object\.spec\.(\w+) ==", cel)) == sorted(
+        ["parallelism", "completions", "backoffLimit"])
+
+
+def test_the_not_suspended_rule_admits_what_the_executor_builds():
+    """K-10 review: [not-suspended] (postgres only) refuses spec.suspend true
+    and admits a Job with no suspend field, as build_job makes it."""
+    [cel] = [v["expression"] for v in _validations(_policies("postgres"))
+             if rules.rule_id_of(v["message"]) == "not-suspended"]
+    assert "!has(object.spec.suspend) || object.spec.suspend == false" in cel
+    assert "suspend" not in _built_job("postgres")["spec"]
+    assert "not-suspended" not in rules.rule_ids_for("kueue")

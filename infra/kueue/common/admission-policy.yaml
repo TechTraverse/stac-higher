@@ -6,7 +6,8 @@
 # run Job exactly as the executor builds it (Kueue's queue, a known priority,
 # run labels tied to its name, the run ServiceAccount without a token,
 # emptyDir volumes only, its environment only from its own Secret, no
-# placement or host settings of its own, requests equal to limits, deadlines),
+# placement or host settings of its own, requests equal to limits, deadlines,
+# one pod run once),
 # the pipeline may change a pod only by lowering its activeDeadlineSeconds
 # (the executor's cancel), and a Secret must be of a type the executor makes.
 #
@@ -20,7 +21,11 @@
 # Deployment-independent except two names: the runs namespace (every
 # binding) and the pipeline ServiceAccount (the pod-update match
 # condition). R-8 renders this from the chart with those parameterised and a
-# drift test against this file — edit both.
+# drift test against this file — edit both. The names here are the legacy
+# release's (namespace stac-higher); for a release in another namespace the
+# chart also substitutes the policy and binding names (<namespace>-runs-...)
+# and the [priority-class] rule's two classes (<namespace>-runs-interactive,
+# <namespace>-runs-triggered), R-12.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -230,6 +235,15 @@ spec:
          has(variables.pod.terminationGracePeriodSeconds) &&
          variables.pod.terminationGracePeriodSeconds <= 30)
       message: "[deadlines] A run Job and its pods must carry activeDeadlineSeconds within the platform's maximum, and a termination grace of at most 30 s."
+      reason: Invalid
+    # One run is one pod, run once: what the executor builds, and what bounds
+    # what one Job can ask of the cluster (no parallel pods, no retries).
+    - expression: >-
+        !variables.create ||
+        (has(object.spec.parallelism) && object.spec.parallelism == 1 &&
+         has(object.spec.completions) && object.spec.completions == 1 &&
+         has(object.spec.backoffLimit) && object.spec.backoffLimit == 0)
+      message: "[single-pod] A run Job must run one pod, once: parallelism 1, completions 1, backoffLimit 0."
       reason: Invalid
     # Kueue's mutating job webhook runs before every validating policy and
     # suspends a queue-labelled Job, so every Job the executor builds arrives

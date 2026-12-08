@@ -6,6 +6,18 @@ issue #14. The runs namespace's own objects (namespace, run ServiceAccount,
 the pipeline's Role and binding, the default-deny NetworkPolicy) are K-5's,
 in `infra/kubernetes/`.
 
+**Only for the `kueue` admission mode.** With
+`PROCESS_K8S_ADMISSION=postgres` (K-10; the chart's `processRuns.admission`)
+the pipeline's claim admits runs against each profile's
+`backend.kubernetes.capacity`, and the cluster needs nothing from this
+directory: no Kueue install, no `common/` or `kind/` objects. Its admission
+policy and the pipeline's Role are replaced by the variants in
+`infra/kubernetes/postgres-admission/` (the same policies without
+`[queue-label]`, `[priority-class]`, `[kueue-keys]` and `[suspended]`, plus
+`[no-kueue-keys]` and `[not-suspended]`; the Role without its Kueue grant). See
+`infra/kubernetes/README.md`, "Postgres admission mode", and spec §7.5.
+`scripts/kind-up.sh <out-dir> postgres` is that setup on kind.
+
 | Path | What |
 |---|---|
 | `kueue.env` | The Kueue release (`KUEUE_VERSION`) and the sha256 of its `manifests.yaml`: the one pin. |
@@ -29,9 +41,13 @@ capacity.
 
 1. Kueue: `manifests.yaml` for `KUEUE_VERSION`, checked against
    `KUEUE_MANIFESTS_SHA256`, passed through `scripts/kueue-narrow-webhooks.py`
-   (every Kueue webhook then matches only the runs namespace; it refuses a
+   (every Kueue webhook then matches only the runs namespaces; it refuses a
    release whose webhooks differ from `webhooks.txt`), and applied with
-   `kubectl apply --server-side`.
+   `kubectl apply --server-side`. Kueue is one per cluster: give
+   `--namespace` once per kueue-mode stac-higher release, its runs namespace
+   (`<release namespace>-runs` by default; `stac-higher-runs`, the default
+   when none is given, for the release in namespace `stac-higher`). Adding a
+   release means running this step again with every runs namespace (R-12).
 2. Its configuration: ConfigMap `kueue-manager-config` in `kueue-system`,
    key `controller_manager_config.yaml` = `config/production.yaml`, then
    `kubectl -n kueue-system rollout restart deploy/kueue-controller-manager`.
@@ -62,7 +78,8 @@ requests equal to limits for cpu and memory; only memory-backed, sized
 `emptyDir` volumes; no probes or lifecycle hooks (a kubelet request from the
 node escapes NetworkPolicy); `activeDeadlineSeconds` on the Job (≤ 87 000 s)
 and its pods (≤ 86 400 s, the platform's maximum timeout) and a termination
-grace ≤ 30 s; no owner reference, and suspended on arrival (Kueue's mutating
+grace ≤ 30 s; one pod run once (`parallelism` 1, `completions` 1,
+`backoffLimit` 0: `[single-pod]`); no owner reference, and suspended on arrival (Kueue's mutating
 webhook, which runs first, suspends every queue-labelled Job except one whose
 controller owner is a Job Kueue manages; such a Job would escape the quota);
 no label or annotation in Kueue's domains but the Job's queue-name and
@@ -90,7 +107,13 @@ intent (`docs/ISSUES.md` I-184).
 
 Helm cannot read files outside the chart, so R-8 renders: `common/` as
 templates with only the namespace and the two identities parameterised, and
-a drift test that the default render equals these files object for object;
+a drift test that the default render equals these files object for object.
+`common/` carries the names of the release in namespace `stac-higher`; for a
+release in any other namespace the chart substitutes its own (R-12): the
+policy and binding names (`<namespace>-runs-…`), the priority classes and
+the `[priority-class]` rule's list (`<namespace>-runs-interactive`,
+`<namespace>-runs-triggered`) and the LocalQueue's ClusterQueue
+(`<namespace>-runs-process-runs`), with a drift test that maps them back;
 ResourceFlavors and the ClusterQueue from values (quota = NodePool limits),
 with a drift test that kind-equivalent values reproduce `kind/`. Kueue
 itself is a cluster prerequisite pinned by `kueue.env` and
@@ -106,7 +129,7 @@ As released, Kueue's framework webhooks (pods, Deployments, StatefulSets,
 Jobs and more; failurePolicy `Fail`) match every namespace but
 `kube-system` and `kueue-system`, even for disabled integrations, so a Kueue
 outage would stop pod, Deployment and StatefulSet creation cluster-wide.
-Step 1 narrows them to the runs namespace (`docs/ISSUES.md` I-186);
+Step 1 narrows them to the runs namespaces (`docs/ISSUES.md` I-186);
 `webhooks.txt` lists each webhook and its treatment, and a bump that changes
 the list fails `scripts/check-kueue.sh` until it is reviewed.
 

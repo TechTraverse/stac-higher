@@ -5,7 +5,8 @@
  * the claims-mapping layer — this module never reads tokens or cookies.
  *
  * §7 capability table, as it applies to today's Astro API surface:
- *   - Reads stay open (anonymous catalog/extension reads keep working;
+ *   - Reads stay open (anonymous built-in catalog/extension reads keep working; `/api/proxy` and
+ *     the preview/resolve-schema utilities require a login in-route;
  *     DEFAULT_PUBLIC stays true this phase — visibility is additive later).
  *   - Mutations require operator | admin.
  *   - Audit log viewing: operator (own groups) | admin (all) — enforced in
@@ -177,9 +178,9 @@ const SUB_ACTION_ROUTES: {
 
 /**
  * Match a request against the gated mutation table. Returns null for
- * everything that stays open (all reads, and the read-shaped POST utilities
- * `preview` / `resolve-schema`, which persist no user data beyond a TTL
- * cache).
+ * everything that stays open at the guard (all reads, and the read-shaped POST
+ * utilities `preview` / `resolve-schema`, which persist no user data beyond a
+ * TTL cache; those two require a login in-route, any role, #212).
  *
  * Today's gated surface is the extensions CRUD and the connections CRUD
  * (Phase 2); Phase 2+ adds associations and collection settings here.

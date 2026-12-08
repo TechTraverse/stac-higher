@@ -41,8 +41,11 @@ __all__ = [
     "DELIVERIES",
     "DELIVERY_BYTES",
     "DELIVERY_SECONDS",
+    "DISPATCH_DROPPED_PARTS",
     "FINALIZE_BYTES",
     "FINALIZE_ITEMS",
+    "GC_FAILURES",
+    "GC_MARKS_SUPERSEDED",
     "INGEST_BYTES",
     "INGEST_EVENTS",
     "INGEST_FETCH_TRANSFERS",
@@ -82,6 +85,20 @@ JOBS_IN_FLIGHT = Gauge(
     registry=REGISTRY,
 )
 
+DISPATCH_DROPPED_PARTS = Counter(
+    "pipeline_dispatch_dropped_parts_total",
+    "Parts of an outbox event the dispatcher gave up on (#220): the event "
+    "drained without them. Counts cube appends skipped because the sink lookup "
+    "hit an unusable column/object/privilege (reason=permanent; per affected "
+    "insert event, not counted when the cube tables are simply absent) and "
+    "parts still failing after the retry budget (reason=final_handling). "
+    "Dropped cube appends are not captured durably yet (#252).",
+    # part: process_runs | deliveries | cube_appends
+    # reason: permanent (schema/object missing, skipped at once) |
+    #         final_handling (still failing after the retry budget)
+    ["part", "reason"],
+    registry=REGISTRY,
+)
 INGEST_EVENTS = Counter(
     "pipeline_ingest_events_total",
     "Ingest stage events (files settled by DISCOVER, items itemized, terminal failures)",
@@ -190,6 +207,23 @@ ALERTS = Counter(
     "pipeline_alerts_total",
     "Alert lifecycle events, written by the flow monitor and the image alert writer",
     ["event"],  # raised | auto_resolved
+    registry=REGISTRY,
+)
+
+GC_FAILURES = Counter(
+    "pipeline_gc_failures_total",
+    "Retention/GC steps that failed (#223): list_expired (expiry query "
+    "errored), delete_item (catalog delete errored), remark (post-delete "
+    "re-mark errored), collect (storage delete "
+    "or catalog-existence check errored)",
+    ["stage"],
+    registry=REGISTRY,
+)
+GC_MARKS_SUPERSEDED = Counter(
+    "pipeline_gc_marks_superseded_total",
+    "Due asset_gc marks closed WITHOUT deleting bytes because their catalog "
+    "item exists again (a re-created id, a failed catalog delete). Expected "
+    "and benign; not a failure (#223)",
     registry=REGISTRY,
 )
 

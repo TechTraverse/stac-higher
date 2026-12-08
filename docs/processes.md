@@ -47,13 +47,21 @@ silent no-op.
 
 ### Running on Kubernetes
 
-A deployment on a cluster runs each run as a Kubernetes Job admitted by
-Kueue (`PROCESS_EXECUTOR=kubernetes`). What changes for your code:
+A deployment on a cluster runs each run as a Kubernetes Job
+(`PROCESS_EXECUTOR=kubernetes`), admitted by Kueue or, in a deployment
+without Kueue (`PROCESS_K8S_ADMISSION=postgres`), by the platform itself
+against each hardware profile's limit, as on Docker. What changes for your
+code:
 
-- ***Waiting for capacity*** means the deployment's quota is full **or** a
-  node is being started for your run (minutes for a GPU node). The tooltip
-  carries the cluster's own words.
-- **Preemption.** A test run (*interactive*) may preempt a triggered run when
+- ***Waiting for capacity*** means the deployment's quota (or, without
+  Kueue, the profile's limit) is full **or** a node is being started for
+  your run (minutes for a GPU node). The tooltip carries the cluster's own
+  words. Without Kueue the wait for a node is bounded: a run whose pod has
+  not started five minutes after it was submitted goes back to the queue,
+  spends no attempt, and is submitted again (a slow GPU node usually takes
+  it on that second try).
+- **Preemption** (with Kueue only; without it there is none and test runs
+  wait their turn). A test run (*interactive*) may preempt a triggered run when
   the quota is full. The preempted run goes back to waiting, spends no
   attempt, and later **restarts from the beginning** in a fresh pod; output
   it printed before the preemption is not kept. A run whose node fails or is
@@ -749,11 +757,14 @@ any other profile is treated like any other run on that profile. When a run
 finishes, the oldest run waiting for its slot is started straight away, not
 at the next tick. A claimed run shows *Starting* until the executor reports
 it running, then the `running` badge alone, then its verdict. The queue
-position the spec puts in the tooltip is not shown yet. On a cluster the
-per-profile host limits do not apply: the wait is Kueue holding the run for
-quota (or a node starting), the run is already `running` with *Waiting for
-capacity*, and it then shows *Starting* while its pod pulls the image.
-Its duration includes that wait.
+position the spec puts in the tooltip is not shown yet. On a cluster with
+Kueue the per-profile host limits do not apply: the wait is Kueue holding
+the run for quota (or a node starting), the run is already `running` with
+*Waiting for capacity*, and it then shows *Starting* while its pod pulls the
+image. Its duration includes that wait. On a cluster without Kueue each
+profile's limit for the whole cluster (`backend.kubernetes.capacity`)
+applies exactly as described above for Docker, and a run past it waits
+`queued`.
 
 ## Cancelling a run
 

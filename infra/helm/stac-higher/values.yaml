@@ -110,19 +110,28 @@ demoDestination:
   credentialsSecretArn: "" # R-5 (when on): consumed by R-10
 
 # The process-runs plane (R-8): the runs namespace and its objects, Kueue's objects, the runs NodeClass and
-# NodePools. One release per cluster: these names are fixed (README "Process runs").
+# NodePools. Names outside the release namespace derive from it (README "Several releases in one cluster").
 processRuns:
-  namespace: stac-higher-runs # K-5: -> PROCESS_K8S_NAMESPACE (pipeline); must differ from the release namespace
+  namespace: "" # "" -> <release namespace>-runs (stac-higher-runs in namespace stac-higher); K-5: -> PROCESS_K8S_NAMESPACE (pipeline); must differ from the release namespace; ending in -runs, must be <release namespace>-runs or stac-higher-runs
   createNamespace: true # render the Namespace (Pod Security restricted); false: the cluster team creates it with those labels
   networkMax: isolated # -> PROCESS_NETWORK_MAX (shared ConfigMap: app + pipeline)
   credentialGraceSeconds: 300 # -> PROCESS_CREDENTIAL_GRACE_SECONDS (shared ConfigMap: app + pipeline)
   extractMaxRunning: 4 # K-4: integer >= 1 -> PROCESS_EXTRACT_MAX_RUNNING (pipeline): exempt extractor runs admitted at once
+  admission: kueue # kueue | postgres -> PROCESS_K8S_ADMISSION (pipeline); postgres: no Kueue objects, capacity from the family quota (README "Process runs")
   clusterObjects: true # cluster-scoped objects: WorkloadPriorityClasses, admission policies, ResourceFlavors, ClusterQueue, NodeClass/NodePools
   defaultFamily: cpu-default # family of every CPU profile not in profileFamilies, and of image scans
   profileFamilies: {} # hardware-profile id -> family name; required for every GPU profile
   # One family = one ResourceFlavor, its ClusterQueue quota, one NodePool and the backend.kubernetes block of every
   # profile mapped to it (derived; README "Process runs"). Keys left out of a new family default to cpu-default's
   # shape except quota and nodePool.requirements, which it must state. Turn a family off with enabled: false.
+  # admission: postgres only: a family may also state capacity (integer >= 1), how many runs of each of its
+  # profiles the pipeline admits at once; left out, it is derived from quota (README "Process runs"). In kueue mode
+  # capacity is refused (Kueue's quota admits runs, so it would be ignored).
+  # A family on a node pool the chart does not own states placement: {nodeSelector: {label: value},
+  # tolerations: [{key, operator: Equal|Exists, value?, effect}]}, used verbatim instead of the derived label and
+  # taint; never beside dedicatedNodes, extraTaints or nodePool (so not on cpu-default: add a family, point
+  # defaultFamily at it, set cpu-default.enabled: false), and only with nodes.enabled: false; in postgres mode it
+  # states capacity (README "Process runs").
   families:
     cpu-default:
       enabled: true
@@ -152,7 +161,7 @@ processRuns:
     terminationGracePeriodHours: 25 # >= 25 (24 h maximum run + Job slack); expireAfterHours + this <= 504
     nodeClass:
       create: true # false: the NodePools use nodeClass.name, which then owns podPidsLimit and networkPolicy
-      name: stac-higher-runs
+      name: "" # "" -> <release namespace>-runs (stac-higher-runs in namespace stac-higher)
       role: "" # REQUIRED with create: IAM role name of the runs nodes (needs an EKS access entry)
       subnetSelectorTerms: [] # REQUIRED with create
       securityGroupSelectorTerms: [] # REQUIRED with create

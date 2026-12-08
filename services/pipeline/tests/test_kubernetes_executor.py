@@ -11,6 +11,7 @@ import pytest
 
 from _fake_kube import FakeKube
 from _kube_executor_fixtures import DIGEST, NAME, NOW, RUN, SCAN, spec
+from pipeline.process import kubernetes_executor as kx
 from pipeline.process.executor import (
     ExecutorUnavailable,
     HardwareUnavailable,
@@ -411,6 +412,31 @@ def test_a_passed_isolation_check_is_cached_briefly(executor, fake):
         executor.submit(spec())
 
 
+def _rename_policy(fake, old, new):
+    """Serve the fake's default-deny policy under another name."""
+    policies = fake.objects("networking.k8s.io", "networkpolicies")
+    policy = policies.pop(old)
+    policy["metadata"]["name"] = new
+    policies[new] = policy
+
+
+def test_require_isolation_reads_the_configured_policy(executor, fake):
+    """R-12: the executor reads the policy it was configured with, and only it."""
+    _rename_policy(fake, "stac-higher-runs-default-deny", "other-deny")
+    executor.default_deny_policy = "other-deny"
+    executor.require_isolation()
+    executor.default_deny_policy = "stac-higher-runs-default-deny"
+    with pytest.raises(ExecutorUnavailable, match="stac-higher-runs-default-deny"):
+        executor.require_isolation()
+    # The reverse: only the default name is served.
+    reset_isolation_cache()
+    _rename_policy(fake, "other-deny", "stac-higher-runs-default-deny")
+    executor.require_isolation()
+    executor.default_deny_policy = "other-deny"
+    with pytest.raises(ExecutorUnavailable, match="'other-deny'"):
+        executor.require_isolation()
+
+
 @pytest.mark.parametrize(
     ("level", "hosts", "why"),
     [
@@ -450,7 +476,62 @@ def test_from_settings_reads_the_k8s_settings(tmp_path):
     assert dict(ex.registry_mirrors) == {"ghcr.io": "m.test/g"}
     assert ex.name == "kubernetes"
     assert ex.submitted_phase == "pending_capacity"
-    assert ex.enforces_local_capacity is False
+    assert ex.admission == "kueue"
+    assert ex.claim_capacities(_one_slot_profiles()) is None
+
+
+def test_from_settings_carries_the_names(tmp_path):
+    """R-12: the priority classes and the default-deny policy come from Settings."""
+    from pipeline.config import Settings
+
+    settings = Settings.from_env(env={
+        "PROCESS_EXECUTOR": "kubernetes",
+        "PROCESS_K8S_API_URL": "http://127.0.0.1:1",
+        "PROCESS_K8S_TOKEN_FILE": str(tmp_path / "t"),
+        "PROCESS_K8S_PRIORITY_CLASSES":
+            '{"interactive":"x-runs-interactive","triggered":"x-runs-triggered"}',
+        "PROCESS_K8S_DEFAULT_DENY_POLICY": "other-deny",
+    })
+    ex = KubernetesExecutor.from_settings(settings)
+    assert dict(ex.priority_classes) == {
+        "interactive": "x-runs-interactive", "triggered": "x-runs-triggered",
+    }
+    assert ex.default_deny_policy == "other-deny"
+    defaults = KubernetesExecutor.from_settings(Settings.from_env(env={
+        "PROCESS_EXECUTOR": "kubernetes", "PROCESS_K8S_API_URL": "http://127.0.0.1:1",
+    }))
+    assert dict(defaults.priority_classes) == {"interactive": "interactive",
+                                               "triggered": "triggered"}
+    assert defaults.default_deny_policy == "stac-higher-runs-default-deny"
+
+
+def _one_slot_profiles():
+    from pipeline.process.hardware import parse_hardware_profiles
+
+    return parse_hardware_profiles({"version": 1, "profiles": [{
+        "id": "standard", "label": "S", "description": "", "tier": "cpu",
+        "accelerator": None, "cpu": {"min": 1, "max": 1, "default": 1},
+        "memory_mb": {"min": 128, "max": 512, "default": 512}, "gpu_count": None,
+        "max_queue_wait_seconds": 60, "image": None,
+        "backend": {"kubernetes": {"capacity": 1}, "docker": {"capacity": 5}},
+    }]})
+
+
+def test_from_settings_reads_the_admission_mode(tmp_path):
+    from pipeline.config import Settings
+
+    settings = Settings.from_env(env={
+        "PROCESS_EXECUTOR": "kubernetes",
+        "PROCESS_K8S_API_URL": "http://127.0.0.1:1",
+        "PROCESS_K8S_TOKEN_FILE": str(tmp_path / "t"),
+        "PROCESS_K8S_ADMISSION": "postgres",
+        "PROCESS_K8S_SCAN_PLACEMENT": '{"node_selector": {"f": "cpu-default"}}',
+    })
+    ex = KubernetesExecutor.from_settings(settings)
+    assert ex.admission == "postgres"
+    assert dict(ex.scan_placement.node_selector) == {"f": "cpu-default"}
+    # K-10 (plan D2): postgres mode admits against backend.kubernetes.capacity, never docker's.
+    assert ex.claim_capacities(_one_slot_profiles()) == {"standard": 1}
 
 
 
@@ -561,3 +642,85 @@ def test_an_admission_webhook_denial_is_a_dead_run(executor, fake):
     with pytest.raises(ExecutorUnavailable) as err:
         executor.submit(spec())
     assert not isinstance(err.value, RunRejected)
+
+
+# -- K-10: postgres admission mode ----------------------------------------------
+
+
+def _kueue_requests(fake):
+    return [c.path for c in fake.calls if c.path.startswith("/apis/kueue.x-k8s.io/")]
+
+
+def test_postgres_mode_submits_a_plain_job_and_reads_no_workload(pg_executor, fake):
+    pg_executor.submit(spec(priority="interactive"))
+    job = fake.objects(*JOBS)[NAME]
+    assert not [k for k in job["metadata"]["labels"] if k.split("/")[0] == "kueue.x-k8s.io"]
+    assert "suspend" not in job["spec"]
+    assert pg_executor.status(HANDLE).phase == "starting"
+    fake.set_job_status(NAME, active=1, ready=1)
+    fake.add_pod(NAME, phase="Running", start_time=NOW, state={"running": {}})
+    assert pg_executor.status(HANDLE).phase == "running"
+    fake.set_job_status(NAME, active=0, conditions=[{"type": "Complete", "status": "True"}])
+    state = pg_executor.status(HANDLE)
+    assert (state.phase, state.exit.exit_code) == ("exited", 0)
+    assert _kueue_requests(fake) == []
+
+
+def test_postgres_mode_never_reads_a_workload_even_with_kueue_installed(pg_executor, fake):
+    """The mode, not a 404, keeps the executor off Kueue's API: a Job
+    suspended after its create (by a Kueue managing queue-less Jobs, or by
+    hand) is read without a Workload read, and (K-10 review) is a dead run
+    naming the likely cause, since nothing in this mode unsuspends it."""
+    fake.kueue = True
+    pg_executor.submit(spec())
+    fake.set_job_status(NAME, suspend=True)
+    fake.calls.clear()
+    state = pg_executor.status(HANDLE)
+    assert [(c.verb, c.resource) for c in fake.calls] == [("get", "jobs")]
+    assert _kueue_requests(fake) == []
+    assert state.phase == "exited" and state.exit.exit_code == -1, state
+    assert state.exit.error == kx.SUSPENDED_ERROR
+    assert "manageJobsWithoutQueueName: true" in state.exit.error
+    assert "suspended by something other than the pipeline" in state.exit.error
+
+
+def test_the_submitted_phase_follows_the_admission_mode(executor, pg_executor):
+    """K-10 review: with Kueue a just-submitted Job waits for its quota; with
+    Postgres the claim admitted it, so it is starting (instance-level)."""
+    assert executor.submitted_phase == "pending_capacity"
+    assert pg_executor.submitted_phase == "starting"
+    assert KubernetesExecutor(api=executor.api, admission="postgres").submitted_phase == "starting"
+    assert KubernetesExecutor(api=executor.api).submitted_phase == "pending_capacity"
+
+
+def test_postgres_mode_discards_a_lost_job_before_its_requeue(pg_executor, fake):
+    """K-10 review: discard_lost deletes the Job (foreground) in postgres
+    mode, tolerates one already gone, and raises on an outage."""
+    pg_executor.submit(spec())
+    fake.calls.clear()
+    pg_executor.discard_lost(HANDLE)
+    assert [(c.method, c.resource) for c in fake.calls] == [("DELETE", "jobs")]
+    fake.finish_deletes()
+    assert NAME not in fake.objects(*JOBS)
+    pg_executor.discard_lost(HANDLE)  # 404: already gone
+    fake.fail_next("DELETE", "jobs", 503)
+    with pytest.raises(ExecutorUnavailable):
+        pg_executor.discard_lost(HANDLE)
+
+
+def test_kueue_mode_discards_nothing(executor, fake):
+    executor.submit(spec())
+    fake.calls.clear()
+    executor.discard_lost(HANDLE)
+    assert fake.calls == []
+
+
+def test_postgres_mode_places_a_scan(pg_executor, fake):
+    from _kube_executor_fixtures import SCAN_PLACEMENT
+
+    scan_name = f"stac-scan-{SCAN}-a1b2c3"
+    pg_executor.submit(spec(kind="image_scan", run_id=SCAN, process_id="img-1", profile=None,
+                            image="stac-higher-image-scanner:local"))
+    pod = fake.objects(*JOBS)[scan_name]["spec"]["template"]["spec"]
+    assert pod["nodeSelector"] == SCAN_PLACEMENT["node_selector"]
+    assert pod["tolerations"] == SCAN_PLACEMENT["tolerations"]

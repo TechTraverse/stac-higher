@@ -5,6 +5,7 @@ import { CollectionCard } from "@stac-higher/shared";
 import { LoadingState } from "@stac-higher/shared";
 import { EmptyState } from "@stac-higher/shared";
 import { ErrorState } from "@stac-higher/shared";
+import { loginHint } from "@/lib/stac-api/login-required";
 import { Input } from "@stac-higher/shared";
 import { Layers, Search } from "lucide-react";
 import { browseCollectionPath, browseTarget } from "@/lib/browse/paths";
@@ -50,6 +51,7 @@ function BrowseCollectionsInner({ catalogId, src }: BrowseRouteProps) {
         <p className="mt-1 text-sm text-muted-foreground">
           {collections.length} collection{collections.length !== 1 ? "s" : ""} in
           this catalog
+          {data?.truncated && " (list may be incomplete: paging stopped early)"}
         </p>
       </div>
 
@@ -72,6 +74,7 @@ function BrowseCollectionsInner({ catalogId, src }: BrowseRouteProps) {
           message={
             error instanceof Error ? error.message : "Failed to load collections"
           }
+          hint={loginHint(error)}
           onRetry={() => refetch()}
         />
       ) : filtered.length === 0 && search ? (

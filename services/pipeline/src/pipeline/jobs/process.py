@@ -47,7 +47,6 @@ from pipeline.process.factory import build_executor
 from pipeline.process.hardware import (
     HardwareProfileError,
     HardwareProfileSet,
-    docker_capacities,
     load_hardware_profiles,
 )
 from pipeline.process.ledger import CANCEL_CHANNEL
@@ -83,11 +82,10 @@ def _executor_or_none(settings: Settings, job: str) -> Executor | None:
 def _claim_admission(executor: Executor, profiles: HardwareProfileSet | None) -> dict[str, Any]:
     """The claim's admission arguments for this executor (K-5 A4/A5): the
     backend it stamps (``record_submission`` matches on it), and the
-    profiles' local capacities only where the backend has no scheduler of
-    its own (``enforces_local_capacity``; Kueue owns them on Kubernetes)."""
-    local = profiles is not None and executor.enforces_local_capacity
+    per-profile capacities the executor names (K-10 plan D2:
+    ``claim_capacities``; None where Kueue owns admission)."""
     return {
-        "capacities": docker_capacities(profiles) if local and profiles else None,
+        "capacities": executor.claim_capacities(profiles) if profiles is not None else None,
         "backend": executor.name,
     }
 

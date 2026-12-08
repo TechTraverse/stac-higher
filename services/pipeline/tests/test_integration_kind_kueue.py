@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import dataclasses
 import datetime as dt
 import json
 import socket
@@ -28,36 +27,41 @@ import pytest
 
 import _admission_rules as rules
 import _kind
-from _kind import NAMESPACE, code_spec, kget, kubectl, observe, printing
+from _kind import (
+    DRY_RUN_JOBS,
+    NAMESPACE,
+    PLACEMENT_POLICY,
+    PLACEMENT_RULE,
+    PODS,
+    code_spec,
+    kget,
+    kubectl,
+    observe,
+    printing,
+)
 from _process_fake import FakeProcessRepo
 from pipeline.process import kubernetes_executor as kx
-from pipeline.process import kubernetes_manifests as km
 from pipeline.process.executor import (
     ExecutorUnavailable,
     ExitStatus,
-    RegistryAuth,
     RunHandle,
     RunRejected,
     RunState,
 )
 from pipeline.process.kube_api import KubeApiError
+from pipeline.process.kubernetes_manifests import KUEUE_API_VERSION
 from pipeline.process.reconcile import Reconciler
 
 pytestmark = _kind.skip_unless_kind
 _kind.require()  # at import: a half-configured CI run fails, never skips
+# K-10: this module is Kueue's; the postgres leg never collects it.
+if _kind.ENABLED and _kind.ADMISSION != "kueue":
+    raise RuntimeError(
+        f"test_integration_kind_kueue.py needs a cluster in kueue admission mode, not "
+        f"{_kind.ADMISSION!r} (scripts/kind-up.sh <out> kueue)"
+    )
 
-JOBS = f"/apis/batch/v1/namespaces/{NAMESPACE}/jobs"
-#: A server-side dry run: admission (policies and webhooks) runs, nothing persists.
-DRY_RUN_JOBS = f"{JOBS}?dryRun=All"
-PODS = f"/api/v1/namespaces/{NAMESPACE}/pods"
-DRY_RUN_SECRETS = f"/api/v1/namespaces/{NAMESPACE}/secrets?dryRun=All"
 NETPOL_NAMESPACE = "k6-netpol-probe"
-#: R-8 (#144, plan addendum A-R3): the Helm chart's own admission policy, which
-#: scripts/kind-up.sh renders with kind-equivalent values (one family, not
-#: dedicated: a process run's placement there is none) and applies. It binds a
-#: run Job's nodeSelector, tolerations and runtimeClassName to one family's.
-PLACEMENT_POLICY = "stac-higher-runs-placement"
-PLACEMENT_RULE = "[placement-profile]"
 
 
 @pytest.fixture(autouse=True)
@@ -66,29 +70,6 @@ def _clean():
     _kind.clean_namespace()
     yield
     _kind.clean_namespace()
-
-
-def _ctx(**overrides) -> km.JobContext:
-    base = dict(namespace=NAMESPACE, default_queue="process-runs",
-                run_service_account="stac-higher-run", registry_mirrors={})
-    return km.JobContext(**{**base, **overrides})
-
-
-def _built_job(spec=None, *, ctx: km.JobContext | None = None, suffix: str = "c0ffee") -> dict:
-    """A Job exactly as the executor builds it (its naming included)."""
-    spec = spec or code_spec("pass")
-    name = km.job_name(spec.kind, spec.run_id, suffix)
-    pull = f"{name}-pull" if spec.registry_auth else None
-    return km.build_job(spec, name=name, ctx=ctx or _ctx(), pull_secret=pull)
-
-
-def _refusal(path: str, body: dict) -> KubeApiError | None:
-    """POST as the pipeline; the API error, or None when admitted."""
-    try:
-        _kind.api().create(path, body)
-    except KubeApiError as err:
-        return err
-    return None
 
 
 class _Store:
@@ -101,7 +82,57 @@ class _Store:
         self.keys.append(kwargs["Key"])
 
 
+# -- Kueue itself (K-10: from test_integration_kind_executor.py, which both legs run)
+
+
+def test_the_cluster_runs_the_pinned_kueue_and_its_kind_config():
+    kueue_pins = _kind.env_file(_kind.REPO / "infra" / "kueue" / "kueue.env")
+    image = kubectl("-n", "kueue-system", "get", "deploy", "kueue-controller-manager", "-o",
+                    "jsonpath={.spec.template.spec.containers[0].image}").stdout
+    assert image.endswith(f":{kueue_pins['KUEUE_VERSION']}"), image
+    live = kget("configmap", "kueue-manager-config", namespace="kueue-system")
+    shipped = (_kind.REPO / "infra" / "kueue" / "config" / "kind.yaml").read_text()
+    assert live["data"]["controller_manager_config.yaml"] == shipped
+
+
+def test_kueue_serves_the_executors_api_version():
+    group = _kind.api().get("/apis/kueue.x-k8s.io")  # discovery, as the pipeline
+    assert group["preferredVersion"]["version"] == KUEUE_API_VERSION
+    assert [v["version"] for v in group["versions"]] == [KUEUE_API_VERSION]
+
+
+def test_a_fresh_submission_reads_waiting_until_kueue_has_its_workload():
+    """K-5 hand-off item 8: Kueue creates the Workload asynchronously; until it
+    does the run reads as waiting, never as lost or exited."""
+    ex = _kind.executor()
+    handle = ex.submit(code_spec("pass"))
+    with _kind.reaping(ex, handle):
+        first = ex.status(handle)
+        had_workload = _kind.workload_of(handle) is not None
+        observe("fresh-submission", first=first, workload_at_first_read=had_workload)
+        assert first.phase in ("pending_capacity", "starting", "running"), first
+        state = _kind.wait_state(ex, handle, {"exited", "lost"})
+        assert state.phase == "exited" and state.exit.ok, state
+
+
 # -- capacity --------------------------------------------------------------------
+
+
+def test_cancel_of_a_queued_run_deletes_it():
+    """A run Kueue holds back (no quota) is cancelled by deleting its Job,
+    which takes its Workload with it."""
+    ex = _kind.executor()
+    a = ex.submit(code_spec(printing(60)))
+    b = ex.submit(code_spec("pass"))
+    with _kind.reaping(ex, a, b):
+        _kind.wait_state(ex, a, {"running"})
+        _kind.wait_state(ex, b, {"pending_capacity"}, timeout=60)
+        ex.cancel(b)
+        _kind.wait_for(lambda: (_kind.job_of(b), _kind.workload_of(b)),
+                       lambda objs: objs == (None, None),
+                       what="the queued run's Job and Workload gone", timeout=60)
+        assert ex.status(b).phase == "lost"
+        assert ex.status(a).phase == "running"  # cancel touched only B
 
 
 def test_a_second_run_waits_for_capacity_then_runs():
@@ -305,7 +336,7 @@ def test_an_unschedulable_run_is_evicted_then_deactivated():
     ex = _kind.executor()
     profile = _kind.profile_with(node_selector={"stac-higher.io/flavor": "nowhere"})
     spec = code_spec("pass", profile=profile)
-    with _placement_policy_relaxed(_built_job(spec)):
+    with _placement_policy_relaxed(_kind.built_job(spec)):
         handle = ex.submit(spec)
     with _kind.reaping(ex, handle):
         seen: list = []
@@ -408,24 +439,12 @@ def test_a_flavors_tolerations_reach_the_admitted_pods():
 # -- admission: Kueue's webhook and the runs namespace's policies ------------------
 
 
-def _placement_refusal(job: dict, *, timeout: float = 30) -> KubeApiError | None:
-    """The dry run's refusal once the placement policy answers (the binding
-    is applied by kind-up.sh just before the tests; give it a moment)."""
-    deadline = time.monotonic() + timeout
-    while True:
-        err = _refusal(DRY_RUN_JOBS, job)
-        refused = err is not None and PLACEMENT_RULE in err.server_message
-        if refused or time.monotonic() > deadline:
-            return err
-        time.sleep(1)
-
-
 def _set_placement_action(action: str, probe: dict, *, refused: bool) -> None:
     kubectl("patch", "validatingadmissionpolicybinding", PLACEMENT_POLICY, "--type=merge",
             "-p", json.dumps({"spec": {"validationActions": [action]}}))
     deadline = time.monotonic() + 60
     while time.monotonic() < deadline:
-        err = _refusal(DRY_RUN_JOBS, probe)
+        err = _kind.refusal(DRY_RUN_JOBS, probe)
         if (err is not None and PLACEMENT_RULE in err.server_message) == refused:
             return
         time.sleep(1)
@@ -442,26 +461,7 @@ def _placement_policy_relaxed(probe: dict):
         _set_placement_action("Deny", probe, refused=True)
 
 
-def _foreign_selector(pod: dict) -> None:
-    pod["nodeSelector"] = {"stac-higher.io/flavor": "nowhere"}
-
-
-def _tolerate_everything(pod: dict) -> None:
-    pod.setdefault("tolerations", []).append({"operator": "Exists"})
-
-
-def _duplicated_toleration(pod: dict) -> None:
-    runs = {"key": "stac-higher.io/runs", "operator": "Equal", "value": "true",
-            "effect": "NoSchedule"}
-    pod["tolerations"] = [dict(runs), dict(runs)]
-
-
-def _unknown_runtime_class(pod: dict) -> None:
-    pod["runtimeClassName"] = "stac-higher-nowhere"
-
-
-@pytest.mark.parametrize("mutate", [_foreign_selector, _tolerate_everything,
-                                    _duplicated_toleration, _unknown_runtime_class],
+@pytest.mark.parametrize("mutate", _kind.FOREIGN_PLACEMENTS,
                          ids=lambda f: f.__name__.lstrip("_"))
 def test_the_charts_placement_policy_refuses_a_foreign_placement(mutate):
     """R-8 (addendum A-R3; docs/ISSUES.md I-184): a run Job may carry only one
@@ -470,15 +470,7 @@ def test_the_charts_placement_policy_refuses_a_foreign_placement(mutate):
     and applied by kind-up.sh; test_every_job_the_executor_builds_is_admitted
     shows it admits what the executor builds (a scan with no placement
     included)."""
-    job = _built_job()
-    assert _refusal(DRY_RUN_JOBS, job) is None, "the unmutated Job must be admitted"
-    mutate(job["spec"]["template"]["spec"])
-    err = _placement_refusal(job)
-    assert err is not None, "the server admitted a foreign placement"
-    observe("placement-rule", case=mutate.__name__, status=err.status, message=err.server_message)
-    assert err.status == 422 and PLACEMENT_RULE in err.server_message, (
-        err.status, err.server_message)
-    assert PLACEMENT_POLICY in err.server_message, err.server_message
+    _kind.check_foreign_placement_refused(mutate)
 
 
 def test_a_kueue_webhook_denial_kills_the_run():
@@ -486,9 +478,9 @@ def test_a_kueue_webhook_denial_kills_the_run():
     subdomain (v0.20.8 ValidateQueueName, K6-R24). Record the status and
     message; the executor must make it RunRejected (a dead run), not an outage."""
     bad = "Not_A_Queue"
-    probe = _refusal(DRY_RUN_JOBS, _built_job(ctx=_ctx(default_queue=bad),
-                                              spec=code_spec("pass", profile=_kind.profile_with(
-                                                  queue=None))))
+    probe = _kind.refusal(DRY_RUN_JOBS, _kind.built_job(
+        ctx=_kind.job_context(default_queue=bad),
+        spec=code_spec("pass", profile=_kind.profile_with(queue=None))))
     observe("kueue-webhook-denial",
             status=getattr(probe, "status", None), reason=getattr(probe, "reason", None),
             message=getattr(probe, "server_message", None),
@@ -521,113 +513,32 @@ def test_a_run_with_an_unknown_priority_dies_rather_than_requeues():
     assert not (kget("jobs", selector=f"stac-higher.run-id={spec.run_id}") or {}).get("items")
 
 
-def _variants() -> list[tuple[str, dict]]:
-    digest = "sha256:" + "b" * 64
-    user = dataclasses.replace(
-        code_spec("pass"), image=f"registry.example/acme/tool@{digest}", user_image=True,
-        registry_auth=RegistryAuth(username="u", password="p", server="registry.example"))
-    scan = dataclasses.replace(code_spec("pass"), kind="image_scan", profile=None)
-    return [
-        ("process", _built_job()),
-        ("interactive", _built_job(code_spec("pass", priority="interactive"))),
-        ("user-image", _built_job(user)),
-        ("image-scan", _built_job(scan)),
-    ]
-
-
-def _built_secrets() -> list[tuple[str, dict]]:
-    """The env and pull Secrets the executor builds for a private user image."""
-    digest = "sha256:" + "b" * 64
-    run = dataclasses.replace(
-        code_spec("pass"), image=f"registry.example/acme/tool@{digest}", user_image=True,
-        registry_auth=RegistryAuth(username="u", password="p", server="registry.example"))
-    name = km.job_name(run.kind, run.run_id, "c0ffee")
-    owner = "00000000-0000-4000-8000-000000000001"
-    return [("env", km.build_env_secret(run, name=name, owner_uid=owner, ctx=_ctx())),
-            ("pull", km.build_pull_secret(run, name=name, owner_uid=owner, ctx=_ctx()))]
-
-
 def test_every_job_the_executor_builds_is_admitted():
     """Item 10: the policies, PSA restricted and Kueue's webhooks admit every
     shape build_job makes, and both Secret types (a server dry run, as the
     pipeline)."""
-    refused = {name: f"{err.status} {err.server_message}"
-               for name, job in _variants() if (err := _refusal(DRY_RUN_JOBS, job))}
-    refused.update({f"secret-{name}": f"{err.status} {err.server_message}"
-                    for name, secret in _built_secrets()
-                    if (err := _refusal(DRY_RUN_SECRETS, secret))})
-    assert refused == {}, refused
+    _kind.check_every_built_job_admitted()
 
 
 @pytest.mark.parametrize("rule", rules.SECRET_RULES, ids=lambda r: r.rule_id)
 def test_each_secret_rule_refuses_its_violation(rule):
     """K-6 review R5: no Secret the cluster would fill with a token."""
-    _name, secret = _built_secrets()[0]
-    rule.mutate(secret)
-    err = _refusal(DRY_RUN_SECRETS, secret)
-    assert err is not None, f"[{rule.rule_id}] the server admitted the violating Secret"
-    observe("secret-rule", rule=rule.rule_id, status=err.status, message=err.server_message)
-    assert err.status == 422 and f"[{rule.rule_id}]" in err.server_message, (
-        err.status, err.server_message)
+    _kind.check_secret_rule(rule)
 
 
-@pytest.mark.parametrize("rule", rules.JOB_RULES,
-                         ids=[f"{r.rule_id}-{i}" for i, r in enumerate(rules.JOB_RULES)])
+@pytest.mark.parametrize("rule", rules.rules_for("kueue"),
+                         ids=[f"{r.rule_id}-{i}" for i, r in enumerate(rules.rules_for("kueue"))])
 def test_each_job_rule_refuses_its_violation(rule):
     """K6-R21: the CEL catches what its pure twin catches (same mutation).
     The API server names the first failing rule in policy order; a violation
     that breaks more than one may name any of them (all are recorded)."""
-    ex = _kind.executor()
-    owner = None
-    if rule.owner:
-        # N1: a real, queue-labelled run Job to own the violating Job, so
-        # Kueue's webhook decides on suspension as it would in an attack.
-        owner = ex.submit(code_spec(printing(120)))
-    with _kind.reaping(ex, *([owner] if owner else [])):
-        job = _built_job()
-        rule.mutate(job)
-        if owner is not None:
-            uid = _kind.job_of(owner)["metadata"]["uid"]
-            job = json.loads(json.dumps(job).replace(rules.OWNER_NAME, owner.id)
-                             .replace(rules.OWNER_UID, uid))
-        err = _refusal(DRY_RUN_JOBS, job)
-        assert err is not None, f"[{rule.rule_id}] the server admitted the violating Job"
-        named = [i for i in rule.rule_ids if f"[{i}]" in err.server_message]
-        observe("job-rule", rule=rule.rule_id, expected=rule.rule_ids, named=named,
-                status=err.status, message=err.server_message)
-        assert err.status == 422, (err.status, err.server_message)
-        if not rule.api_may_answer_first:
-            assert named, (rule.rule_ids, err.server_message)
-            assert rules.JOB_POLICY in err.server_message, err.server_message
+    _kind.check_job_rule(rule)
 
 
 def test_the_pipeline_may_change_a_run_pod_only_by_lowering_its_deadline():
     """K6-R21 on Pod UPDATE: each forbidden patch is refused (422, its rule
     id), a relabel included; the executor's own cancel patch is admitted."""
-    ex = _kind.executor()
-    handle = ex.submit(code_spec(printing(300), timeout_seconds=600))
-    with _kind.reaping(ex, handle):
-        _kind.wait_state(ex, handle, {"running"})
-        pod = _kind.pod_of(handle)
-        path = f"{PODS}/{pod['metadata']['name']}"
-        outcomes = {}
-        for rule in rules.POD_UPDATE_RULES:
-            try:
-                _kind.api().patch(path, rule.patch(pod))
-                outcomes[rule.rule_id] = "ADMITTED"
-            except KubeApiError as err:
-                outcomes[rule.rule_id] = f"{err.status} {err.server_message}"
-        observe("pod-update-rules", outcomes=outcomes)
-        for rule in rules.POD_UPDATE_RULES:
-            outcome = outcomes[rule.rule_id]
-            assert outcome.startswith("422"), (rule.rule_id, outcomes)
-            if not rule.api_may_answer_first:
-                assert f"[{rule.rule_id}]" in outcome, (rule.rule_id, outcomes)
-        after = _kind.pod_of(handle)
-        assert after["metadata"]["labels"] == pod["metadata"]["labels"]  # no relabel
-        ex.cancel(handle)  # the one patch the pipeline may make
-        state = _kind.wait_state(ex, handle, {"exited", "lost"}, timeout=90)
-        assert state.phase == "exited", state
+    _kind.check_pod_update_rules()
 
 
 # -- least privilege on the real authorizer ----------------------------------------
@@ -823,6 +734,16 @@ def _ready_webhook_endpoints() -> int:
                if (endpoint.get("conditions") or {}).get("ready") is not False)
 
 
+def _refusal_or_unavailable() -> Exception | None:
+    """A dry-run run Job as the pipeline: the API's refusal, the executor's
+    ExecutorUnavailable when the server does not answer within the request
+    timeout, or None when admitted."""
+    try:
+        return _kind.refusal(DRY_RUN_JOBS, _kind.built_job())
+    except ExecutorUnavailable as err:
+        return err
+
+
 def test_kueues_webhooks_reach_only_the_runs_namespace():
     """Installed through scripts/kueue-narrow-webhooks.py, every Kueue webhook
     with a namespace selector matches only the runs namespace, so with Kueue
@@ -850,7 +771,7 @@ def test_kueues_webhooks_reach_only_the_runs_namespace():
         "metadata": {"name": "k6-without-kueue", "namespace": "default"},
         "spec": {"replicas": 1, "selector": {"matchLabels": {"app": "k6"}},
                  "template": {"metadata": {"labels": {"app": "k6"}}, "spec": {
-                     "containers": [{"name": "c", "image": _built_job()["spec"]["template"][
+                     "containers": [{"name": "c", "image": _kind.built_job()["spec"]["template"][
                          "spec"]["containers"][0]["image"]}]}}},
     }
     rec: dict = {}
@@ -864,14 +785,19 @@ def test_kueues_webhooks_reach_only_the_runs_namespace():
         elsewhere = kubectl("create", "--dry-run=server", "-f", "-",
                             input=json.dumps(deployment), check=False)
         rec["deployment_elsewhere"] = (elsewhere.returncode, elsewhere.stderr.strip()[:300])
-        refused = _refusal(DRY_RUN_JOBS, _built_job())
-        rec["run_job"] = (getattr(refused, "status", None),
-                          getattr(refused, "server_message", None))
+        # K-12: Kubernetes 1.34 refuses at once (no endpoint for the webhook
+        # Service); 1.37 waits out the webhook call, and the executor's 10 s
+        # request timeout ends first (ExecutorUnavailable: the run requeues as
+        # infrastructure). Either way the Job is not admitted.
+        refused = _refusal_or_unavailable()
+        rec["run_job"] = (getattr(refused, "status", None) or type(refused).__name__
+                          if refused is not None else None,
+                          getattr(refused, "server_message", None) or str(refused or ""))
     finally:
         kubectl("-n", "kueue-system", "scale", "deploy/kueue-controller-manager", "--replicas=1")
         kubectl("-n", "kueue-system", "rollout", "status", "deploy/kueue-controller-manager",
                 "--timeout=300s", check=False, timeout=320)
-        _kind.wait_for(lambda: _refusal(DRY_RUN_JOBS, _built_job()), lambda err: err is None,
+        _kind.wait_for(_refusal_or_unavailable, lambda err: err is None,
                        what="Kueue's webhook answering again", timeout=120, interval=3)
     observe("kueue-down", **rec)
     assert rec["deployment_elsewhere"][0] == 0, (

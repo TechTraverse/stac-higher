@@ -1,7 +1,10 @@
 {{- /* R-8: the run ServiceAccount and the pipeline's Role and RoleBinding in the runs namespace, from
 infra/kubernetes/{run-serviceaccount,pipeline-role,pipeline-rolebinding}.yaml (K-5; drift-tested by runs.test.ts —
-edit both). Fixed names: the executor's defaults (PROCESS_K8S_RUN_SERVICE_ACCOUNT is not set by the chart). */ -}}
-{{- $ns := .Values.processRuns.namespace -}}
+edit both). Fixed names: the executor's defaults (PROCESS_K8S_RUN_SERVICE_ACCOUNT is not set by the chart). K-10
+(plan D6): with processRuns.admission: postgres the Role is infra/kubernetes/postgres-admission/pipeline-role.yaml,
+the same Role without the Kueue grant (drift-tested by postgres-admission.test.ts). */ -}}
+{{- $ns := include "stac-higher.runsNamespace" . -}}
+{{- $pg := eq .Values.processRuns.admission "postgres" -}}
 # The ServiceAccount every run pod runs as: no token, no permissions, and NEVER an annotation (no IRSA role,
 # whatever identity.mode is) or a Pod Identity association. A run's only cloud identity is its run-scoped STS
 # credential (ADR 0013).
@@ -14,7 +17,7 @@ metadata:
     {{- include "stac-higher.labels" (dict "root" . "component" "process-runs") | nindent 4 }}
 automountServiceAccountToken: false
 ---
-# Exactly what the Kubernetes executor calls (infra/kubernetes/pipeline-role.yaml lists why each verb exists).
+# Exactly what the Kubernetes executor calls ({{ ternary "infra/kubernetes/postgres-admission/pipeline-role.yaml" "infra/kubernetes/pipeline-role.yaml" $pg }} lists why each verb exists).
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -35,9 +38,11 @@ rules:
   - apiGroups: [""]
     resources: ["secrets"]
     verbs: ["create", "delete"]
+  {{- if not $pg }}
   - apiGroups: ["kueue.x-k8s.io"]
     resources: ["workloads"]
     verbs: ["list", "watch"]
+  {{- end }}
   - apiGroups: ["networking.k8s.io"]
     resources: ["networkpolicies"]
     verbs: ["get"]

@@ -503,7 +503,169 @@ def test_k8s_settings_are_not_read_on_docker():
         "PROCESS_K8S_NAMESPACE": "Bad_NS",
         "PROCESS_K8S_API_URL": "http://10.0.0.1",
         "PROCESS_K8S_REGISTRY_MIRRORS": "not json",
+        "PROCESS_K8S_PRIORITY_CLASSES": "not json",
+        "PROCESS_K8S_DEFAULT_DENY_POLICY": "Bad_Name",
     })
     assert s.process_executor == "docker"
     assert s.process_k8s_namespace == "stac-higher-runs"
     assert s.process_k8s_registry_mirrors == {}
+    assert dict(s.process_k8s_priority_classes) == {
+        "interactive": "interactive", "triggered": "triggered",
+    }
+    assert s.process_k8s_default_deny_policy == "stac-higher-runs-default-deny"
+
+
+# -- K-10: PROCESS_K8S_ADMISSION and PROCESS_K8S_SCAN_PLACEMENT --------------------
+
+K8S = {"PROCESS_EXECUTOR": "kubernetes"}
+SCAN_PLACEMENT = (
+    '{"node_selector":{"stac-higher.io/flavor":"cpu-default"},'
+    '"tolerations":[{"key":"stac-higher.io/runs","operator":"Equal","value":"true",'
+    '"effect":"NoSchedule"}]}'
+)
+
+
+def test_the_admission_mode_defaults_to_kueue():
+    from pipeline.config import DEFAULT_PROCESS_K8S_ADMISSION, PROCESS_K8S_ADMISSIONS
+
+    assert PROCESS_K8S_ADMISSIONS == ("kueue", "postgres")
+    assert DEFAULT_PROCESS_K8S_ADMISSION == "kueue"
+    assert Settings().process_k8s_admission == "kueue"
+    assert Settings.from_env(env=K8S).process_k8s_admission == "kueue"
+    assert Settings.from_env(env={**K8S, "PROCESS_K8S_ADMISSION": ""}).process_k8s_admission == (
+        "kueue"
+    )
+
+
+def test_postgres_admission_is_read():
+    s = Settings.from_env(env={**K8S, "PROCESS_K8S_ADMISSION": "postgres"})
+    assert s.process_k8s_admission == "postgres"
+    assert s.process_k8s_scan_placement is None
+
+
+@pytest.mark.parametrize("raw", ["Kueue", "none", " ", " postgres "])
+def test_an_unknown_admission_mode_fails_startup(raw):
+    with pytest.raises(ValueError, match="PROCESS_K8S_ADMISSION") as err:
+        Settings.from_env(env={**K8S, "PROCESS_K8S_ADMISSION": raw})
+    assert "kueue" in str(err.value) and "postgres" in str(err.value)
+
+
+def test_the_scan_placement_is_parsed_in_postgres_mode():
+    from pipeline.process.hardware import KubernetesBackend
+
+    s = Settings.from_env(env={
+        **K8S, "PROCESS_K8S_ADMISSION": "postgres", "PROCESS_K8S_SCAN_PLACEMENT": SCAN_PLACEMENT,
+    })
+    assert s.process_k8s_scan_placement == KubernetesBackend(
+        node_selector={"stac-higher.io/flavor": "cpu-default"},
+        tolerations=({
+            "key": "stac-higher.io/runs", "operator": "Equal", "value": "true",
+            "effect": "NoSchedule",
+        },),
+    )
+    blank = Settings.from_env(env={
+        **K8S, "PROCESS_K8S_ADMISSION": "postgres", "PROCESS_K8S_SCAN_PLACEMENT": " ",
+    })
+    assert blank.process_k8s_scan_placement is None
+
+
+def test_a_scan_placement_in_kueue_mode_fails_startup():
+    with pytest.raises(ValueError, match="PROCESS_K8S_SCAN_PLACEMENT") as err:
+        Settings.from_env(env={**K8S, "PROCESS_K8S_SCAN_PLACEMENT": SCAN_PLACEMENT})
+    assert "PROCESS_K8S_ADMISSION" in str(err.value)
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "not json",
+        "[]",
+        '{"queue": "process-runs"}',
+        '{"capacity": 1}',
+        '{"extended_resources": {}}',
+        '{"tolerations": [{"key": "x", "operator": "Like"}]}',
+        '{"tolerations": [{"key": "x", "colour": "red"}]}',
+        '{"node_selector": {"a": 1}}',
+        '{"runtime_class": ""}',
+    ],
+)
+def test_a_bad_scan_placement_fails_startup(raw):
+    with pytest.raises(ValueError, match="PROCESS_K8S_SCAN_PLACEMENT"):
+        Settings.from_env(env={
+            **K8S, "PROCESS_K8S_ADMISSION": "postgres", "PROCESS_K8S_SCAN_PLACEMENT": raw,
+        })
+
+
+def test_the_admission_settings_are_not_read_on_docker():
+    s = Settings.from_env(env={"PROCESS_K8S_ADMISSION": "bogus",
+                               "PROCESS_K8S_SCAN_PLACEMENT": "not json"})
+    assert s.process_k8s_admission == "kueue"
+    assert s.process_k8s_scan_placement is None
+
+
+# -- R-12: PROCESS_K8S_PRIORITY_CLASSES and PROCESS_K8S_DEFAULT_DENY_POLICY ---------
+
+DEFAULT_CLASSES = {"interactive": "interactive", "triggered": "triggered"}
+
+
+def test_priority_classes_default_to_the_logical_names():
+    from pipeline.config import DEFAULT_PROCESS_K8S_PRIORITY_CLASSES
+
+    assert dict(DEFAULT_PROCESS_K8S_PRIORITY_CLASSES) == DEFAULT_CLASSES
+    with pytest.raises(TypeError):
+        DEFAULT_PROCESS_K8S_PRIORITY_CLASSES["interactive"] = "x"  # type: ignore[index]
+    assert dict(Settings().process_k8s_priority_classes) == DEFAULT_CLASSES
+    assert dict(Settings.from_env(env=K8S).process_k8s_priority_classes) == DEFAULT_CLASSES
+    blank = Settings.from_env(env={**K8S, "PROCESS_K8S_PRIORITY_CLASSES": ""})
+    assert dict(blank.process_k8s_priority_classes) == DEFAULT_CLASSES
+
+
+def test_priority_classes_are_read():
+    s = Settings.from_env(env={
+        **K8S,
+        "PROCESS_K8S_PRIORITY_CLASSES":
+            '{"interactive":"second-runs-interactive","triggered":"second-runs-triggered"}',
+    })
+    assert dict(s.process_k8s_priority_classes) == {
+        "interactive": "second-runs-interactive", "triggered": "second-runs-triggered",
+    }
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "not json",
+        '["interactive", "triggered"]',
+        '{"interactive": "a"}',
+        '{"interactive": "a", "triggered": "b", "urgent": "c"}',
+        '{"interactive": 1, "triggered": "b"}',
+        '{"interactive": "", "triggered": "b"}',
+        '{"interactive": "Interactive", "triggered": "b"}',
+        '{"interactive": "' + "a" * 64 + '", "triggered": "b"}',
+    ],
+)
+def test_bad_priority_classes_fail_startup(raw):
+    with pytest.raises(ValueError, match="PROCESS_K8S_PRIORITY_CLASSES"):
+        Settings.from_env(env={**K8S, "PROCESS_K8S_PRIORITY_CLASSES": raw})
+
+
+def test_priority_classes_in_postgres_mode_fail_startup():
+    with pytest.raises(ValueError, match="PROCESS_K8S_PRIORITY_CLASSES") as err:
+        Settings.from_env(env={
+            **K8S, "PROCESS_K8S_ADMISSION": "postgres",
+            "PROCESS_K8S_PRIORITY_CLASSES": '{"interactive":"a","triggered":"b"}',
+        })
+    assert "PROCESS_K8S_ADMISSION" in str(err.value)
+
+
+def test_the_default_deny_policy_name_is_read():
+    from pipeline.config import DEFAULT_PROCESS_K8S_DEFAULT_DENY_POLICY
+
+    assert DEFAULT_PROCESS_K8S_DEFAULT_DENY_POLICY == "stac-higher-runs-default-deny"
+    assert Settings.from_env(env=K8S).process_k8s_default_deny_policy == (
+        DEFAULT_PROCESS_K8S_DEFAULT_DENY_POLICY
+    )
+    custom = Settings.from_env(env={**K8S, "PROCESS_K8S_DEFAULT_DENY_POLICY": "other-deny"})
+    assert custom.process_k8s_default_deny_policy == "other-deny"
+    with pytest.raises(ValueError, match="PROCESS_K8S_DEFAULT_DENY_POLICY"):
+        Settings.from_env(env={**K8S, "PROCESS_K8S_DEFAULT_DENY_POLICY": "Bad_Name"})

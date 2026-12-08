@@ -15,6 +15,7 @@ import {
   scenario,
   stripChartMetadata,
 } from "../../../../infra/helm/stac-higher/tests/render.mjs";
+import { asLegacy, release } from "./runs-fixtures";
 
 export const FIXTURE = JSON.parse(
   readFileSync(join(REPO_DIR, "tests/contract-fixtures/process-k8s-cluster.json"), "utf8"),
@@ -233,6 +234,16 @@ describe.skipIf(!helmReady())("runs plane: namespace and RBAC", () => {
     expect(got).toHaveLength(want.length);
   });
 
+  it("a second release's RBAC and isolation equal infra/kubernetes modulo its names (R-12)", () => {
+    const want = loadYamlDir(join(REPO_DIR, "infra/kubernetes")) as Doc[];
+    const r = renderChart(release("second"));
+    expect(r.ok, r.stderr).toBe(true);
+    const got = (asLegacy(r.docs.map(stripChartMetadata), "second") as Doc[]).filter(isRunsK8sObject);
+    const byKey = (docs: Doc[]) => Object.fromEntries(docs.map((d) => [key(d), d]));
+    expect(byKey(got)).toEqual(byKey(want));
+    expect(got).toHaveLength(want.length);
+  });
+
   it("the runs namespace carries K-5's Pod Security labels and the chart's", () => {
     const ns = render().find((d) => d.kind === "Namespace")!;
     expect(ns.metadata.labels).toMatchObject({
@@ -261,10 +272,10 @@ describe.skipIf(!helmReady())("runs plane: namespace and RBAC", () => {
   });
 
   it("names follow the fixture and the values", () => {
-    const docs = render({ processRuns: { namespace: "other-runs" }, identity: { serviceAccounts: { pipeline: "p2" } } });
-    expect(docs.find((d) => d.kind === "Namespace")!.metadata.name).toBe("other-runs");
+    const docs = render({ processRuns: { namespace: "other-jobs" }, identity: { serviceAccounts: { pipeline: "p2" } } });
+    expect(docs.find((d) => d.kind === "Namespace")!.metadata.name).toBe("other-jobs");
     for (const kind of ["ServiceAccount", "Role", "RoleBinding"]) {
-      const runs = docs.filter((d) => d.kind === kind && d.metadata.namespace === "other-runs");
+      const runs = docs.filter((d) => d.kind === kind && d.metadata.namespace === "other-jobs");
       expect(runs.length, kind).toBeGreaterThan(0);
     }
     expect(docs.some((d) => d.metadata.namespace === FIXTURE.namespace)).toBe(false);

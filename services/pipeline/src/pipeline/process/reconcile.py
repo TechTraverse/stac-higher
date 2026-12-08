@@ -276,7 +276,21 @@ class Reconciler:
 
     async def _requeue_lost(self, run: SubmittedRun, handle: RunHandle, state: RunState) -> str:
         """Row 5: the backend affirms the run is gone — requeue, no attempt
-        spent (R15); the backend's reason is the error (K-5 adjustment)."""
+        spent (R15); the backend's reason is the error (K-5 adjustment).
+        K-10 review: the backend first discards what is left of the run
+        (``Executor.discard_lost``: a Kubernetes Job whose pod never got a
+        node), so the old submission cannot start beside the new one; if it
+        cannot, nothing is written and the next pass retries."""
+        try:
+            await asyncio.to_thread(self.executor.discard_lost, handle)
+        except ExecutorUnavailable as err:
+            logger.warning(
+                "lost process run not requeued: the backend could not discard it; retried "
+                "on the next pass",
+                extra={"run_id": run.id, "process_id": run.process_id, "run": handle.id,
+                       "error": str(err)},
+            )
+            return "unavailable"
         now = self.clock()
         error = state.detail or LOST_ERROR
         async with self.repo.collecting(run.id, handle=run.handle) as collecting:

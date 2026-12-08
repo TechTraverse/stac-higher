@@ -14,7 +14,7 @@ import {
   stripChartMetadata,
 } from "../../../../infra/helm/stac-higher/tests/render.mjs";
 import { hardwareProfileSetSchema } from "@/lib/processes/hardware";
-import { GPU_FAMILY, GPU_PROFILE } from "./runs-fixtures";
+import { GPU_FAMILY, GPU_PROFILE, asLegacy, release, shared } from "./runs-fixtures";
 
 type Doc = any;
 type Opts = Parameters<typeof renderChart>[0];
@@ -36,6 +36,13 @@ const profile = (doc: any, id: string) => doc.profiles.find((p: any) => p.id ===
 
 const EKS_CPU = JSON.parse(readFileSync(join(CHART_DIR, "files/hardware-profiles/eks-cpu.json"), "utf8"));
 const KIND_JSON = JSON.parse(readFileSync(join(REPO_DIR, "infra/hardware-profiles/kind.json"), "utf8"));
+/** K-10 (plan D1): `backend.kubernetes.capacity` is derived only in postgres admission mode, so the
+ * kueue-mode render reproduces kind.json without it. */
+const KIND_JSON_KUEUE = (() => {
+  const doc = structuredClone(KIND_JSON);
+  for (const p of doc.profiles) delete p.backend.kubernetes.capacity;
+  return doc;
+})();
 const RUNS_TOLERATION = { key: "stac-higher.io/runs", operator: "Equal", value: "true", effect: "NoSchedule" };
 const GPU_TOLERATION = { key: "nvidia.com/gpu", operator: "Exists", effect: "NoSchedule" };
 const cpuBlock = (family: string) => ({
@@ -79,10 +86,10 @@ describe.skipIf(!helmReady())("hardware profiles derived from processRuns.famili
 
   it("kind.json round-trips", () => {
     const kind = {
-      config: { hardwareProfiles: KIND_JSON },
+      config: { hardwareProfiles: KIND_JSON_KUEUE },
       processRuns: { families: { "cpu-default": { dedicatedNodes: false, quota: { cpu: 1, memoryGi: 4, gpus: 0 } } }, nodes: { enabled: false } },
     };
-    expect(profilesOf(render(kind))).toEqual(KIND_JSON);
+    expect(profilesOf(render(kind))).toEqual(KIND_JSON_KUEUE);
   });
 
   it("a hand-written backend.kubernetes must equal the derived one", () => {
@@ -158,7 +165,7 @@ const PLACEMENT = "stac-higher-runs-placement";
 const commonObjects = (docs: Doc[]) =>
   docs.filter((d) => ["LocalQueue", "WorkloadPriorityClass", ...VAP_KINDS].includes(d.kind) && d.metadata.name !== PLACEMENT);
 const KIND_VALUES = {
-  config: { hardwareProfiles: KIND_JSON },
+  config: { hardwareProfiles: KIND_JSON_KUEUE },
   processRuns: { families: { "cpu-default": { dedicatedNodes: false, quota: { cpu: 1, memoryGi: 4, gpus: 0 } } }, nodes: { enabled: false } },
 };
 /** Every string anywhere in a value. */
@@ -182,14 +189,23 @@ describe.skipIf(!helmReady())("Kueue objects and admission policies", () => {
     expect(got).toHaveLength(want.length);
   });
 
+  it("a second release's common objects equal infra/kueue/common modulo its names (R-12)", () => {
+    const want = loadYamlDir(join(REPO_DIR, "infra/kueue/common"));
+    const r = renderChart(release("second"));
+    expect(r.ok, r.stderr).toBe(true);
+    const got = commonObjects(asLegacy(r.docs.map(stripChartMetadata), "second") as Doc[]);
+    expect(byKey(got)).toEqual(byKey(want));
+    expect(got).toHaveLength(want.length);
+  });
+
   it("the common objects follow the namespace and the pipeline identity", () => {
-    const docs = render({ processRuns: { namespace: "other-runs" }, identity: { serviceAccounts: { pipeline: "p2" } } });
+    const docs = render({ processRuns: { namespace: "other-jobs" }, identity: { serviceAccounts: { pipeline: "p2" } } });
     const lq = docs.find((d) => d.kind === "LocalQueue");
-    expect(lq.metadata.namespace).toBe("other-runs");
+    expect(lq.metadata.namespace).toBe("other-jobs");
     for (const b of docs.filter((d) => d.kind === "ValidatingAdmissionPolicyBinding")) {
-      expect(b.spec.matchResources.namespaceSelector.matchLabels, b.metadata.name).toEqual({ "kubernetes.io/metadata.name": "other-runs" });
+      expect(b.spec.matchResources.namespaceSelector.matchLabels, b.metadata.name).toEqual({ "kubernetes.io/metadata.name": "other-jobs" });
     }
-    expect(docs.find((d) => d.kind === "ClusterQueue").spec.namespaceSelector.matchLabels).toEqual({ "kubernetes.io/metadata.name": "other-runs" });
+    expect(docs.find((d) => d.kind === "ClusterQueue").spec.namespaceSelector.matchLabels).toEqual({ "kubernetes.io/metadata.name": "other-jobs" });
     const upd = docs.find((d) => d.kind === "ValidatingAdmissionPolicy" && d.metadata.name === "stac-higher-runs-pod-updates");
     expect(upd.spec.matchConditions[0].expression).toBe("request.userInfo.username == 'system:serviceaccount:stac-higher:p2'");
     // (The NodeClass is also named stac-higher-runs by default; that is a name, not the namespace.)
@@ -330,7 +346,8 @@ describe.skipIf(!helmReady())("the placement policy (addendum A-R3)", () => {
   });
 
   it("the allowed literal is homogeneous: every map value is dyn(...) (review C1)", () => {
-    for (const values of [{}, gpuValues(), KIND_VALUES]) {
+    // K-11: an explicit family's placement (an Exists toleration without a value among them) goes through the same literal.
+    for (const values of [{}, gpuValues(), KIND_VALUES, shared(), shared({}, "postgres")]) {
       const expr: string = placementVar(render(values), "allowed");
       const entry = /\{"nodeSelector": dyn\(\{[^()]*\}\), "runtimeClassName": dyn\("[^"()]*"\), "tolerations": dyn\(\[[^()]*\]\)\}/g;
       expect(expr.startsWith("[") && expr.endsWith("]")).toBe(true);
@@ -345,7 +362,7 @@ describe.skipIf(!helmReady())("R-8 scenario files", () => {
     const docs = render({}, "kind-kueue");
     const want = loadYamlDir(join(REPO_DIR, "infra/kueue/kind"));
     expect(byKey(ofKinds(docs, ["ResourceFlavor", "ClusterQueue"]).map(stripChartMetadata))).toEqual(byKey(want));
-    expect(profilesOf(docs)).toEqual(KIND_JSON);
+    expect(profilesOf(docs)).toEqual(KIND_JSON_KUEUE);
   });
 
   it("gpu-family carries the shared GPU family and profile", () => {

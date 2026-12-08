@@ -7,6 +7,7 @@ import {
   removeCatalog,
   type StacCatalog,
 } from "@/stores/catalogStore";
+import { isLoginRequired, PROXY_SIGN_IN_MESSAGE } from "@/lib/stac-api/client";
 import { browseCollectionsPath } from "@/lib/browse/paths";
 import { AppShell } from "@/components/layout/AppShell";
 import { CatalogForm } from "./CatalogForm";
@@ -70,6 +71,9 @@ function CatalogCard({
       if (res.ok) {
         setStatus("ok");
         toast.success(`Connected to ${catalog.name}`);
+      } else if (catalog.proxy && isLoginRequired(res)) {
+        setStatus("error");
+        toast.error(PROXY_SIGN_IN_MESSAGE);
       } else {
         setStatus("error");
         toast.error(`Failed: ${res.status} ${res.statusText}`);

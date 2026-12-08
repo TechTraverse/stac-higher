@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from _fake_kube import FakeKube
+from _fake_kube import _BASE_TIME, FakeKube
 from pipeline.process.executor import RunSpec
 from pipeline.process.hardware import parse_hardware_profiles
 from pipeline.process.kube_api import KubeApi, KubeConfig
@@ -81,6 +81,46 @@ def clock() -> Clock:
 def executor(fake, token_file, clock) -> KubernetesExecutor:
     return KubernetesExecutor(
         api=KubeApi(KubeConfig(fake.url, token_file, None)),
+        _clock=clock,
+        _suffix=lambda: SUFFIX,
+    )
+
+
+#: The fake API server's clock starts here and ticks one second per object
+#: it writes.
+FAKE_EPOCH = _BASE_TIME
+#: Where the postgres-mode fixture's clock starts, after FAKE_EPOCH.
+PG_CLOCK_LEAD = dt.timedelta(seconds=60)
+
+#: K-10 (plan D3): the scan placement the postgres-mode executor fixture carries.
+SCAN_PLACEMENT = {
+    "node_selector": {"stac-higher.io/flavor": "cpu-default"},
+    "tolerations": [{"key": "stac-higher.io/runs", "operator": "Equal", "value": "true",
+                     "effect": "NoSchedule"}],
+}
+
+
+@pytest.fixture
+def pg_executor(fake, token_file, clock) -> KubernetesExecutor:
+    """K-10: the executor with Postgres admitting runs, on a cluster with no
+    Kueue (its API answers 404), against the postgres-mode Role (no Kueue
+    grants), so every postgres-mode test proves that Role sufficient.
+
+    K-10 review: its clock starts :data:`PG_CLOCK_LEAD` after the fake API
+    server's own epoch, so a Job the fake creates is seconds old, well inside
+    ``NODE_WAIT_SECONDS``; a test moves ``clock.now`` to age it."""
+    import json
+
+    from _fake_kube import POSTGRES_ROLE_PATH, load_role_rules
+    from pipeline.process.hardware import parse_scan_placement
+
+    fake.kueue = False
+    fake.granted = load_role_rules(POSTGRES_ROLE_PATH)
+    clock.now = FAKE_EPOCH + PG_CLOCK_LEAD
+    return KubernetesExecutor(
+        api=KubeApi(KubeConfig(fake.url, token_file, None)),
+        admission="postgres",
+        scan_placement=parse_scan_placement(json.dumps(SCAN_PLACEMENT)),
         _clock=clock,
         _suffix=lambda: SUFFIX,
     )

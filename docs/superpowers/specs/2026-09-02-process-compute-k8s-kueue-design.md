@@ -16,6 +16,10 @@ Operator docs); the facts this spec leans on are cited inline and the
 unverified ones are listed in §15.
 **Decides:** ADR 0019. **Issues addressed:** I-61 (cloud half re-decided),
 I-81 (cancel verb, K-4). **Issues opened:** I-92…I-96.
+**Amended 2026-12-04 (K-10, GitHub #270):** Kueue is optional. A second
+admission mode runs the Kubernetes executor with Postgres as the only queue
+(§3.4's `capacity`, the §7 opening, §7.5, §8); plan
+`docs/superpowers/plans/2026-12-04-k10-postgres-admission.md`.
 
 ---
 
@@ -174,7 +178,8 @@ The route reads the file at request time, cached per process lifetime.
     "node_selector": { "stac-higher.io/flavor": "gpu-l4" },  // MUST equal the ResourceFlavor's nodeLabels
     "tolerations": [ { "key": "nvidia.com/gpu", "operator": "Exists", "effect": "NoSchedule" } ],
     "runtime_class": null,                         // "nvidia" where the CNI/toolkit needs it (k3d)
-    "extended_resources": { "nvidia.com/gpu": "gpu_count" }  // which resource carries the GPU count
+    "extended_resources": { "nvidia.com/gpu": "gpu_count" },  // which resource carries the GPU count
+    "capacity": 2                                  // concurrent runs on this profile; postgres admission only (§7.5)
   },
   "docker": {
     "device_requests": [ { "Driver": "nvidia", "Count": -1, "Capabilities": [["gpu"]] } ],
@@ -188,6 +193,15 @@ flavor by matching the Workload's node selector against flavor labels and
 injects the flavor's `tolerations` on admission (it does **not** add
 tolerations for flavor `nodeTaints` — the pod must carry them, which is why
 the profile lists them). Verified against the Kueue ResourceFlavor docs.
+
+`kubernetes.capacity` (K-10) is read only when Postgres admits Kubernetes
+runs (§7.5): a positive integer, or absent/null for unbounded, exactly as
+`docker.capacity`. With Kueue its quota bounds a profile and the field is
+never read; the chart writes it only in postgres mode. It is parsed with the
+document in either mode, so a malformed value makes the whole profile file
+unusable (runs requeue as infrastructure), as a malformed `docker.capacity`
+does. In postgres mode the chart's derived block carries no `queue`, which
+the pipeline reads as null.
 
 ## 4. Runtime contract change
 
@@ -392,6 +406,13 @@ token mounted.
 Kueue **v0.20.8** (pinned by K-6; v0.19.2 when this spec was written — the 0.19 line leaves support and v0.20 serves only `v1beta2`), installed with server-side apply, on
 Kubernetes **1.34+** (the versions Kueue tests against).
 
+**Kueue is optional (K-10).** `PROCESS_K8S_ADMISSION` (chart:
+`processRuns.admission`) chooses who admits a run on Kubernetes. `kueue`,
+the default, is §7.1–§7.4: Kueue's quota, priorities and preemption. With
+`postgres` the pipeline's claim admits runs as it does on Docker and the
+cluster needs no Kueue at all (§7.5). §7.1–§7.4 describe the `kueue` mode
+only.
+
 ### 7.1 Objects (slice 1)
 
 - One **ResourceFlavor per profile family**: `cpu-default` (no labels — any
@@ -448,6 +469,24 @@ respect:
 
 Tracked as I-92.
 
+**Node pools the chart does not own (K-11).** A family may name an
+existing pool instead of the chart's own: `processRuns.families.<name>.placement`,
+a node selector and tolerations copied verbatim into every mapped profile's
+`backend.kubernetes` in place of the derived `stac-higher.io/flavor` label
+and `stac-higher.io/runs` taint. The chart then renders no NodePool (an
+explicit family requires `processRuns.nodes.enabled: false` or
+`clusterObjects: false`), so the family's quota and the pool's size are
+linked only by the operator: in kueue mode the quota is still the flavor's
+nominal quota and should not exceed what the pool can hold; in postgres
+mode (§7.5) the family states `capacity`, how many runs of each of its
+profiles the pool holds, and the quota is not read. The same family block
+still yields the flavor (its `nodeLabels` are the selector), the placement
+policy's entry, the scan placement and the ResourceQuota. A family is
+placed one way or the other, never both, and the families' placements must
+differ. What rests with the pool's owner (labels and taints actually
+present, size, `podPidsLimit`, NetworkPolicy enforcement, sharing nodes
+with the platform's pods, Spot interruptions) is I-198.
+
 ### 7.4 Per-group quotas (deferred, designed for)
 
 Processes are group-owned; Kueue's natural mapping is one ClusterQueue per
@@ -456,6 +495,126 @@ limits — all GA in v0.17), each with a LocalQueue the profile's `queue`
 field names. Slice 1 runs a single queue; the `queue` field and the
 per-run `group` label are in place so the split is a manifest change and a
 profile-file change, not a code change. I-96.
+
+### 7.5 Without Kueue: Postgres admits (K-10)
+
+Kueue is a cluster-wide add-on with admission webhooks; a small or shared
+cluster may not want it for one application, and without it nothing else in
+the executor needs to change. On Docker the claim already admits each run
+against its profile's capacity under a per-profile advisory lock (K-3, §8);
+`PROCESS_K8S_ADMISSION=postgres` makes that claim the only queue on
+Kubernetes too. Any value other than `kueue` or `postgres` fails startup.
+
+- **Capacity.** A profile's `backend.kubernetes.capacity` (§3.4) is the
+  number of its runs the claim admits at once; a run past it stays `queued`
+  as *Waiting for capacity* (`pending_capacity`, `next_attempt_at` 15 s out,
+  no attempt spent) and is woken when a run on the same profile leaves
+  `running`. Null is unbounded. The extractor pool
+  (`PROCESS_EXTRACT_MAX_RUNNING`) applies unchanged: extractor runs on the
+  default profile and image scans sit outside every profile's capacity
+  (I-197). The chart derives each
+  profile's capacity from its family's quota as `floor(min(quota.cpu /
+  cpu.max, quota.memoryGi × 1024 / memory_mb.max, quota.gpus /
+  gpu_count.max))` (the GPU term only for a GPU profile), so that many runs
+  at the profile's maximum size fit the quota; a family may state its own
+  `capacity` instead (a family on node pools the chart does not own, K-11),
+  and a derivation of 0 fails the render. Each profile of a family gets its
+  own count, so together they can exceed the quota; the excess waits for a
+  node (I-197). An explicit `capacity` is the operator's statement of what
+  the family's node pool holds and is not fitted to the family quota.
+- **The executor.** Its claim capacities come from the executor itself
+  (`Executor.claim_capacities`: Docker's `docker.capacity`; Kubernetes none
+  with Kueue, `kubernetes.capacity` without). A claimed run's Job carries no
+  label or annotation in Kueue's domains and is never suspended, so the
+  scheduler places its pod at once; no Workload is read or watched, and a
+  just-submitted run is `starting` (the claim admitted it), not
+  `pending_capacity`. A pod that cannot be placed reads *Waiting for
+  capacity* with the scheduler's words ("waiting for a node"), as in kueue
+  mode, but only for a bounded time: there is no `waitForPodsReady`, so the
+  executor bounds it itself. A Job whose pod has not started
+  (`KubernetesExecutor.node_wait_seconds`, `NODE_WAIT_SECONDS` = 300 s, after
+  the Job's creation: no pod at all, or a pod without `status.startTime` or
+  `PodScheduled` True) is `lost` with the reason ("no node for the run
+  within 300 s: <the scheduler's words>", or "no pod was created within
+  300 s" when a ResourceQuota or the Job controller refused the pod), and so
+  is a Job failed for its deadline whose pod never started. A lost run is
+  requeued without spending an attempt (§5.3 row 5); before the requeue the
+  Reconciler has the executor delete the old Job (`discard_lost`; on an API
+  error nothing is written and the next pass retries), so it cannot get a
+  node later and run beside its resubmission. Why 300 s: the Job's deadline
+  is `timeout + 600` s from its creation while the pod's own deadline counts
+  from the pod's start, so a pod that starts within 300 s still gets its
+  whole timeout. A run that never gets a node therefore loops, requeued
+  every pass with a WARNING and no attempt spent, as I-175 describes. A GPU
+  node whose cold start takes longer than 300 s requeues the run once; the
+  resubmission usually lands on the node the first attempt caused to be
+  provisioned. A Job something else suspended (Kueue installed with
+  `manageJobsWithoutQueueName: true`, or another controller) is a dead run
+  naming that cause: nothing in this mode would unsuspend it.
+- **Image scans.** A scan has no profile; with Kueue the flavor places it at
+  admission (I-195). Here it carries `PROCESS_K8S_SCAN_PLACEMENT`, a JSON
+  object with `backend.kubernetes`' `node_selector`, `tolerations` and
+  `runtime_class`, which the chart renders from the default family. Setting
+  it in kueue mode fails startup. With an explicit default family (K-11,
+  §7.3) it is that family's placement as given; in kueue mode the default
+  flavor carries the family's tolerations so Kueue injects them, and any
+  other explicit family's tolerations are its flavor's `nodeTaints`, so a
+  scan is never assigned it. Because Kueue matches a pod only against the
+  label keys of the flavor it tries, and falls through to later flavors
+  when one has no room, those other explicit flavors come first in the
+  ClusterQueue, each must carry a `NoSchedule` or `NoExecute` taint
+  (I-195), and the render simulates Kueue's flavor assignment for a pod of
+  every family and for a scan: no flavor but a family's own may admit its
+  pods, none but the default family's a scan. In practice an explicit
+  family beside others works in kueue mode only when every other family's
+  flavor rejects its pods by a label key or a taint; the chart's derived
+  CPU flavors never do, so an explicit family cannot sit beside a derived
+  CPU family in kueue mode (I-198). A ClusterQueue per explicit family
+  would be the real fix.
+- **Admission policies.** `infra/kubernetes/postgres-admission/admission-policy.yaml`
+  holds the same three policies and bindings as
+  `infra/kueue/common/admission-policy.yaml`, without the four rules that
+  assume Kueue (`[queue-label]`, `[priority-class]`, `[kueue-keys]`,
+  `[suspended]`) and with `[no-kueue-keys]` (no label or annotation in the
+  `kueue.x-k8s.io` domain or a subdomain, on the Job or its pod template)
+  and `[not-suspended]` (no Job arrives suspended: a Kueue managing
+  queue-less Jobs, whose webhook would suspend it at create, is refused
+  there, naming the rule). Both files carry `[single-pod]`: `parallelism`
+  1, `completions` 1 and `backoffLimit` 0, each present. A pipeline and a
+  cluster in different modes therefore fail the first Job at create,
+  either way round, with the rule's id. The chart's placement
+  policy has no "a scan may carry no placement" branch in this mode: every
+  run Job, scans included, carries exactly one family's placement.
+- **RBAC.** The pipeline's Role has no `kueue.x-k8s.io` grant
+  (`infra/kubernetes/postgres-admission/pipeline-role.yaml`, `pipeline-role.yaml`
+  minus those rules).
+- **No priorities, no preemption.** Runs are admitted oldest first within
+  each profile's capacity; an `interactive` test run waits behind older
+  `triggered` runs and never preempts one.
+- **The cluster-side bound.** The chart renders a ResourceQuota
+  `stac-higher-runs` on the runs namespace, a backstop equal to the most the
+  claim admits at once, never a second scheduler: `requests` and `limits` of
+  cpu and memory are the sum over every profile of its capacity × its
+  `cpu.max` / `memory_mb.max`, plus the image scans' headroom
+  (`IMAGE_SCAN_CONCURRENCY`, from `pipeline.env` or the pipeline's default
+  1, × 1 CPU and the image policy's `scan_limits.memory_mb`) plus the exempt
+  extractors' (`processRuns.extractMaxRunning` × the `standard` profile's
+  `cpu.max` and `memory_mb.max`); one `requests.<gpuResource>` per GPU
+  resource is the sum over its GPU profiles of capacity × `gpu_count.max`;
+  `pods` is the sum of the capacities plus `extractMaxRunning` plus the
+  scan concurrency. The family quota does not size it (it is what a
+  derived capacity comes from, and the NodePool limits). It bounds what the
+  pipeline identity can have running in the namespace, which `[single-pod]`
+  makes one pod per Job (I-184); a pod past it is refused by the API
+  server, its Job has no pod, and the run is `lost` after the wait above.
+- **The chart** renders no `kueue.x-k8s.io` object in this mode (no
+  LocalQueue, WorkloadPriorityClasses, ResourceFlavors or ClusterQueue), no
+  `queue` in the profiles' blocks, and does not list Kueue as a
+  prerequisite; it still needs the cluster-scoped admission and placement
+  policies (chart README, "Process runs").
+
+Switching a deployment between the modes strands the runs in flight (I-182):
+drain first (wait until no run is `running`).
 
 ## 8. Local and CI parity
 
@@ -473,6 +632,26 @@ profile-file change, not a code change. I-96.
   under a 1-CPU quota → admitted → exited; cancel; reap; list_launched
   under a broken API URL raises). No GPU in CI; the GPU path is covered by
   the profile mapping unit tests plus the cluster gate leg.
+  **K-10:** the kind job is a matrix over the admission mode. The `kueue`
+  leg is the one above. The `postgres` leg installs no Kueue, applies
+  `infra/kubernetes/postgres-admission/`, and runs the shared executor suite
+  (a run, a cancel, a timeout) plus its own module: no Kueue on the
+  cluster, an image scan with the chart's scan placement, the variant
+  policy's rules, a mode mismatch refused, and, against a pgstac service
+  with the app's migrations, a second run on a one-slot profile that waits
+  for capacity in the claim and starts when the first one's verdict frees
+  the slot. It also applies the chart's ResourceQuota on the runs namespace
+  and runs, with a 20 s wait for a node, a run asking for more CPUs than
+  the node has (waiting for a node, then `lost` with the scheduler's words,
+  then its Job deleted by `discard_lost`), a run past the ResourceQuota (no
+  pod, `lost`), and a cancel of a run that never started (its Job deleted).
+  **K-11:** the postgres leg's values carry a second family,
+  `existing-pool`, with an explicit placement (the kind node's
+  `kubernetes.io/os` label and tolerations of two `example.com` taints no
+  node has) that no profile maps to; the leg runs a run of it and refuses
+  its selector without its tolerations at submit. The kueue leg has no such
+  family: beside `cpu-default` (no labels, no taints) the chart refuses it
+  in kueue mode, as Kueue could assign its runs that flavor.
 - **Linux dev with a GPU**: NVIDIA's `nvkind` (kind + CDI) works;
   `k3d` needs a custom CUDA-enabled K3s image and `runtimeClassName:
   nvidia` (the profile's `runtime_class` field exists for this). Neither

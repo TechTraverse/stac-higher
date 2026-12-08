@@ -3,6 +3,15 @@
 (``vap_job_violations`` / ``vap_pod_update_violations`` in
 ``tests/test_kubernetes_rbac.py``, Python).
 
+K-10: the same table serves both admission modes. Each rule records the
+modes whose policy carries it: ``kueue`` is the file above,
+``postgres`` is ``infra/kubernetes/postgres-admission/admission-policy.yaml``
+(the same policies without ``[queue-label]``, ``[priority-class]``,
+``[kueue-keys]`` and ``[suspended]``, plus ``[no-kueue-keys]`` and
+``[not-suspended]``).
+:func:`rules_for` and :func:`rule_ids_for` select a mode's rule set; there
+is no second copy of any rule.
+
 Every CEL validation's message starts with ``[<rule id>]``. Each rule id maps
 to the problem string the pure rules report for the same violation, and to a
 mutation that commits it:
@@ -31,7 +40,13 @@ from pipeline.process.kubernetes_manifests import (
     SCANNER_NETWORK_LEVEL,
 )
 
-#: The policies (and their bindings, same names) in admission-policy.yaml.
+#: K-10: the admission modes (``PROCESS_K8S_ADMISSION``).
+MODES = ("kueue", "postgres")
+KUEUE_ONLY = ("kueue",)
+POSTGRES_ONLY = ("postgres",)
+
+#: The policies (and their bindings, same names) in admission-policy.yaml;
+#: the names are the same in both modes.
 JOB_POLICY = "stac-higher-runs-jobs"
 POD_UPDATE_POLICY = "stac-higher-runs-pod-updates"
 SECRET_POLICY = "stac-higher-runs-secrets"
@@ -67,6 +82,10 @@ class JobRule:
     #: The mutation names an owner Job (OWNER_NAME / OWNER_UID placeholders,
     #: replaced by a real run Job's on kind).
     owner: bool = False
+    #: K-10: the admission modes whose policy carries this rule (and every
+    #: rule in ``also``), and in which the mutation applies to a Job the
+    #: executor builds in that mode.
+    modes: tuple[str, ...] = MODES
 
     @property
     def problems(self) -> list[str]:
@@ -110,6 +129,24 @@ def _pre_stop_hook(job: dict) -> None:
         "preStop": {"tcpSocket": {"host": "10.0.0.1", "port": 5432}}}
 
 
+def _parallel_pods(job: dict) -> None:
+    job["spec"]["parallelism"] = 2
+
+
+def _many_completions(job: dict) -> None:
+    job["spec"]["completions"] = 3
+
+
+def _retried_pod(job: dict) -> None:
+    job["spec"]["backoffLimit"] = 2
+
+
+def _suspended_at_create(job: dict) -> None:
+    # K-10: what a Kueue managing queue-less Jobs (or another controller)
+    # does to a postgres-mode Job before validation.
+    job["spec"]["suspend"] = True
+
+
 def _over_long_job_deadline(job: dict) -> None:
     job["spec"]["activeDeadlineSeconds"] = 10 * 86_400
 
@@ -135,6 +172,12 @@ def _provreq_annotation(job: dict) -> None:
 
 def _drop_queue_label(job: dict) -> None:
     del job["metadata"]["labels"][QUEUE_LABEL]
+
+
+def _queue_label(job: dict) -> None:
+    # K-10: a Kueue-mode Job in a namespace whose runs Postgres admits (the
+    # mode mismatch the other way round from [queue-label]).
+    job["metadata"]["labels"][QUEUE_LABEL] = "process-runs"
 
 
 def _unknown_priority(job: dict) -> None:
@@ -238,8 +281,9 @@ def _foreign_env_from(job: dict) -> None:
 
 JOB_RULES: tuple[JobRule, ...] = (
     # Without a queue label Kueue does not suspend the Job either.
-    JobRule("queue-label", "queue label", _drop_queue_label, also=(_SUSPENDED,)),
-    JobRule("priority-class", "priority class", _unknown_priority),
+    JobRule("queue-label", "queue label", _drop_queue_label, also=(_SUSPENDED,),
+            modes=KUEUE_ONLY),
+    JobRule("priority-class", "priority class", _unknown_priority, modes=KUEUE_ONLY),
     JobRule("run-labels", "run labels", _scanner_process_run),
     JobRule("run-labels", "run labels", _scan_shaped_process_job),
     JobRule("template-labels", "template labels", _template_says_otherwise),
@@ -260,23 +304,35 @@ JOB_RULES: tuple[JobRule, ...] = (
     JobRule("env-from", "envFrom", _foreign_env_from),
     JobRule("env-from", "envFrom", _config_map_env_from),
     JobRule("env-from", "envFrom", _prefixed_env_from),
-    JobRule("kueue-keys", "kueue keys", _prebuilt_workload),
-    JobRule("kueue-keys", "kueue keys", _kueue_template_annotation),
-    JobRule("kueue-keys", "kueue keys", _provreq_annotation),
+    JobRule("kueue-keys", "kueue keys", _prebuilt_workload, modes=KUEUE_ONLY),
+    JobRule("kueue-keys", "kueue keys", _kueue_template_annotation, modes=KUEUE_ONLY),
+    JobRule("kueue-keys", "kueue keys", _provreq_annotation, modes=KUEUE_ONLY),
+    # K-10: where Postgres admits, no key in Kueue's domains at all.
+    JobRule("no-kueue-keys", "no kueue keys", _queue_label, modes=POSTGRES_ONLY),
+    JobRule("no-kueue-keys", "no kueue keys", _kueue_template_annotation, modes=POSTGRES_ONLY),
+    JobRule("no-kueue-keys", "no kueue keys", _provreq_annotation, modes=POSTGRES_ONLY),
     JobRule("placement", "placement", _pinned_node),
     JobRule("host", "host", _host_aliases),
     JobRule("resources", "resources", _under_declared_cpu),
     JobRule("deadlines", "deadlines", _no_job_deadline),
     JobRule("deadlines", "deadlines", _over_long_job_deadline),
     JobRule("deadlines", "deadlines", _long_grace),
+    # K-10 review: one pod, run once, in both modes (the API server defaults
+    # an absent field before admission, so the violations set values).
+    JobRule("single-pod", "single pod", _parallel_pods),
+    JobRule("single-pod", "single pod", _many_completions),
+    JobRule("single-pod", "single pod", _retried_pod),
+    # K-10 review: where Postgres admits, a suspended Job would never run.
+    JobRule("not-suspended", "not suspended", _suspended_at_create, modes=POSTGRES_ONLY),
     JobRule("no-probes", "probes", _liveness_probe),
     JobRule("no-probes", "probes", _pre_stop_hook),
     # Owned by a run Job but not its controller: Kueue still suspends it.
     JobRule("no-owner", "owner references", _owner(controller=False), owner=True),
     # Controlled by a run Job: Kueue leaves it unsuspended, so [suspended]
-    # (earlier in the policy) is what the API server reports.
+    # (earlier in the policy) is what the API server reports. Without Kueue
+    # the same owner breaks only [no-owner], which the entry above covers.
     JobRule("suspended", "suspended", _owner(controller=True), owner=True,
-            also=(("no-owner", "owner references"),)),
+            also=(("no-owner", "owner references"),), modes=KUEUE_ONLY),
 )
 
 
@@ -361,10 +417,28 @@ SECRET_RULES: tuple[SecretRule, ...] = (
     SecretRule("secret-type", "secret type", _token_secret),
 )
 
-RULE_IDS: frozenset[str] = frozenset(
-    [i for r in JOB_RULES for i in r.rule_ids] + [r.rule_id for r in POD_UPDATE_RULES]
-    + [r.rule_id for r in SECRET_RULES]
-)
+def _check_modes(mode: str) -> None:
+    if mode not in MODES:
+        raise ValueError(f"unknown admission mode {mode!r}; one of {MODES}")
+
+
+def rules_for(mode: str) -> tuple[JobRule, ...]:
+    """K-10: the Job rules of ``mode``'s admission policy, in table order."""
+    _check_modes(mode)
+    return tuple(r for r in JOB_RULES if mode in r.modes)
+
+
+def rule_ids_for(mode: str) -> frozenset[str]:
+    """Every rule id in ``mode``'s admission policy file (all three policies;
+    the pod-update and Secret rules are the same in both modes)."""
+    return frozenset(
+        [i for r in rules_for(mode) for i in r.rule_ids]
+        + [r.rule_id for r in POD_UPDATE_RULES] + [r.rule_id for r in SECRET_RULES]
+    )
+
+
+#: Every rule id of either mode.
+RULE_IDS: frozenset[str] = rule_ids_for("kueue") | rule_ids_for("postgres")
 
 
 def rule_id_of(message: str) -> str | None:

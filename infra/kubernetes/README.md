@@ -12,13 +12,21 @@ spec §6.3; tracking issue #13.
 | `pipeline-role.yaml` | Role `stac-higher-pipeline`: exactly the verbs the executor calls (the file's comment lists why each exists) |
 | `pipeline-rolebinding.yaml` | Binds the Role to the chart's pipeline ServiceAccount `stac-higher-pipeline` in `stac-higher` |
 | `runs-default-deny.yaml` | NetworkPolicy `stac-higher-runs-default-deny`: every run pod, no ingress, no egress (K-6; the executor's isolation precondition) |
+| `postgres-admission/admission-policy.yaml` | K-10, postgres admission mode only: the runs namespace's admission policies without Kueue's rules (below) |
+| `postgres-admission/pipeline-role.yaml` | K-10, postgres admission mode only: `pipeline-role.yaml` without its Kueue grants; replaces it in that mode |
+
+The files carry the names of the release in namespace `stac-higher`; the
+chart renders a release in another namespace with its own runs namespace and
+cluster-scoped names (R-12, chart README "Several releases in one cluster").
 
 `kubectl apply -f infra/kubernetes/` creates those five objects and nothing
-else: no allow policy, LocalQueue, Kueue object or admission policy. The
+else (it does not descend into `postgres-admission/`): no allow policy,
+LocalQueue, Kueue object or admission policy. The
 Kueue objects and the admission policy are K-6's (`infra/kueue/`); the allow
 policies are R-8's (#144); what each must provide is below. K-6's kind leg
 (`.github/workflows/kind.yml`) applies this directory to a kind cluster
-as-is.
+as-is; its `postgres` leg (K-10) then applies `postgres-admission/` and
+installs no Kueue (`scripts/kind-up.sh <out-dir> postgres`).
 
 ## Rules
 
@@ -44,6 +52,40 @@ as-is.
   `stac-higher-runs`) and `PROCESS_K8S_RUN_SERVICE_ACCOUNT` (default
   `stac-higher-run`). For a release in another namespace, edit the
   RoleBinding's subject.
+
+## Postgres admission mode (K-10)
+
+With `PROCESS_K8S_ADMISSION=postgres` (the chart's `processRuns.admission`)
+Kueue is not installed or not used: the pipeline's claim admits each run
+against its profile's `backend.kubernetes.capacity`, Jobs carry no Kueue
+label and are never suspended, and no Workload is read or watched. Two files
+in `postgres-admission/` take the place of their Kueue-mode counterparts:
+
+- **`postgres-admission/pipeline-role.yaml` replaces `pipeline-role.yaml`.**
+  The same Role (name, namespace, every other rule) without the
+  `kueue.x-k8s.io` `workloads` grant, which that mode never uses; the
+  necessity test runs one lifecycle per mode against its own Role.
+- **`postgres-admission/admission-policy.yaml` replaces
+  `infra/kueue/common/admission-policy.yaml`.** The same three policies and
+  bindings, minus the four rules that assume Kueue (`[queue-label]`,
+  `[priority-class]`, `[kueue-keys]`, `[suspended]`), plus `[no-kueue-keys]`
+  (no label or annotation in Kueue's domains on a run Job or its pods) and
+  `[not-suspended]` (a run Job arrives unsuspended: a Kueue installed with
+  `manageJobsWithoutQueueName: true`, or another controller suspending Jobs
+  at create, is refused naming the rule). Every shape rule, `[single-pod]`
+  and `[no-owner]` stay (`[no-owner]`'s message worded for this mode). A pipeline and cluster in different modes
+  fail the first Job at create, either way round, with the rule's id.
+
+So in this mode: apply `namespace.yaml`, this directory's top-level files,
+then `postgres-admission/` (which overwrites the Role), and a ResourceQuota
+on the runs namespace: the chart renders one from its values
+(`templates/runs-quota.yaml`, chart README "ResourceQuota (postgres
+mode)"); it is the cluster-side bound on what the pipeline identity can
+run there. Nothing from `infra/kueue/` is needed. The chart renders both with
+`processRuns.admission: postgres` (the policy from a byte-identical copy in
+`files/kubernetes/postgres-admission/`, the Role as a template) under a
+drift test against these files
+(`app/src/__tests__/helm/postgres-admission.test.ts`); edit both.
 
 ## What R-8 (#144) renders
 

@@ -3,7 +3,9 @@
 # (pipeline.process.executor.PRIORITIES). interactive > triggered, so an
 # operator's test run may preempt a triggered run in the same ClusterQueue.
 # Deployment-independent. R-8 renders this from the chart with a drift test —
-# edit both.
+# edit both. The names here are the legacy release's (namespace stac-higher);
+# for a release in another namespace the chart renders them as
+# <namespace>-runs-interactive and <namespace>-runs-triggered (R-12).
 apiVersion: kueue.x-k8s.io/v1beta2
 kind: WorkloadPriorityClass
 metadata:

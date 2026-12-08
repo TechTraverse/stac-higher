@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Collect what explains a failed kind leg (K-6). Usage:
+# Collect what explains a failed kind leg (K-6; either admission mode, K-10). Usage:
 #   scripts/kind-diagnostics.sh <out-dir> <admin-kubeconfig>
 # Every command may fail (the cluster may be half up): none stops the rest.
 #
@@ -24,8 +24,13 @@ kind export logs "$out/kind-logs" --name stac-higher >/dev/null 2>&1 || true
 save versions.txt k version
 save nodes.txt k get nodes -o wide
 save node-describe.txt k describe nodes
-save runs-objects.yaml k -n "$RUNS_NS" get jobs,pods,workloads.kueue.x-k8s.io,localqueues.kueue.x-k8s.io -o yaml
+save runs-objects.yaml k -n "$RUNS_NS" get jobs,pods -o yaml
+# K-10: apart, so a cluster without Kueue (postgres admission) still dumps its
+# Jobs and pods; the Kueue files then say only that the API does not exist.
+save runs-kueue-objects.yaml k -n "$RUNS_NS" get workloads.kueue.x-k8s.io,localqueues.kueue.x-k8s.io -o yaml
 save runs-events.txt k -n "$RUNS_NS" get events --sort-by=.lastTimestamp
+# K-10 review: the postgres leg's ResourceQuota (none in the kueue leg).
+save runs-resourcequota.txt k -n "$RUNS_NS" describe resourcequota
 save runs-pods-describe.txt k -n "$RUNS_NS" describe pods
 save all-events.txt k get events -A --sort-by=.lastTimestamp
 save networkpolicies.yaml k get networkpolicies -A -o yaml

@@ -1,0 +1,49 @@
+# K-10: kind-kueue.yaml's values with processRuns.admission: postgres, for the kind leg that runs without Kueue
+# (scripts/kind-up.sh renders the placement policy, the pipeline environment and the runs namespace's
+# ResourceQuota from it). The profile set is infra/hardware-profiles/kind.json without backend.kubernetes.queue:
+# in postgres mode the chart derives backend.kubernetes.capacity (plan D1; 1 for the kind quota) and no queue (run
+# Jobs name none), so the file must say the same. postgres-admission.test.ts checks this file equals
+# kind-kueue.yaml plus the mode, the capacity and the existing-pool family, minus the queue, and that the render
+# reproduces kind.json so; keep the three in step.
+# K-11 (#271, plan D8): a second family, existing-pool, placed explicitly as on a node pool the chart does not own:
+# the kind node's own label and two tolerations of taints no node has, keys outside stac-higher.io; no profile maps
+# to it, and it states its capacity (plan D4). The postgres leg's kind tests (tests/_kind.py) read its placement
+# from this file and run a Job on it. kind-kueue.yaml has no such family: in kueue mode the chart refuses it beside
+# cpu-default, whose flavor (no labels, no taints) Kueue could assign its runs.
+processRuns:
+  admission: postgres
+  families:
+    cpu-default:
+      dedicatedNodes: false
+      quota: { cpu: 1, memoryGi: 4, gpus: 0 }
+    existing-pool:
+      placement:
+        nodeSelector: { kubernetes.io/os: linux }
+        tolerations:
+          - { key: example.com/shared-pool, operator: Exists, effect: NoSchedule }
+          - { key: example.com/capacity, operator: Equal, value: spot, effect: NoExecute }
+      quota: { cpu: 1, memoryGi: 4, gpus: 0 }
+      capacity: 1
+  nodes:
+    enabled: false
+config:
+  hardwareProfiles:
+    version: 1
+    profiles:
+      - id: standard
+        label: Standard
+        description: "kind CI: one CPU of quota in total, so a second run waits for capacity."
+        tier: cpu
+        accelerator: null
+        cpu: { min: 0.25, max: 1, default: 1 }
+        memory_mb: { min: 128, max: 1024, default: 512 }
+        gpu_count: null
+        max_queue_wait_seconds: 600
+        image: null
+        backend:
+          kubernetes:
+            node_selector: {}
+            tolerations: []
+            runtime_class: null
+            extended_resources: {}
+            capacity: 1

@@ -5,8 +5,10 @@ pinned by plain dict assertions, no I/O."""
 from __future__ import annotations
 
 import base64
+import dataclasses
 import json
 import logging
+import re
 
 import pytest
 
@@ -313,6 +315,50 @@ def test_isolation_problem():
     assert km.isolation_problem({"spec": None}, "ns")
 
 
+def test_isolation_problem_names_the_configured_policy():
+    """R-12: the problem names the policy the executor was configured to read."""
+    other = km.isolation_problem(None, "ns", "other-deny")
+    assert "'other-deny'" in other and km.DEFAULT_DENY_POLICY not in other
+    assert f"{km.DEFAULT_DENY_POLICY!r}" in km.isolation_problem(None, "ns")
+
+
+CUSTOM_CLASSES = {"interactive": "x-runs-interactive", "triggered": "x-runs-triggered"}
+
+
+def test_the_priority_label_names_the_configured_class():
+    """R-12: a run's logical priority maps to its release's WorkloadPriorityClass;
+    a scan's (triggered) too."""
+    assert dict(km.DEFAULT_PRIORITY_CLASSES) == {"interactive": "interactive",
+                                                 "triggered": "triggered"}
+    ctx = dataclasses.replace(CTX, priority_classes=CUSTOM_CLASSES)
+    interactive = km.build_job(_spec(priority="interactive"), name=NAME, ctx=ctx,
+                               pull_secret=None)
+    triggered = km.build_job(_spec(priority="triggered"), name=NAME, ctx=ctx, pull_secret=None)
+    scan = km.build_job(
+        _spec(kind="image_scan", run_id=SCAN, process_id="img-1", profile=None,
+              image="stac-higher-image-scanner:local", priority="interactive"),
+        name=km.job_name("image_scan", SCAN, "ffffff"), ctx=ctx, pull_secret=None,
+    )
+    assert [j["metadata"]["labels"][km.PRIORITY_LABEL] for j in (interactive, triggered, scan)] == [
+        "x-runs-interactive", "x-runs-triggered", "x-runs-triggered",
+    ]
+
+
+def test_an_unknown_priority_passes_through_for_the_policy_to_refuse():
+    """R-12: a priority outside the mapping is labelled as given, so the
+    admission policy's [priority-class] refuses the Job and the run dies naming
+    it (the kind case test_a_run_with_an_unknown_priority_dies_rather_than_requeues),
+    instead of build_job raising before submit."""
+    for classes in (km.DEFAULT_PRIORITY_CLASSES, CUSTOM_CLASSES):
+        ctx = dataclasses.replace(CTX, priority_classes=classes)
+        job = km.build_job(_spec(priority="urgent"), name=NAME, ctx=ctx, pull_secret=None)
+        assert job["metadata"]["labels"][km.PRIORITY_LABEL] == "urgent"
+    # Postgres mode: no Kueue label at all, whatever the mapping.
+    pg = dataclasses.replace(ctx, admission="postgres")
+    assert km.PRIORITY_LABEL not in km.build_job(
+        _spec(), name=NAME, ctx=pg, pull_secret=None)["metadata"]["labels"]
+
+
 def test_a_scan_job():
     spec = _spec(kind="image_scan", run_id=SCAN, process_id="img-1", profile=None,
                  image="stac-higher-image-scanner:local", priority="interactive")
@@ -409,3 +455,72 @@ def test_a_preempted_workload_still_holding_quota_reads_pending():
 
     state = _job_state(job, workload, None, now=dt.datetime.now(dt.UTC))
     assert (state.phase, state.detail) == ("pending_capacity", "preempted: m")
+
+
+# -- K-10: postgres admission mode (plan D2, D3) ---------------------------------
+
+PG_CTX = dataclasses.replace(CTX, admission="postgres")
+SCAN_PLACEMENT = _profile({
+    "node_selector": {"stac-higher.io/flavor": "cpu-default"},
+    "tolerations": [{"key": "stac-higher.io/runs", "operator": "Equal", "value": "true",
+                     "effect": "NoSchedule"}],
+    "runtime_class": "gvisor",
+}).kubernetes
+KUEUE_DOMAIN = re.compile(r"^([^/]*\.)?kueue\.x-k8s\.io/")
+
+
+def _scan_spec():
+    return _spec(kind="image_scan", run_id=SCAN, process_id="img-1", profile=None,
+                 image="stac-higher-image-scanner:local")
+
+
+def _keys(job: dict) -> list[str]:
+    template = job["spec"]["template"]["metadata"]
+    return [*job["metadata"].get("labels", {}), *job["metadata"].get("annotations", {}),
+            *template.get("labels", {}), *template.get("annotations", {})]
+
+
+def test_the_admission_mode_defaults_to_kueue():
+    assert CTX.admission == "kueue" and CTX.scan_placement is None
+
+
+def test_a_postgres_mode_job_carries_no_kueue_key_and_is_otherwise_the_same():
+    for spec_ in (_spec(priority="interactive"), _spec(profile=None), _scan_spec()):
+        name = km.job_name(spec_.kind, spec_.run_id, "a1b2c3")
+        kueue = km.build_job(spec_, name=name, ctx=CTX, pull_secret=None)
+        postgres = km.build_job(spec_, name=name, ctx=PG_CTX, pull_secret=None)
+        assert [k for k in _keys(postgres) if KUEUE_DOMAIN.match(k)] == []
+        assert "kueue.x-k8s.io" not in json.dumps(postgres)
+        assert "suspend" not in postgres["spec"]
+        if spec_.kind == "process":  # a scan differs in its placement too (below)
+            del kueue["metadata"]["labels"][km.QUEUE_LABEL]
+            del kueue["metadata"]["labels"][km.PRIORITY_LABEL]
+            assert postgres == kueue
+
+
+def test_a_kueue_mode_job_ignores_the_scan_placement():
+    """Kueue mode is byte-identical: the flavor places a scan (I-195)."""
+    with_placement = dataclasses.replace(CTX, admission="kueue", scan_placement=SCAN_PLACEMENT)
+    for spec_ in (_spec(priority="interactive"), _spec(profile=None), _scan_spec()):
+        name = km.job_name(spec_.kind, spec_.run_id, "a1b2c3")
+        assert km.build_job(spec_, name=name, ctx=with_placement, pull_secret=None) == (
+            km.build_job(spec_, name=name, ctx=CTX, pull_secret=None))
+    pod = _pod(km.build_job(_scan_spec(), name=NAME, ctx=with_placement, pull_secret=None))
+    for absent in ("nodeSelector", "tolerations", "runtimeClassName"):
+        assert absent not in pod
+
+
+def test_a_postgres_mode_scan_carries_the_scan_placement():
+    ctx = dataclasses.replace(PG_CTX, scan_placement=SCAN_PLACEMENT)
+    pod = _pod(km.build_job(_scan_spec(), name=NAME, ctx=ctx, pull_secret=None))
+    assert pod["nodeSelector"] == {"stac-higher.io/flavor": "cpu-default"}
+    assert pod["tolerations"] == [{"key": "stac-higher.io/runs", "operator": "Equal",
+                                   "value": "true", "effect": "NoSchedule"}]
+    assert pod["runtimeClassName"] == "gvisor"
+    # Without a configured placement a scan carries none (a kind cluster).
+    bare = _pod(km.build_job(_scan_spec(), name=NAME, ctx=PG_CTX, pull_secret=None))
+    for absent in ("nodeSelector", "tolerations", "runtimeClassName"):
+        assert absent not in bare
+    # A run with a profile is placed by its profile, never by the scan placement.
+    run = _pod(km.build_job(_spec(), name=NAME, ctx=ctx, pull_secret=None))
+    assert run["nodeSelector"] == {"stac-higher.io/flavor": "gpu-l4"}

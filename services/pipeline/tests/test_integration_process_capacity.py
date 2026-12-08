@@ -33,7 +33,7 @@ import psycopg
 import pytest
 
 from pipeline.process.hardware import DEFAULT_HARDWARE_PROFILE
-from pipeline.process.ledger import CAPACITY_RETRY_SECONDS
+from pipeline.process.ledger import CAPACITY_RETRY_SECONDS, capacity_detail
 from pipeline.process.repo import PgProcessRepo
 
 DATABASE_URL = os.environ.get("DATABASE_URL")
@@ -276,6 +276,64 @@ async def test_two_concurrent_claims_never_admit_past_capacity(slot):
             PgProcessRepo(DATABASE_URL).claim_run(a, now, capacities=caps),
             PgProcessRepo(DATABASE_URL).claim_run(b, now - dt.timedelta(milliseconds=50),
                                                   capacities=caps),
+        )
+        assert sum(r is not None for r in results) == 1
+        assert await _admitted(profile) == 1
+        await _exec("DELETE FROM stac_higher.process_runs WHERE id IN (%s, %s)", (a, b))
+
+
+def _kubernetes_one_slot(profile_id):
+    """K-10: a profile set whose ``profile_id`` has a Kubernetes capacity of
+    one (and a Docker capacity the claim must not read)."""
+    from pipeline.process.hardware import parse_hardware_profiles
+
+    def doc(pid, backend):
+        return {
+            "id": pid, "label": pid, "description": "", "tier": "cpu", "accelerator": None,
+            "cpu": {"min": 1, "max": 1, "default": 1},
+            "memory_mb": {"min": 128, "max": 512, "default": 512}, "gpu_count": None,
+            "max_queue_wait_seconds": 60, "image": None, "backend": backend,
+        }
+
+    return parse_hardware_profiles({"version": 1, "profiles": [
+        doc(DEFAULT_HARDWARE_PROFILE, {}),
+        doc(profile_id, {"kubernetes": {"capacity": 1}, "docker": {"capacity": 5}}),
+    ]})
+
+
+async def test_a_kubernetes_profile_with_one_slot_admits_one_run(slot):
+    """K-10 (plan D1/D2, review focus 4): in postgres admission mode the
+    claim admits Kubernetes runs against ``backend.kubernetes.capacity``
+    under the same per-profile advisory lock, sequentially and racing."""
+    from pipeline.process.hardware import kubernetes_capacities
+
+    profile = slot["profiles"]["one"]
+    caps = kubernetes_capacities(_kubernetes_one_slot(profile))
+    assert caps[profile] == 1
+    repo = PgProcessRepo(DATABASE_URL)
+    first, second = await _run(slot), await _run(slot)
+    now = dt.datetime.now(dt.UTC)
+
+    claimed = await repo.claim_run(first, now, capacities=caps, backend="kubernetes")
+    assert claimed is not None and claimed.id == first
+    status, phase, _, _, backend, attempts = await _row(first)
+    assert (status, phase, backend, attempts) == ("running", "starting", "kubernetes", 1)
+
+    assert await repo.claim_run(second, now, capacities=caps, backend="kubernetes") is None
+    status, phase, detail, next_attempt_at, backend, attempts = await _row(second)
+    assert (status, phase, backend, attempts) == ("queued", "pending_capacity", None, 0)
+    assert detail == capacity_detail(profile, 1)
+    assert next_attempt_at == now + dt.timedelta(seconds=CAPACITY_RETRY_SECONDS)
+    await _exec("DELETE FROM stac_higher.process_runs WHERE id IN (%s, %s)", (first, second))
+
+    for _ in range(10):
+        a, b = await _run(slot), await _run(slot)
+        now = dt.datetime.now(dt.UTC)
+        results = await asyncio.gather(
+            PgProcessRepo(DATABASE_URL).claim_run(a, now, capacities=caps, backend="kubernetes"),
+            PgProcessRepo(DATABASE_URL).claim_run(
+                b, now - dt.timedelta(milliseconds=50), capacities=caps, backend="kubernetes"
+            ),
         )
         assert sum(r is not None for r in results) == 1
         assert await _admitted(profile) == 1

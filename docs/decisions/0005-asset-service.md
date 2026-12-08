@@ -4,6 +4,14 @@
 - **Owners:** asset service (app) + platform storage (pipeline)
 - **Related:** ROADMAP §3 ("Asset access"), §5.3, §6.2/§6.3, Phase 3; ADR 0002 (read-visibility)
 
+> **Amended 2026-12-03 by PR #248 (#214):** decision 2 (direct-to-canonical UI
+> uploads) holds, narrowed. Direct mode is **browser-session only** (a
+> bearer-token caller gets `403 canonical_uploads_session_only`; machine
+> clients use staged push mode), and it is no longer unchecked: the owning
+> group (unowned = any operator, ADR 0003) and not-`archived` (ADR 0011)
+> preconditions run before any link is minted, and the audit row records the
+> collection and item. `externally_writable` still gates only staged push.
+
 ## Context
 
 Phase 3 puts item asset bytes behind the app instead of exposing storage

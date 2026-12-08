@@ -16,6 +16,9 @@ real values; see [`../../terraform/README.md`](../../terraform/README.md).
 The GHCR credentials secret is looked up by name; the deployment creates it
 (see the registry module README).
 
+`permissions_boundary_arn` (default `null`) is passed to the composition, which
+sets it as the permissions boundary of every IAM role and user it creates.
+
 ## Rendering the chart values
 
 ```bash

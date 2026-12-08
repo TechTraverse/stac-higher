@@ -18,10 +18,13 @@
  *   0003/M2-E group rule, and not `archived` for item writes. Without this
  *   the enforced-mode `X-BFF-Auth` exemption (§5.2/ADR 0015) would let any
  *   bearer operator write into ANY collection through the brokered route
- *   (review residual R1). Session-cookie callers are untouched — the browser
- *   UI keeps writing to every collection it manages (ADR 0008's obligation);
- *   the split is on HOW the identity arrived (`locals.bearerToken` is set
- *   only for bearer-derived identities), not on who it is.
+ *   (review residual R1). Session-cookie callers share only the GROUP rule
+ *   (issue #213: the role check proves "operator", not membership of the
+ *   owning group) for writes to an existing collection; `externally_writable`
+ *   and the no-create rule stay bearer-only (the browser UI keeps writing to
+ *   every collection its groups manage — ADR 0008's obligation). The split
+ *   is on HOW the identity arrived (`locals.bearerToken` is set only for
+ *   bearer-derived identities).
  * - Bodies containing `staging://` hrefs are pre-validated synchronously
  *   (grammar, §4.2 session rules, `collection` field, light shape — Tier 0
  *   of §6.3) and, on a PUT to an existing item, the current stored document
@@ -45,10 +48,13 @@ import type { APIRoute } from "astro";
 import { getAuthConfig } from "@/lib/auth/config";
 import { readSession } from "@/lib/auth/session";
 import { authzError } from "@/lib/authz/guard";
+import { canManageCollection } from "@/lib/associations/access";
 import { isAdmin } from "@/lib/authz/permissions";
 import {
   builtinCatalogUrl,
+  decodeCatalogSegment,
   matchCatalogTransaction,
+  rawCatalogPath,
 } from "@/lib/catalog/transactions";
 import { getCollectionSettings } from "@/lib/collections/settings";
 import { CUBE_ITEM_ID, isCubeItemId, writtenItemIds } from "@/lib/cubes/reserved";
@@ -78,8 +84,86 @@ function pathIds(path: string): { collection: string; item: string | null } | nu
   return null;
 }
 
-const handler: APIRoute = async ({ params, request, cookies, locals }) => {
-  const path = (params.path ?? "").replace(/\/+$/, "");
+/**
+ * Ids are decoded ONCE here and everything after — ownership check, settings
+ * lookups, GC marks, body comparison — works on the decoded value; the
+ * upstream URL is rebuilt with `encodeURIComponent(decoded)`. The raw
+ * (still-encoded) pathname is the source, not Astro's `params.path`, because
+ * Astro `decodeURI`s repeatedly (so `%253F` would arrive as `%3F`) and leaves
+ * reserved characters encoded: decoding that again would conflate ids. The
+ * permission guard reads the same raw pathname. A decoded id is refused if
+ * empty, `.`/`..`, or containing `/ \ ? #` or a control character; every
+ * other character (`: @ & = + $ , ; %`, spaces, unicode) is legal HERE, because
+ * `encodeURIComponent` on the way out is lossless — but the default login
+ * proxy (per review; not verified here) refuses decoded paths containing `%`
+ * or `;`, so such ids may still fail in front of this route.
+ */
+// eslint-disable-next-line no-control-regex
+const UNSAFE_ID = /[\u0000-\u001f\u007f/\\?#]/;
+function decodeIdSegment(raw: string): string | null {
+  const id = decodeCatalogSegment(raw);
+  if (id === null) return null;
+  return id === "" || id === "." || id === ".." || UNSAFE_ID.test(id) ? null : id;
+}
+
+/** Why a write body names a different target than the path, or null. */
+function bodyTargetMismatch(
+  doc: unknown,
+  method: string,
+  ids: { collection: string; item: string | null },
+  resourceType: "catalog_collection" | "catalog_item",
+): string | null {
+  if (typeof doc !== "object" || doc === null) return null;
+  if (Array.isArray(doc)) {
+    // JSON Patch: refuse operations that retarget or replace the document.
+    if (method !== "PATCH") return null;
+    for (const op of doc) {
+      const p = (op as { path?: unknown } | null)?.path;
+      if (p === "" || p === "/id" || p === "/collection") {
+        return `JSON Patch operations on '${String(p) || "(whole document)"}' are not allowed — the target is fixed by the URL`;
+      }
+    }
+    return null;
+  }
+  const body = doc as Record<string, unknown>;
+  if (resourceType === "catalog_collection") {
+    // The catalog may act on the BODY id, so a full-document PUT must name
+    // the URL's collection; merge-patch (PATCH) may omit it.
+    if (
+      (method === "PUT" && body.id !== ids.collection) ||
+      (body.id !== undefined && body.id !== ids.collection)
+    ) {
+      return `Body id must match the collection in the URL ("${ids.collection}")`;
+    }
+    return null;
+  }
+  const features = Array.isArray(body.features) ? body.features : [];
+  for (const f of [body, ...features]) {
+    const c = (f as { collection?: unknown } | null)?.collection;
+    if (c !== undefined && c !== ids.collection) {
+      return `Item collection must match the collection in the URL ("${ids.collection}")`;
+    }
+  }
+  if (ids.item !== null && body.id !== undefined && body.id !== ids.item) {
+    return `Body id must match the item in the URL ("${ids.item}")`;
+  }
+  return null;
+}
+
+const handler: APIRoute = async ({ request, cookies, locals }) => {
+  // Raw (still-encoded) pathname via `rawCatalogPath` — the SAME string the
+  // permission guard classifies (guard.ts `gatedPathname`), so forwarded ≡
+  // gated + audited. There is deliberately NO fallback to Astro's decoded
+  // `params.path`: a request whose raw pathname is not literally under
+  // /api/catalog/ (e.g. an encoded prefix such as /api/%63atalog/) would be
+  // classified by the guard on a different view, so it is refused here.
+  const rawPath = rawCatalogPath(request.url);
+  if (rawPath === null) {
+    return jsonResponse(404, {
+      error: "Not a built-in-catalog transaction endpoint",
+    });
+  }
+  const path = rawPath.replace(/\/+$/, "");
   const method = request.method.toUpperCase();
   const txn = matchCatalogTransaction(method, path);
   if (!txn) {
@@ -88,7 +172,28 @@ const handler: APIRoute = async ({ params, request, cookies, locals }) => {
     });
   }
 
-  const ids = pathIds(path);
+  const rawIds = pathIds(path);
+  let ids: { collection: string; item: string | null } | null = null;
+  if (rawIds) {
+    const collection = decodeIdSegment(rawIds.collection);
+    const item = rawIds.item === null ? null : decodeIdSegment(rawIds.item);
+    if (collection === null || (rawIds.item !== null && item === null)) {
+      return jsonResponse(400, {
+        error:
+          "Collection and item ids in the URL must not be empty, '.', '..', or contain '/', '\\', '?', '#' or control characters",
+        code: "invalid_id",
+      });
+    }
+    ids = { collection, item };
+  }
+  // The upstream URL is rebuilt from the decoded, VALIDATED ids, so the id
+  // that was ownership-checked is exactly the id the catalog acts on.
+  const upstreamPath = ids
+    ? `collections/${encodeURIComponent(ids.collection)}` +
+      (txn.resourceType === "catalog_item"
+        ? `/items${ids.item !== null ? `/${encodeURIComponent(ids.item)}` : ""}`
+        : "")
+    : path;
   const bearerToken = locals.bearerToken;
   const isItemWrite = txn.resourceType === "catalog_item" && txn.action !== "delete";
 
@@ -118,6 +223,7 @@ const handler: APIRoute = async ({ params, request, cookies, locals }) => {
       return jsonResponse(503, {
         error:
           "Collection settings are unavailable — bearer catalog writes are refused until they can be checked",
+        code: "settings_unavailable",
       });
     }
     if (
@@ -143,21 +249,51 @@ const handler: APIRoute = async ({ params, request, cookies, locals }) => {
         code: "collection_archived",
       });
     }
-  } else if (isItemWrite && ids) {
+  } else if (ids) {
+    // Session/bypass callers writing to an EXISTING collection (update,
+    // delete, item create/update/delete) are held to the same group rule as
+    // the bearer branch and the Settings route (`canManageCollection`, ADR
+    // 0003: unowned = any operator; owned = its group or an admin). The role
+    // check upstream proves "operator", not "in the owning group". Fail
+    // CLOSED on an unreadable settings row. Only the group rule is shared
+    // with bearer callers — `externally_writable` and the no-create rule
+    // stay token-only (ADR 0015: the browser UI manages every collection it
+    // owns). POST /collections has no `ids` and is not evaluated here.
+    const auth = locals.auth;
+    if (!auth?.authenticated) {
+      return authzError(401, "unauthenticated", "Authentication required for catalog writes");
+    }
+    try {
+      if (!(await canManageCollection(auth.identity, ids.collection))) {
+        return authzError(
+          403,
+          "forbidden",
+          "This collection is owned by a group you are not a member of",
+        );
+      }
+    } catch {
+      return jsonResponse(503, {
+        error:
+          "Collection settings are unavailable — catalog writes are refused until ownership can be checked",
+        code: "settings_unavailable",
+      });
+    }
     // Archived = "delete the data, keep the record" (ADR 0009/0011): the
     // data plane of an archived collection is read-only — item writes are
     // refused while collection-metadata edits and deletes stay allowed.
-    // Session-caller posture is unchanged: best-effort on a settings error.
-    try {
-      const settings = await getCollectionSettings(ids.collection);
-      if (settings.archived) {
-        return jsonResponse(409, {
-          error: `Collection '${ids.collection}' is archived and no longer accepts item writes`,
-        });
+    // Posture unchanged: best-effort if this second read fails.
+    if (isItemWrite) {
+      try {
+        const settings = await getCollectionSettings(ids.collection);
+        if (settings.archived) {
+          return jsonResponse(409, {
+            error: `Collection '${ids.collection}' is archived and no longer accepts item writes`,
+            code: "collection_archived",
+          });
+        }
+      } catch {
+        // best-effort
       }
-    } catch {
-      // Settings unreadable (dev DB down) — don't block the write path the
-      // proxy will authorize anyway; archived enforcement is best-effort.
     }
   }
 
@@ -212,13 +348,31 @@ const handler: APIRoute = async ({ params, request, cookies, locals }) => {
     // bytes are forwarded — the parse is analysis only.
     let doc: unknown;
     try {
-      doc = JSON.parse(new TextDecoder().decode(body));
+      // Strict: UTF-8 only (fatal), BOM kept so it fails JSON.parse. The
+      // catalog's Python parser accepts bodies JS rejects (UTF-16, NaN), so
+      // for a write to an existing target an unparseable body must be
+      // refused — never forwarded unexamined.
+      doc = JSON.parse(
+        new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(body),
+      );
     } catch {
       doc = undefined;
+      if (ids && body.byteLength > 0) {
+        return jsonResponse(400, {
+          error: "Request body must be valid UTF-8 JSON",
+          code: "invalid_body",
+        });
+      }
     }
     // Z-2 (ADR 0022): `_cube` is reserved in every collection — it is a cube
     // repository's prefix, and a repository can outlive its sink row, so the
     // reservation does not depend on one (and cannot race a sink PUT).
+    if (ids) {
+      const mismatch = bodyTargetMismatch(doc, method, ids, txn.resourceType);
+      if (mismatch) {
+        return jsonResponse(400, { error: mismatch, code: "target_mismatch" });
+      }
+    }
     if (isItemWrite && ids && writtenItemIds(ids.item, doc).some(isCubeItemId)) {
       return jsonResponse(422, {
         error: `Item id '${CUBE_ITEM_ID}' is reserved for cube repositories`,
@@ -253,7 +407,7 @@ const handler: APIRoute = async ({ params, request, cookies, locals }) => {
   }
 
   const response = await forwardUpstream(
-    `${builtinCatalogUrl()}/${path}`,
+    `${builtinCatalogUrl()}/${upstreamPath}`,
     { method, headers, body },
     FORWARDED_RESPONSE_HEADERS,
   );

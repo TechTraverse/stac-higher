@@ -2,7 +2,8 @@
 
 One ``ThreadingHTTPServer`` on ``127.0.0.1:0``, plain HTTP (TLS is K-6's
 kind leg). It serves the handful of endpoints the executor calls, and it
-ENFORCES the Role in ``infra/kubernetes/pipeline-role.yaml``: a request the
+ENFORCES the Role in ``infra/kubernetes/pipeline-role.yaml`` (K-10: the
+postgres-mode tests swap in ``postgres-admission/pipeline-role.yaml``): a request the
 Role does not grant answers ``403 Forbidden`` exactly as a real authorizer
 would, so every executor test that passes against it proves the Role is
 sufficient (K5-R10), and ``used`` lets ``test_kubernetes_rbac.py`` prove
@@ -33,6 +34,8 @@ from urllib.parse import parse_qsl, urlsplit
 import yaml
 
 ROLE_PATH = Path(__file__).resolve().parents[3] / "infra" / "kubernetes" / "pipeline-role.yaml"
+#: K-10: the Role in postgres admission mode (no Kueue grants).
+POSTGRES_ROLE_PATH = ROLE_PATH.parent / "postgres-admission" / "pipeline-role.yaml"
 NAMESPACE = "stac-higher-runs"
 KUEUE_GROUP = "kueue.x-k8s.io"
 #: The Kueue API version this fake serves; pinned equal to the executor's.

@@ -1,6 +1,7 @@
 """What one run is made of on Kubernetes, as pure functions (K-5, spec §6.1).
 
-A run is ONE Job (Kueue admits it; its pod runs the image) plus ONE Secret
+A run is ONE Job (Kueue admits it, or with ``PROCESS_K8S_ADMISSION=postgres``
+the claim already has, K-10; its pod runs the image) plus ONE Secret
 carrying the run's complete environment, owned by the Job; a private user
 image adds a pull Secret. Everything here is a function of the
 :class:`~pipeline.process.executor.RunSpec`, the profile's
@@ -33,6 +34,14 @@ security-relevant shape is pinned by plain dict assertions
   registry, never through the cache.
 - ``requests == limits`` for cpu, memory and the GPU resource: what Kueue
   counts is what the pod gets (Guaranteed QoS).
+- K-10: in ``postgres`` admission mode a Job carries no key in Kueue's
+  domain (the admission policy variant refuses one, ``[no-kueue-keys]``), and
+  an image scan, which has no profile, carries ``PROCESS_K8S_SCAN_PLACEMENT``
+  (in ``kueue`` mode the flavor injects it at admission, I-195).
+- R-12: the cluster-scoped names a Job and the isolation check use come from
+  the settings, today's names by default: a run's logical priority maps to
+  its WorkloadPriorityClass through ``JobContext.priority_classes``, and
+  :func:`isolation_problem` names the policy it was given.
 """
 
 from __future__ import annotations
@@ -42,9 +51,11 @@ import json
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 
 from pipeline.process.executor import (
     IMAGE_ID_LABEL,
+    PRIORITIES,
     PROCESS_ID_LABEL,
     RUN_ID_LABEL,
     RUN_KIND_LABEL,
@@ -99,6 +110,10 @@ ENFORCEABLE_NETWORK_LEVELS = ("isolated",)
 #: starts: it selects every run pod and denies all ingress and egress, so a
 #: run gets only what R-8's additive allow policies grant.
 DEFAULT_DENY_POLICY = "stac-higher-runs-default-deny"
+#: R-12: logical priority -> the WorkloadPriorityClass a Job names; by default
+#: each names itself (another release's classes come from
+#: ``PROCESS_K8S_PRIORITY_CLASSES``).
+DEFAULT_PRIORITY_CLASSES: Mapping[str, str] = MappingProxyType({p: p for p in PRIORITIES})
 
 _UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 _JOB_NAME_RE = re.compile(rf"^stac-(run|scan)-({_UUID})-([0-9a-f]{{6}})$")
@@ -114,6 +129,12 @@ class JobContext:
     default_queue: str
     run_service_account: str
     registry_mirrors: Mapping[str, str]
+    #: K-10: ``PROCESS_K8S_ADMISSION``; ``postgres`` builds Jobs Kueue never sees.
+    admission: str = "kueue"
+    #: K-10 (plan D3): a profile-less Job's placement in ``postgres`` mode.
+    scan_placement: KubernetesBackend | None = None
+    #: R-12: logical priority -> WorkloadPriorityClass name (``kueue`` mode).
+    priority_classes: Mapping[str, str] = DEFAULT_PRIORITY_CLASSES
 
 
 def job_name(kind: str, run_id: str, suffix: str) -> str:
@@ -180,15 +201,17 @@ def network_refusal(spec: RunSpec) -> str | None:
     return None
 
 
-def isolation_problem(policy: dict | None, namespace: str) -> str | None:
-    """Why ``policy`` (the namespace's :data:`DEFAULT_DENY_POLICY`, None when
+def isolation_problem(
+    policy: dict | None, namespace: str, name: str = DEFAULT_DENY_POLICY
+) -> str | None:
+    """Why ``policy`` (the namespace's default-deny policy ``name``, None when
     absent) does not isolate run pods, or None when it does: it must select
     EVERY pod in the namespace (``podSelector: {}`` exactly -- review C5: a
     narrower selector that happens to match sample labels can select no
     real pod; the namespace holds only run pods), list both ``Ingress`` and
     ``Egress`` in ``policyTypes``, and allow nothing. This proves the object,
     not that the CNI enforces it (I-183)."""
-    where = f"namespace {namespace!r} NetworkPolicy {DEFAULT_DENY_POLICY!r}"
+    where = f"namespace {namespace!r} NetworkPolicy {name!r}"
     if policy is None:
         return f"network isolation is not in place: {where} does not exist (R-8 renders it)"
     spec = policy.get("spec") if isinstance(policy, dict) else None
@@ -210,8 +233,15 @@ def isolation_problem(policy: dict | None, namespace: str) -> str | None:
     return None
 
 
-def _block(spec: RunSpec) -> KubernetesBackend:
-    return kubernetes_backend(spec.profile) if spec.profile is not None else KubernetesBackend()
+def _block(spec: RunSpec, ctx: JobContext) -> KubernetesBackend:
+    """The profile's block; a profile-less spec (an image scan) gets the scan
+    placement in ``postgres`` mode (K-10) and nothing in ``kueue`` mode, where
+    the ResourceFlavor places it at admission (I-195)."""
+    if spec.profile is not None:
+        return kubernetes_backend(spec.profile)
+    if ctx.admission == "postgres" and ctx.scan_placement is not None:
+        return ctx.scan_placement
+    return KubernetesBackend()
 
 
 def _resources(spec: RunSpec, block: KubernetesBackend) -> dict[str, str]:
@@ -244,7 +274,7 @@ def build_job(spec: RunSpec, *, name: str, ctx: JobContext, pull_secret: str | N
     """The run's Job. Raises :class:`HardwareUnavailable` when the profile
     cannot carry the GPU count. Assumes a valid spec (``submit`` refuses an
     unpinned user image first)."""
-    block = _block(spec)
+    block = _block(spec, ctx)
     resources = _resources(spec, block)
     labels = run_labels(spec)
     priority = SCAN_PRIORITY if spec.kind == "image_scan" else spec.priority
@@ -306,17 +336,21 @@ def build_job(spec: RunSpec, *, name: str, ctx: JobContext, pull_secret: str | N
         pod["runtimeClassName"] = block.runtime_class
     if pull_secret:
         pod["imagePullSecrets"] = [{"name": pull_secret}]
+    # K-10: Kueue's two labels only where Kueue admits the Job.
+    kueue_labels = {} if ctx.admission == "postgres" else {
+        QUEUE_LABEL: block.queue or ctx.default_queue,
+        # An unknown logical priority passes through unmapped, so the
+        # admission policy's [priority-class] refuses it and the run dies
+        # naming the refusal (K-6), rather than a KeyError before submit.
+        PRIORITY_LABEL: ctx.priority_classes.get(priority, priority),
+    }
     return {
         "apiVersion": "batch/v1",
         "kind": "Job",
         "metadata": {
             "name": name,
             "namespace": ctx.namespace,
-            "labels": {
-                **labels,
-                QUEUE_LABEL: block.queue or ctx.default_queue,
-                PRIORITY_LABEL: priority,
-            },
+            "labels": {**labels, **kueue_labels},
         },
         "spec": {
             # The platform owns retry (outcome_transition), never the Job.

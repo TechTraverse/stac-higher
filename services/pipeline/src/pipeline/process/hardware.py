@@ -7,7 +7,8 @@ read. The app validates it strictly at its write gate and serves it to the
 UI; this reader is LENIENT in the established direction (an image built
 before a key was added must not brick), keeps ``backend`` opaque at parse
 time (``docker_backend`` reads the Docker block, K-3; ``kubernetes_backend``
-the Kubernetes block, K-5), and re-checks a run's
+the Kubernetes block, K-5; its ``capacity`` is read only when Postgres
+admits Kubernetes runs, K-10), and re-checks a run's
 ``hardware`` block against the bounds at launch, independently of the app.
 
 **Packaging:** the deployment set reaches the image as ``COPY --from=hardware``
@@ -111,7 +112,10 @@ _EXTENDED_RESOURCE_SOURCES = ("gpu_count",)
 class KubernetesBackend:
     """A profile's ``backend.kubernetes`` block (spec §3.4, K-5): the Kueue
     LocalQueue its runs go to (None = the deployment default), the pod's
-    placement, and which extended resource carries the GPU count."""
+    placement, which extended resource carries the GPU count, and (K-10) how
+    many runs on this profile the claim admits at once when Postgres admits
+    Kubernetes runs (``PROCESS_K8S_ADMISSION=postgres``; None = unbounded, as
+    ``docker.capacity``). Kueue mode never reads ``capacity``."""
 
     queue: str | None = None
     node_selector: Mapping[str, str] = field(default_factory=dict)
@@ -119,6 +123,7 @@ class KubernetesBackend:
     runtime_class: str | None = None
     #: resource name -> "gpu_count", e.g. {"nvidia.com/gpu": "gpu_count"}
     extended_resources: Mapping[str, str] = field(default_factory=dict)
+    capacity: int | None = None
 
 
 def _toleration(raw: Any, what: str) -> dict[str, Any]:
@@ -153,6 +158,37 @@ def _kubernetes_block(raw: Any, profile_id: str) -> KubernetesBackend:
     queue = raw.get("queue")
     if queue is not None and (not isinstance(queue, str) or not queue.strip()):
         raise HardwareProfileError(f"{what}.queue must be a non-empty string or null")
+    capacity = raw.get("capacity")
+    if capacity is not None:
+        if not _is_whole(capacity) or capacity < 1:
+            raise HardwareProfileError(f"{what}.capacity must be a positive integer or null")
+        capacity = int(capacity)
+    placement = _placement(raw, what)
+    extended = raw.get("extended_resources") or {}
+    if not isinstance(extended, dict) or not all(
+        isinstance(k, str) and k and v in _EXTENDED_RESOURCE_SOURCES
+        for k, v in extended.items()
+    ):
+        raise HardwareProfileError(
+            f"{what}.extended_resources must map resource names to "
+            f"one of {_EXTENDED_RESOURCE_SOURCES}"
+        )
+    return KubernetesBackend(
+        queue=queue,
+        extended_resources=dict(extended),
+        capacity=capacity,
+        **placement,
+    )
+
+
+#: K-10 (plan D3): the keys of ``backend.kubernetes`` that place a pod, the
+#: only ones ``PROCESS_K8S_SCAN_PLACEMENT`` may carry.
+PLACEMENT_KEYS = ("node_selector", "tolerations", "runtime_class")
+
+
+def _placement(raw: Mapping[str, Any], what: str) -> dict[str, Any]:
+    """The placement keys of a ``backend.kubernetes``-shaped object, checked;
+    ``what`` names the source in every error."""
     selector = raw.get("node_selector") or {}
     if not isinstance(selector, dict) or not all(
         isinstance(k, str) and isinstance(v, str) for k, v in selector.items()
@@ -166,24 +202,34 @@ def _kubernetes_block(raw: Any, profile_id: str) -> KubernetesBackend:
         not isinstance(runtime_class, str) or not runtime_class.strip()
     ):
         raise HardwareProfileError(f"{what}.runtime_class must be a non-empty string or null")
-    extended = raw.get("extended_resources") or {}
-    if not isinstance(extended, dict) or not all(
-        isinstance(k, str) and k and v in _EXTENDED_RESOURCE_SOURCES
-        for k, v in extended.items()
-    ):
-        raise HardwareProfileError(
-            f"{what}.extended_resources must map resource names to "
-            f"one of {_EXTENDED_RESOURCE_SOURCES}"
-        )
-    return KubernetesBackend(
-        queue=queue,
-        node_selector=dict(selector),
-        tolerations=tuple(
+    return {
+        "node_selector": dict(selector),
+        "tolerations": tuple(
             _toleration(t, f"{what}.tolerations[{i}]") for i, t in enumerate(tolerations)
         ),
-        runtime_class=runtime_class,
-        extended_resources=dict(extended),
-    )
+        "runtime_class": runtime_class,
+    }
+
+
+def parse_scan_placement(raw: str) -> KubernetesBackend:
+    """K-10 (plan D3): ``PROCESS_K8S_SCAN_PLACEMENT``, the placement an image
+    scan's Job carries when Postgres admits Kubernetes runs (with Kueue the
+    flavor injects it at admission, I-195). A JSON object holding only
+    :data:`PLACEMENT_KEYS`, each checked as in ``backend.kubernetes``; the
+    result has no queue, capacity or extended resources."""
+    what = "PROCESS_K8S_SCAN_PLACEMENT"
+    try:
+        doc = json.loads(raw)
+    except ValueError as err:
+        raise HardwareProfileError(f"{what} must be a JSON object: {err}") from err
+    if not isinstance(doc, dict):
+        raise HardwareProfileError(f"{what} must be a JSON object")
+    unknown = sorted(set(doc) - set(PLACEMENT_KEYS))
+    if unknown:
+        raise HardwareProfileError(
+            f"{what} may carry only {list(PLACEMENT_KEYS)}, got unknown keys {unknown}"
+        )
+    return KubernetesBackend(**_placement(doc, what))
 
 
 @dataclass(frozen=True)
@@ -401,3 +447,10 @@ def docker_capacities(profiles: HardwareProfileSet) -> dict[str, int | None]:
     """profile id -> its per-host capacity (None = unbounded): what the claim
     statements admit against (K-3)."""
     return {p.id: p.docker.capacity for p in profiles.profiles}
+
+
+def kubernetes_capacities(profiles: HardwareProfileSet) -> dict[str, int | None]:
+    """profile id -> its ``backend.kubernetes.capacity`` (None = unbounded):
+    what the claim admits Kubernetes runs against when Postgres, not Kueue,
+    admits them (K-10, plan D1)."""
+    return {p.id: p.kubernetes.capacity for p in profiles.profiles}

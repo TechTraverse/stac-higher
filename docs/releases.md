@@ -315,6 +315,27 @@ deploy:
 Argo CD and Flux take the same chart ref and version: see "Install paths" in
 the [chart README](../infra/helm/stac-higher/README.md).
 
+## Upgrade notes
+
+What a deployment must do before moving to a tag, under the first tag that
+needs it. "Unreleased" holds the notes for the next tag, and takes that
+tag's name when it is cut.
+
+### Unreleased
+
+- **Chart: a release outside namespace `stac-higher` is renamed.** A
+  release installed outside namespace `stac-higher` by an earlier chart gets
+  its runs namespace and its cluster-scoped objects (ClusterQueue, priority
+  classes, admission policies, NodeClass, NodePools) renamed on upgrade
+  (`<namespace>-runs…`). Drain runs first (stop triggers, wait until no run
+  is `running`): Helm deletes the old runs namespace with its Jobs and
+  Secrets. `processRuns.namespace: stac-higher-runs` and
+  `nodes.nodeClass.name: stac-higher-runs` keep those two names; in kueue
+  mode with the runs namespace kept, delete the LocalQueue `process-runs`
+  in it before the upgrade, or the upgrade fails (its `spec.clusterQueue`
+  is immutable). The release in namespace `stac-higher` keeps its names.
+  Details: chart README, "Several releases in one cluster".
+
 ## Cutting a release (lead)
 
 These steps belong to the lead. The workflows never create tags or change

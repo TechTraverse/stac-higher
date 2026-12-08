@@ -358,3 +358,47 @@ run "db_major_version_upgrade_passed_through" {
     error_message = "db_allow_major_version_upgrade reaches aws_db_instance next to engine_version"
   }
 }
+
+# The modules' tests prove each created role and user carries the boundary;
+# these prove the composition passes it to all three modules. The outputs
+# read the resources' own attributes.
+run "permissions_boundary_unset_by_default" {
+  command = plan
+  variables {
+    enable_demo_destination = true
+  }
+  assert {
+    condition = (
+      alltrue([for k, b in module.identity.permissions_boundaries : b == null])
+      && length(module.identity.permissions_boundaries) == 5
+      && module.registry.repository_creation_role_permissions_boundary == null
+      && module.demo_destination[0].user_permissions_boundary == null
+    )
+    error_message = "no role or user carries a boundary when permissions_boundary_arn is unset"
+  }
+}
+
+run "permissions_boundary_reaches_every_principal" {
+  command = plan
+  variables {
+    enable_demo_destination  = true
+    permissions_boundary_arn = "arn:aws-us-gov:iam::000000000000:policy/boundaries/example-boundary"
+  }
+  assert {
+    condition = (
+      alltrue([for k, b in module.identity.permissions_boundaries : b == var.permissions_boundary_arn])
+      && length(module.identity.permissions_boundaries) == 5
+      && module.registry.repository_creation_role_permissions_boundary == var.permissions_boundary_arn
+      && module.demo_destination[0].user_permissions_boundary == var.permissions_boundary_arn
+    )
+    error_message = "every role and user the composition creates carries the boundary"
+  }
+}
+
+run "permissions_boundary_rejects_a_non_policy_arn" {
+  command = plan
+  variables {
+    permissions_boundary_arn = "arn:aws-us-gov:iam::000000000000:role/not-a-policy"
+  }
+  expect_failures = [var.permissions_boundary_arn]
+}

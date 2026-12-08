@@ -35,7 +35,8 @@ export const onRequest = defineMiddleware(async (context, next) => {
     pathname.startsWith("/api/alerts") ||
     pathname.startsWith("/api/channels") ||
     pathname.startsWith("/api/processes") ||
-    pathname.startsWith("/api/monitoring")
+    pathname.startsWith("/api/monitoring") ||
+    pathname.startsWith("/api/uploads")
   ) {
     await runMigrations();
   }
@@ -60,8 +61,8 @@ export const onRequest = defineMiddleware(async (context, next) => {
 
   // RBAC enforcement (ROADMAP §7): gated API mutations require
   // operator|admin and land one audit_log row each (allowed or denied).
-  // Reads stay open — no existing page or read route is gated on login in
-  // Phase 1, and the dev-bypass identity (operator) keeps existing flows
+  // Built-in catalog reads and pages stay open; `/api/proxy` and the two
+  // extension fetch utilities check login in-route (#212). The dev-bypass identity (operator) keeps existing flows
   // working without an IdP.
   return applyApiGuard(context, next);
 });

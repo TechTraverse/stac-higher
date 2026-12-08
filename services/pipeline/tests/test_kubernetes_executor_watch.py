@@ -249,3 +249,19 @@ async def test_the_watches_open_before_the_resync_is_handled(executor, fake):
     await asyncio.sleep(0.3)  # the consumer is still "sweeping"
     assert _watches(fake, "jobs") and _watches(fake, "workloads")
     await agen.aclose()
+
+
+# -- K-10: postgres admission mode ----------------------------------------------
+
+
+@pytest.mark.parametrize("kueue_installed", [False, True])
+async def test_postgres_mode_watches_jobs_only(pg_executor, fake, kueue_installed):
+    fake.kueue = kueue_installed
+    consumer = await _open(fake, pg_executor, workloads=False)
+    await asyncio.to_thread(pg_executor.submit, spec())
+    await consumer.wait_for(lambda: len(consumer.events) >= 2)
+    assert _watches(fake, "workloads") == []
+    assert [c for c in fake.calls if c.resource == "workloads"] == []
+    assert fake.open_watches == 1
+    assert consumer.error is None
+    await consumer.close()
