@@ -31,6 +31,11 @@ export const associationKeys = {
     [...associationKeys.detail(collectionId, id), "delete-impact"] as const,
   deliveries: (collectionId: string, id: string) =>
     [...associationKeys.detail(collectionId, id), "deliveries"] as const,
+  /** #75: every page of every status; mutations invalidate this prefix. */
+  ingestFiles: (collectionId: string, id: string) =>
+    [...associationKeys.detail(collectionId, id), "ingest-files"] as const,
+  ingestFilesByStatus: (collectionId: string, id: string, status: string) =>
+    [...associationKeys.ingestFiles(collectionId, id), status] as const,
   backfill: (collectionId: string, id: string, backfillId: string) =>
     [...associationKeys.detail(collectionId, id), "backfill", backfillId] as const,
 };

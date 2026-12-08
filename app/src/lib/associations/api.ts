@@ -3,7 +3,16 @@
  * (Phase 4). All requests are same-origin JSON. Errors surface the guard shape
  * `{error, code}` as an `AssociationApiError` with `.status`/`.code` attached.
  */
-import type { Association, Backfill, Delivery, DeliveryListing } from "./types";
+import type {
+  Association,
+  Backfill,
+  Delivery,
+  DeliveryListing,
+  IngestFileListing,
+  IngestFileSelection,
+  ListableIngestStatus,
+} from "./types";
+import type { IngestFileMove } from "./ingest-status";
 import type {
   AssociationCreatePayload,
   AssociationUpdatePayload,
@@ -135,6 +144,36 @@ export async function redeliverDelivery(
     { method: "POST" },
   );
   return data.delivery;
+}
+
+/** #75: one page of an ingest association's failed or dismissed files. */
+export async function listIngestFiles(
+  collectionId: string,
+  id: string,
+  status: ListableIngestStatus,
+  cursor: string | null,
+): Promise<IngestFileListing> {
+  const params = new URLSearchParams({ status });
+  if (cursor) params.set("cursor", cursor);
+  return associationFetch<IngestFileListing>(
+    collectionId,
+    `/${encodeURIComponent(id)}/ingest-files?${params}`,
+  );
+}
+
+/** #75: retry or dismiss failed files; returns how many moved. */
+export async function moveIngestFiles(
+  collectionId: string,
+  id: string,
+  move: IngestFileMove,
+  selection: IngestFileSelection,
+): Promise<number> {
+  const data = await associationFetch<{ retried?: number; dismissed?: number }>(
+    collectionId,
+    `/${encodeURIComponent(id)}/ingest-files/${move}`,
+    { method: "POST", body: JSON.stringify(selection) },
+  );
+  return (move === "retry" ? data.retried : data.dismissed) ?? 0;
 }
 
 /** Request a backfill of existing items into a deliver association (Slice C). */

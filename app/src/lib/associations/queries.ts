@@ -3,7 +3,12 @@
  * collection's Data-flow tab refetches independently; mutations invalidate the
  * collection's association list.
  */
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  useInfiniteQuery,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { associationKeys } from "@/lib/query/keys";
 import {
   createAssociation,
@@ -12,10 +17,14 @@ import {
   getBackfill,
   listAssociations,
   listDeliveries,
+  listIngestFiles,
+  moveIngestFiles,
   redeliverDelivery,
   requestBackfill,
   updateAssociation,
 } from "./api";
+import type { IngestFileMove } from "./ingest-status";
+import type { IngestFileSelection, ListableIngestStatus } from "./types";
 import type {
   AssociationCreatePayload,
   AssociationUpdatePayload,
@@ -95,6 +104,41 @@ export function useRedeliver(collectionId: string, associationId: string) {
     onSuccess: () => {
       qc.invalidateQueries({
         queryKey: associationKeys.deliveries(collectionId, associationId),
+      });
+    },
+  });
+}
+
+/** #75: an ingest association's failed (or dismissed) files, 50 a page. */
+export function useIngestFiles(
+  collectionId: string,
+  associationId: string,
+  status: ListableIngestStatus,
+) {
+  return useInfiniteQuery({
+    queryKey: associationKeys.ingestFilesByStatus(collectionId, associationId, status),
+    queryFn: ({ pageParam }) =>
+      listIngestFiles(collectionId, associationId, status, pageParam),
+    initialPageParam: null as string | null,
+    getNextPageParam: (last) => last.next_cursor,
+    refetchInterval: 30_000,
+  });
+}
+
+/** #75: retry or dismiss failed files; refreshes every status's list. */
+export function useMoveIngestFiles(collectionId: string, associationId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      move,
+      selection,
+    }: {
+      move: IngestFileMove;
+      selection: IngestFileSelection;
+    }) => moveIngestFiles(collectionId, associationId, move, selection),
+    onSuccess: () => {
+      qc.invalidateQueries({
+        queryKey: associationKeys.ingestFiles(collectionId, associationId),
       });
     },
   });
