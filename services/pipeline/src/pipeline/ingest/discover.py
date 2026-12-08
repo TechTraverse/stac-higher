@@ -36,6 +36,7 @@ from pipeline.config import DEFAULT_INGEST_MAX_WINDOW_PREFIXES
 from pipeline.connections.adapters.base import FileEntry, StorageAdapter
 from pipeline.ingest.config import IngestConfig, effective_settle, path_matches
 from pipeline.ingest.repo import (
+    STATUS_ABANDONED,
     STATUS_FAILED,
     STATUS_FETCHING,
     STATUS_ITEMIZED,
@@ -316,8 +317,11 @@ async def _reconcile(
             result.reingest += 1
         return
 
-    if latest.status == STATUS_FAILED:
-        # a failed file is retried only when its bytes change (else Phase 6 GC).
+    if latest.status in (STATUS_FAILED, STATUS_ABANDONED):
+        # A failed file is retried only when its bytes change (else the
+        # failed-retry sweep, or an operator's retry, #75). A dismissed
+        # (abandoned) file likewise stays parked until its bytes change:
+        # new bytes are a new file and deserve a fresh try.
         if latest.fingerprint != fingerprint:
             await repo.insert_ledger_version(
                 association_id,

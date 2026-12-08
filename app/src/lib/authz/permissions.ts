@@ -37,7 +37,8 @@ export function isAdmin(identity: CanonicalIdentity): boolean {
  * `redeliver` = dead-letter recovery, `ack`/`resolve` = alert lifecycle
  * transitions (ROADMAP §5 audit action enum; M2-B adds `resolve`). C-3 adds
  * the image verbs (container-images spec §9.1: `image.rescan`,
- * `image.exception`, `image.revoke`; `image.add` is a `create`). */
+ * `image.exception`, `image.revoke`; `image.add` is a `create`). #75 adds
+ * `retry` and `dismiss`, the verbs on an ingest association's failed files. */
 export type GatedAction =
   | "create"
   | "update"
@@ -52,7 +53,9 @@ export type GatedAction =
   | "cancel"
   | "rescan"
   | "exception"
-  | "revoke";
+  | "revoke"
+  | "retry"
+  | "dismiss";
 
 export interface GatedRouteMatch {
   action: GatedAction;
@@ -93,6 +96,21 @@ const SUB_ACTION_ROUTES: {
     pattern:
       /^\/api\/collections\/[^/]+\/connections\/([^/]+)\/deliveries\/[^/]+\/redeliver$/,
     action: "redeliver",
+    resourceType: "collection_connection",
+  },
+  // #75: retrying or dismissing an ingest association's failed files (the
+  // `redeliver` analog for ingest). Audited against the association; the
+  // selection rides in the request body.
+  {
+    pattern:
+      /^\/api\/collections\/[^/]+\/connections\/([^/]+)\/ingest-files\/retry$/,
+    action: "retry",
+    resourceType: "collection_connection",
+  },
+  {
+    pattern:
+      /^\/api\/collections\/[^/]+\/connections\/([^/]+)\/ingest-files\/dismiss$/,
+    action: "dismiss",
     resourceType: "collection_connection",
   },
   {

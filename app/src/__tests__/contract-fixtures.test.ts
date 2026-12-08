@@ -68,6 +68,11 @@ import {
 } from "@/lib/processes/storage";
 import { migrationEntry } from "./helpers/migration-source";
 import {
+  ALERT_COUNTED_INGEST_STATUSES,
+  INGEST_FILE_MOVES,
+  INGEST_FILE_STATUSES,
+} from "@/lib/associations/ingest-status";
+import {
   PROCESS_CHECK_STATUSES,
   TERMINAL_CHECK_STATUSES,
   type ProcessCheckResult,
@@ -820,5 +825,32 @@ describe("process executor contract", () => {
   });
   it("the default matches", () => {
     expect(DEFAULT_EXECUTOR_BACKEND).toBe(fx.default);
+  });
+});
+
+describe("ingest-file-status.json (#75)", () => {
+  const fx = JSON.parse(
+    readFileSync(
+      fileURLToPath(
+        new URL("../../../tests/contract-fixtures/ingest-file-status.json", import.meta.url),
+      ),
+      "utf8",
+    ),
+  ) as {
+    statuses: string[];
+    alert_counted: string[];
+    operator_moves: Record<string, { from: string; to: string }>;
+  };
+
+  it("the app's statuses are the fixture's, in order", () => {
+    expect([...INGEST_FILE_STATUSES]).toEqual(fx.statuses);
+    expect([...ALERT_COUNTED_INGEST_STATUSES]).toEqual(fx.alert_counted);
+  });
+  it("the operator moves match", () => {
+    expect(INGEST_FILE_MOVES).toEqual(fx.operator_moves);
+  });
+  it("migration 034's CHECK lists exactly the fixture's statuses", () => {
+    const list = fx.statuses.map((s) => `'${s}'`).join(", ");
+    expect(migrationEntry("034_ingest_abandoned")).toContain(`CHECK (status IN (${list}))`);
   });
 });

@@ -21,6 +21,7 @@ import { useUpdateAssociation } from "@/lib/associations/queries";
 import type { Association } from "@/lib/associations/types";
 import type { Connection } from "@/lib/connections/types";
 import { AssociationDeleteDialog } from "./AssociationDeleteDialog";
+import { IngestFailuresPanel } from "./IngestFailuresPanel";
 import { IngestFormDialog } from "./IngestFormDialog";
 import { CONNECTION_STATUS_VARIANT } from "./shared";
 
@@ -88,6 +89,11 @@ function IngestCard({
             </Badge>
           </dd>
         </dl>
+        <IngestFailuresPanel
+          collectionId={collectionId}
+          associationId={a.id}
+          enabled={a.enabled}
+        />
         <div className="flex items-center justify-between pt-1">
           <label className="flex items-center gap-2 text-sm">
             <Switch

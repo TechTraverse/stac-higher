@@ -12,3 +12,9 @@ export type {
   DeliveryStatus,
 } from "./deliveries";
 export type { ApiBackfill as Backfill } from "./backfills";
+export type {
+  ApiIngestFile as IngestFile,
+  IngestFileListing,
+  IngestFileSelection,
+  ListableIngestStatus,
+} from "./ingest-files";

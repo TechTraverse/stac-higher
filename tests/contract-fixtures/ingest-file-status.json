@@ -1,0 +1,10 @@
+{
+  "style": "pinned-enum",
+  "$comment": "#75: the ingest_files.status vocabulary. statuses is migration 034's CHECK (ingest_files_status_check) in canonical order; alert_counted is what the ingest_failed alert counts (with the retry budget spent); operator_moves are the two app verbs on an ingest association's failed files (retry re-settles a file with a fresh budget; dismiss parks it as abandoned, which nothing retries and no alert counts). Read by app/src/lib/associations/ingest-status.ts (contract-fixtures.test.ts, ingest-migration.test.ts) and pipeline/ingest/repo.py (test_contract_fixtures.py).",
+  "statuses": ["seen", "settled", "fetching", "stored", "extracting", "itemized", "failed", "abandoned"],
+  "alert_counted": ["failed"],
+  "operator_moves": {
+    "retry": { "from": "failed", "to": "settled" },
+    "dismiss": { "from": "failed", "to": "abandoned" }
+  }
+}

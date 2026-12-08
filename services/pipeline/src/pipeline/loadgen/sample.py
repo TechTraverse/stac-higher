@@ -114,6 +114,9 @@ TABLE_QUERIES: dict[str, str] = {
     "ingest_files_failed": (
         "SELECT count(*) FROM stac_higher.ingest_files WHERE status = 'failed'"
     ),
+    "ingest_files_abandoned": (
+        "SELECT count(*) FROM stac_higher.ingest_files WHERE status = 'abandoned'"
+    ),
     "item_events_pending": (
         "SELECT count(*) FROM stac_higher.item_events WHERE processed_at IS NULL"
     ),

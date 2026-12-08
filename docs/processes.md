@@ -464,6 +464,15 @@ re-run verb is refused for extractors (409), because the ingest sweep already
 owns that retry and re-running would execute against ledger rows the run no
 longer holds.
 
+Once a file has used its retry budget it stays `failed` and raises
+`ingest_failed`. The ingest card on the collection's Data-flow tab lists
+those files: **Retry** sends them back through the pipeline with a fresh
+budget, **Dismiss** parks them as `abandoned` (nothing retries them and no
+alert counts them; a file comes back only if its source bytes change). A
+dead extractor run raises `process_failed` only while a file it handled is
+still failed, so a later successful run, a retry, a dismiss or new source
+bytes clear it (#75).
+
 Defaults for an extractor: **600 runs/hour** (applied whether you create the
 process through the UI or the API) and a **120 s timeout** — that one is a
 default of the deploy FORM only, so an API caller posting a revision should

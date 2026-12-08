@@ -89,6 +89,18 @@ async def test_failed_retry_clears_the_stale_failure_reason():
     assert repo.rows["f"].reason is None
 
 
+async def test_failed_retry_clears_the_extractor_run_stamp():
+    """#75: the next ITEMIZE stamps whichever run handles the file next. Kept,
+    the stamp would pin a later fetch failure on the old dead extractor run
+    and keep its process_failed alert firing."""
+    repo = FakeIngestRepo(now=EPOCH + dt.timedelta(hours=1))
+    repo.rows = {"f": _entry("f", "failed", EPOCH)}
+    repo.rows["f"].extract_run_id = "r1"
+
+    assert await repo.sweep_failed_for_retry(3, older_than_seconds=300) == 1
+    assert repo.rows["f"].extract_run_id is None
+
+
 async def test_failed_retry_waits_for_cooloff():
     repo = FakeIngestRepo(now=EPOCH + dt.timedelta(seconds=60))
     repo.rows = {"f": _entry("f", "failed", EPOCH)}

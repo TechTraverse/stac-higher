@@ -193,6 +193,7 @@ class FakeIngestRepo(IngestRepo):
             ):
                 row.status = "settled"
                 row.reason = None
+                row.extract_run_id = None
                 self.retries[entry_id] = self.retries.get(entry_id, 0) + 1
                 row.updated_at = self.now
                 count += 1
