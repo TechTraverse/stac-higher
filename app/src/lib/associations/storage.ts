@@ -11,7 +11,8 @@
  * user edit never clobbers it. `updated_at` is maintained app-side (like
  * connections) so pipeline flow-stat writes don't masquerade as user edits.
  */
-import { getClient, query } from "@/lib/db/connection";
+import { bulkRead, withBulkWrite } from "@/lib/db/bulk";
+import { query } from "@/lib/db/connection";
 import { runMigrations } from "@/lib/db/migrate";
 import type { ConnectionProtocol } from "@/lib/connections/schemas";
 import type {
@@ -288,7 +289,11 @@ export async function deleteAssociation(id: string): Promise<boolean> {
   // connections/deletion.ts: a crash mid-way leaves the association live and
   // the operation retryable — never soft-deleted-but-still-served items.
   // Per-item and failure-tolerant (item already gone / pgstac-less dev DB).
-  const refs = await query<{ collection_id: string; item_id: string }>(
+  // Bulk bounds (#219): on a large association the scan and the ledger
+  // UPDATE below can outrun the pool's 30 s default, as connection delete's
+  // do. A row lock held past BULK_LOCK_TIMEOUT rejects with
+  // `isLockTimeout(err)`; the delete can be retried.
+  const refs = await bulkRead<{ collection_id: string; item_id: string }>(
     `SELECT DISTINCT cc.collection_id, f.item_id
        FROM stac_higher.ingest_files f
        JOIN stac_higher.collection_connections cc ON cc.id = f.association_id
@@ -312,9 +317,7 @@ export async function deleteAssociation(id: string): Promise<boolean> {
     }
   }
 
-  const client = await getClient();
-  try {
-    await client.query("BEGIN");
+  return withBulkWrite(async (client) => {
     await client.query(
       `UPDATE stac_higher.ingest_files
           SET reference_removed_at = now()
@@ -330,14 +333,8 @@ export async function deleteAssociation(id: string): Promise<boolean> {
         WHERE id = $1 AND deleted_at IS NULL`,
       [id],
     );
-    await client.query("COMMIT");
     return (result.rowCount ?? 0) > 0;
-  } catch (err) {
-    await client.query("ROLLBACK").catch(() => {});
-    throw err;
-  } finally {
-    client.release();
-  }
+  });
 }
 
 /** Counted blast radius for the association delete dialog (ADR 0009). */
@@ -352,7 +349,8 @@ export async function associationDeleteImpact(
   id: string,
 ): Promise<AssociationDeleteImpact> {
   await runMigrations();
-  const result = await query<{
+  // Scans every ingest_files row of the association: bulkRead (#219).
+  const result = await bulkRead<{
     ingest_files: string;
     delivery_log: string;
     reference_items: string;

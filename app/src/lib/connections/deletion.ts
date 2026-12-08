@@ -19,7 +19,8 @@
  * `connectionDeleteImpact` is the counted blast radius shown by the
  * warn-and-proceed dialog and returned by the DELETE response.
  */
-import { getClient, query } from "@/lib/db/connection";
+import { bulkRead, withBulkWrite } from "@/lib/db/bulk";
+import { query } from "@/lib/db/connection";
 import { runMigrations } from "@/lib/db/migrate";
 
 /** Reference-backed items that will be removed, counted per collection. */
@@ -59,6 +60,8 @@ export async function connectionDeleteImpact(
   connectionId: string,
 ): Promise<ConnectionDeleteImpact> {
   await runMigrations();
+  // The reference and history counts scan every ingest_files row of the
+  // connection: bulkRead, so a large one does not hit the 30 s default (#219).
   const [assocs, reference, history] = await Promise.all([
     query<{ direction: "ingest" | "deliver"; count: string }>(
       `SELECT direction, count(*)::text AS count
@@ -67,14 +70,14 @@ export async function connectionDeleteImpact(
         GROUP BY direction`,
       [connectionId],
     ),
-    query<{ collection_id: string; items: string }>(
+    bulkRead<{ collection_id: string; items: string }>(
       `SELECT cc.collection_id, count(DISTINCT f.item_id)::text AS items
         ${REFERENCE_ROWS_WHERE}
         GROUP BY cc.collection_id
         ORDER BY cc.collection_id`,
       [connectionId],
     ),
-    query<{
+    bulkRead<{
       ingest_files: string;
       delivery_log: string;
       connection_checks: string;
@@ -122,7 +125,7 @@ export async function connectionDeleteImpact(
  * retryable — never marked-but-still-served items.
  */
 async function removeReferenceItems(connectionId: string): Promise<void> {
-  const rows = await query<{ collection_id: string; item_id: string }>(
+  const rows = await bulkRead<{ collection_id: string; item_id: string }>(
     `SELECT DISTINCT cc.collection_id, f.item_id ${REFERENCE_ROWS_WHERE}`,
     [connectionId],
   );
@@ -141,15 +144,14 @@ async function removeReferenceItems(connectionId: string): Promise<void> {
   }
 }
 
-/** Bounds for the soft-delete transaction (#219); see softDeleteConnection. */
-export const SOFT_DELETE_STATEMENT_TIMEOUT = "10min";
-export const SOFT_DELETE_LOCK_TIMEOUT = "10s";
-
 /**
  * Soft-delete a connection (ADR 0009): remove its reference-backed items,
  * then — in one transaction — mark their ledger rows, soft-delete the
  * connection's associations, and soft-delete + scrub the connection itself.
- * Returns false when no live connection matched.
+ * Returns false when no live connection matched. The transaction runs
+ * under the bulk bounds (`withBulkWrite`, #219): a row lock held past
+ * BULK_LOCK_TIMEOUT rejects with `isLockTimeout(err)`, and the delete can be
+ * retried (the items already removed stay removed; the rest is redone).
  */
 export async function softDeleteConnection(
   connectionId: string,
@@ -157,20 +159,7 @@ export async function softDeleteConnection(
   await runMigrations();
   await removeReferenceItems(connectionId);
 
-  const client = await getClient();
-  try {
-    await client.query("BEGIN");
-    // The ingest_files UPDATE below touches every file ingested through the
-    // connection, which on a large one may outrun the pool's 30 s
-    // DATABASE_STATEMENT_TIMEOUT_MS (#219). Raise it for this transaction
-    // only, but keep it finite: it holds row locks the pipeline's ingest jobs
-    // wait on (with no timeout of their own), so an unbounded run could keep
-    // their worker slots indefinitely. lock_timeout stops the delete itself
-    // queueing behind a pipeline transaction. Both revert at COMMIT/ROLLBACK.
-    // The 10 min bound is unmeasured: #283 measures it and decides whether to
-    // batch the UPDATE or move it to the pipeline.
-    await client.query(`SET LOCAL statement_timeout = '${SOFT_DELETE_STATEMENT_TIMEOUT}'`);
-    await client.query(`SET LOCAL lock_timeout = '${SOFT_DELETE_LOCK_TIMEOUT}'`);
+  return withBulkWrite(async (client) => {
     await client.query(
       `UPDATE stac_higher.ingest_files f
           SET reference_removed_at = now()
@@ -199,12 +188,6 @@ export async function softDeleteConnection(
         WHERE id = $1 AND deleted_at IS NULL`,
       [connectionId],
     );
-    await client.query("COMMIT");
     return (result.rowCount ?? 0) > 0;
-  } catch (err) {
-    await client.query("ROLLBACK").catch(() => {});
-    throw err;
-  } finally {
-    client.release();
-  }
+  });
 }

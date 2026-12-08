@@ -10,9 +10,11 @@ vi.mock("@/lib/db/migrate", () => ({
   runMigrations: vi.fn(async () => {}),
 }));
 
-import { query } from "@/lib/db/connection";
+import { getClient, query } from "@/lib/db/connection";
 import {
+  associationDeleteImpact,
   createAssociation,
+  deleteAssociation,
   DuplicateAssociationError,
   listAssociations,
   toApiAssociation,
@@ -129,5 +131,64 @@ describe("createAssociation", () => {
         createdBy: "user-1",
       }),
     ).rejects.toBeInstanceOf(DuplicateAssociationError);
+  });
+});
+
+describe("deleteAssociation (#219 bulk bounds)", () => {
+  function mockClient(respond: (sql: string) => { rows: unknown[]; rowCount: number }) {
+    const client = {
+      query: vi.fn(async (sql: string) => respond(String(sql))),
+      release: vi.fn(),
+    };
+    vi.mocked(getClient).mockReset().mockResolvedValue(client as never);
+    return client;
+  }
+
+  it("scans and soft-deletes under the bulk statement and lock limits", async () => {
+    mockQuery.mockReset().mockResolvedValue({ rows: [], rowCount: 0 } as never);
+    const client = mockClient((sql) => {
+      if (sql.includes("SELECT DISTINCT")) {
+        return { rows: [{ collection_id: "sentinel-2", item_id: "i-1" }], rowCount: 1 };
+      }
+      if (sql.startsWith("UPDATE stac_higher.collection_connections")) {
+        return { rows: [], rowCount: 1 };
+      }
+      return { rows: [], rowCount: 0 };
+    });
+
+    await expect(deleteAssociation(ASSOC_ID)).resolves.toBe(true);
+
+    const sql = client.query.mock.calls.map(([q]) => String(q));
+    expect(sql.slice(0, 2)).toEqual([
+      "BEGIN READ ONLY",
+      "SET LOCAL statement_timeout = '10min'",
+    ]);
+    expect(sql.slice(4, 7)).toEqual([
+      "BEGIN",
+      "SET LOCAL statement_timeout = '10min'",
+      "SET LOCAL lock_timeout = '10s'",
+    ]);
+    expect(sql[7]).toContain("UPDATE stac_higher.ingest_files");
+    expect(sql.at(-1)).toBe("COMMIT");
+    expect(
+      mockQuery.mock.calls.filter(([q]) => String(q).includes("pgstac.delete_item")),
+    ).toHaveLength(1);
+  });
+
+  it("counts its impact under the bulk statement limit", async () => {
+    const client = mockClient((sql) =>
+      sql.includes("reference_items")
+        ? {
+            rows: [{ ingest_files: "9", delivery_log: "2", reference_items: "4" }],
+            rowCount: 1,
+          }
+        : { rows: [], rowCount: 0 },
+    );
+
+    await expect(associationDeleteImpact(ASSOC_ID)).resolves.toEqual({
+      history: { ingest_files: 9, delivery_log: 2 },
+      reference_items: 4,
+    });
+    expect(client.query.mock.calls[1]?.[0]).toBe("SET LOCAL statement_timeout = '10min'");
   });
 });

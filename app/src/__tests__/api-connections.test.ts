@@ -375,6 +375,20 @@ describe("DELETE /api/connections/[id] (ADR 0009 soft delete)", () => {
     ).toBe(403);
     expect(softDeleteConnection).not.toHaveBeenCalled();
   });
+
+  it("answers a row-lock timeout with a retryable 409, not a 500 (#219)", async () => {
+    vi.mocked(connectionDeleteImpact).mockResolvedValue(IMPACT);
+    vi.mocked(softDeleteConnection).mockRejectedValue(
+      Object.assign(new Error("canceling statement due to lock timeout"), { code: "55P03" }),
+    );
+    const res = await call(deleteRoute, authed(["operator"]), {
+      params: { id: CONN_ID },
+    });
+    expect(res.status).toBe(409);
+    const body = await res.json();
+    expect(body.retryable).toBe(true);
+    expect(body.error).toContain("was not deleted");
+  });
 });
 
 describe("GET /api/connections/[id]/impact (ADR 0009 pre-flight)", () => {
