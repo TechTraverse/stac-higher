@@ -156,32 +156,32 @@ keys. shadcn primitives only.
 
 ## Tasks
 
-- [ ] **T1 fixture + vocabulary (D6).** The fixture and its README entry;
+- [x] **T1 fixture + vocabulary (D6).** The fixture and its README entry;
   `app/src/lib/associations/ingest-status.ts` (`INGEST_FILE_STATUSES`,
   client-safe); pipeline `STATUS_ABANDONED`. vitest + pytest fixture tests.
-- [ ] **T2 migration 034 (D3).** CHECK widened `NOT VALID`, no VALIDATE,
+- [x] **T2 migration 034 (D3).** CHECK widened `NOT VALID`, no VALIDATE,
   bounded lock wait, no index. Tests in the
   existing migration-text style: the CHECK lists exactly the fixture's
   statuses; `lock_timeout` set and reset; entry name `034_ingest_abandoned`.
   Reserve 034 on #75 (`migration` label + comment) before this lands.
-- [ ] **T3 pipeline discover (D3).** `abandoned` behaves like `failed`.
+- [x] **T3 pipeline discover (D3).** `abandoned` behaves like `failed`.
   Tests: unchanged bytes → no new version; changed bytes → new `seen`
   version. pytest + ruff.
-- [ ] **T4 storage + routes (D1, D2, D5).** `retryFailedFiles`,
+- [x] **T4 storage + routes (D1, D2, D5).** `retryFailedFiles`,
   `dismissFailedFiles`, `listIngestFiles` in a new
   `app/src/lib/associations/ingest-files.ts`; three routes; `retry` and
   `dismiss` in `GatedAction` and the gated-route table. Tests: 400 deliver
   association, 409 disabled, 404 other group, body validation (exactly one
   of `file_ids` / `all`), latest-version-only WHERE, SQL shape, audit
   registration, list pagination.
-- [ ] **T5 derived dead-run rule (D4).** New `list_dead_process_runs` SQL;
+- [x] **T5 derived dead-run rule (D4).** New `list_dead_process_runs` SQL;
   the fake repo mirrors it. Tests: transform dead run counts; extractor dead
   run counts only while a latest-version file is failed under it; cleared by
   retry (row settled), dismiss (abandoned), a newer version, a disabled or
   deleted association. DB-gated integration test for the SQL.
-- [ ] **T6 UI (D7).** Panel, hooks, keys. Component tests: list renders,
+- [x] **T6 UI (D7).** Panel, hooks, keys. Component tests: list renders,
   retry all, dismiss selected with confirm, empty states.
-- [ ] **T7 docs.** `docs/backend.md` route table (three routes, two audit
+- [x] **T7 docs.** `docs/backend.md` route table (three routes, two audit
   actions); the ledger statuses wherever ingest documents them; the
   stale "Phase 8 operator backfill" docstrings in `ingest/repo.py`;
   `docs/FEATURES.md`; `docs/processes.md` (a dead extractor run clears once
