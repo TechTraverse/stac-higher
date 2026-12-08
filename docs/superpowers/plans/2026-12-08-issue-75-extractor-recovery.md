@@ -82,10 +82,15 @@ Operator+, group-owned (404 outside the caller's groups), audited `retry`.
 - Response `200 { "dismissed": n }`.
 
 ### D3. `abandoned` in the ledger (migration 034, reserved on #75)
-- Widen `ingest_files_status_check` to add `'abandoned'`. `ingest_files` is
-  hot (every poll writes it): add the new constraint `NOT VALID` under
-  `SET LOCAL lock_timeout = '10s'` (reset before the entry ends, the 029
-  pattern), then `VALIDATE CONSTRAINT`, which does not block writers.
+- Widen `ingest_files_status_check` to add `'abandoned'`: drop it and re-add
+  it `NOT VALID` under `SET LOCAL lock_timeout = '10s'`, reset before the
+  entry ends (the 029 pattern). `ingest_files` is hot (every poll writes it),
+  so the lock is held only for the catalog swap.
+- **No `VALIDATE CONSTRAINT`.** All pending migrations share one transaction,
+  so the ACCESS EXCLUSIVE lock from the swap would still be held while
+  VALIDATE scanned the ledger, blocking the pipeline. It is also unneeded:
+  every existing row passed the old, narrower CHECK, so it passes the wider
+  one; new writes are checked either way.
 - **Pipeline:** `STATUS_ABANDONED = "abandoned"`. Discover treats it like
   `failed`: ignored, unless the source bytes change, in which case a new
   version starts at `seen` (a changed file deserves a fresh try). Every sweep
@@ -119,9 +124,12 @@ EXISTS (SELECT 1 FROM stac_higher.ingest_files f
   stall sweep before it stamped them (`extract_run_id` NULL) never counts.
   Its files still raise `ingest_failed`, which is the alert an operator can
   act on.
-- Needs `ingest_files (extract_run_id)` to be indexed or the EXISTS scans the
-  ledger every monitor tick: check during T5 and add a partial index
-  (`WHERE extract_run_id IS NOT NULL`) to migration 034 if missing.
+- **No new index.** A plain `CREATE INDEX` would block pipeline writes for
+  the build, and `CONCURRENTLY` cannot run inside the shared migration
+  transaction (no migration in the repo uses it). Instead the query starts
+  from the latest-version `failed` rows, the same set `ingest_failed`
+  already scans every tick, and joins them to dead extractor runs, so the
+  tick's cost stays about where it is. Status indexes are #226.
 
 ### D5. Listing failed and dismissed files
 `GET …/ingest-files?status=failed|abandoned&limit=&cursor=`: latest-version
@@ -151,8 +159,8 @@ keys. shadcn primitives only.
 - [ ] **T1 fixture + vocabulary (D6).** The fixture and its README entry;
   `app/src/lib/associations/ingest-status.ts` (`INGEST_FILE_STATUSES`,
   client-safe); pipeline `STATUS_ABANDONED`. vitest + pytest fixture tests.
-- [ ] **T2 migration 034 (D3).** CHECK widened `NOT VALID` + `VALIDATE`,
-  bounded lock wait; the extract-run index if T5 needs it. Tests in the
+- [ ] **T2 migration 034 (D3).** CHECK widened `NOT VALID`, no VALIDATE,
+  bounded lock wait, no index. Tests in the
   existing migration-text style: the CHECK lists exactly the fixture's
   statuses; `lock_timeout` set and reset; entry name `034_ingest_abandoned`.
   Reserve 034 on #75 (`migration` label + comment) before this lands.
