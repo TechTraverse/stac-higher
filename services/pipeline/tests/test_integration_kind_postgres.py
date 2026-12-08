@@ -287,9 +287,11 @@ async def one_slot():
 
 
 async def _queued(slot: dict) -> str:
+    # A production run, not a test one: the slot test asserts the verdict
+    # enqueues finalize, which a test run never does (#55 D1).
     rows = await _exec(
         "INSERT INTO stac_higher.process_runs (process_id, revision_id, status, input_items,"
-        " is_test) VALUES (%s, %s, 'queued', '[{\"item_id\": \"i\"}]'::jsonb, true)"
+        " is_test) VALUES (%s, %s, 'queued', '[{\"item_id\": \"i\"}]'::jsonb, false)"
         " RETURNING id",
         (slot["process_id"], slot["revision_id"]),
     )
