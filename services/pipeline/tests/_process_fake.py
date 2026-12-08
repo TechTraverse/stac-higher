@@ -11,6 +11,7 @@ from typing import Any
 
 from pipeline.process.ledger import (
     CAPACITY_RETRY_SECONDS,
+    TERMINAL_STATUSES,
     capacity_detail,
     extract_capacity_detail,
 )
@@ -19,6 +20,7 @@ from pipeline.process.repo import (
     CANCELLED_ERROR,
     CollectingRun,
     CronSource,
+    FinishableCheck,
     ProcessCheckRequest,
     ProcessRepo,
     QueuedRun,
@@ -36,7 +38,10 @@ class FakeProcessRepo(ProcessRepo):
     cron_sources: list[CronSource] = field(default_factory=list)
     windows: dict[str, RateWindow] = field(default_factory=dict)
     due_runs: list[QueuedRun] = field(default_factory=list)
-    checks: list[ProcessCheckRequest] = field(default_factory=list)
+    #: #55: `process_checks` rows by id (see `add_check`), so tests assert
+    #: every transition; `deleted_processes` models `processes.deleted_at`.
+    checks: dict[str, dict[str, Any]] = field(default_factory=dict)
+    deleted_processes: set[str] = field(default_factory=set)
     output_collections: list[str] = field(default_factory=list)
     #: GOES spec §3: what the planner reads before launch.
     items: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
@@ -355,6 +360,8 @@ class FakeProcessRepo(ProcessRepo):
             row.update(status=written, phase=None, phase_detail=None, error=error)
             if log_ref is not None:
                 row["log_ref"] = log_ref
+            if output_items is not None:
+                row["output_items"] = list(output_items)
         return written
 
     def _requeue_row(
@@ -605,18 +612,105 @@ class FakeProcessRepo(ProcessRepo):
     ) -> None:
         self.source_runs.append((source_id, succeeded))
 
-    async def claim_process_checks(self, limit: int) -> list[ProcessCheckRequest]:
-        batch = self.checks[:limit]
-        self.checks = self.checks[limit:]
-        return batch
+    def add_check(
+        self,
+        check_id: str,
+        *,
+        requested_at: dt.datetime,
+        process_id: str = "p1",
+        revision_id: str = "rev-1",
+        status: str = "pending",
+        run_id: str | None = None,
+    ) -> dict[str, Any]:
+        row = {
+            "id": check_id, "process_id": process_id, "revision_id": revision_id,
+            "requested_at": requested_at, "status": status, "run_id": run_id,
+            "result": None, "finished_at": None,
+        }
+        self.checks[check_id] = row
+        return row
+
+    def _checks_oldest_first(self) -> list[dict[str, Any]]:
+        return sorted(self.checks.values(), key=lambda c: c["requested_at"])
+
+    def _attached_run(self, check: dict[str, Any]) -> dict[str, Any] | None:
+        # `run_id` is ON DELETE SET NULL: a check pointing at a run row that
+        # no longer exists reads as unattached, exactly as in Postgres.
+        return self._row(check["run_id"]) if check["run_id"] is not None else None
+
+    def _fail_check(self, check: dict[str, Any], result: dict[str, Any]) -> None:
+        check.update(status="failed", result=dict(result), finished_at=dt.datetime.now(dt.UTC))
+
+    async def expire_process_checks(
+        self, *, requested_before: dt.datetime, result: dict[str, Any]
+    ) -> int:
+        expired = 0
+        for check in self._checks_oldest_first():
+            if check["status"] == "pending" and check["requested_at"] < requested_before:
+                self._fail_check(check, result)
+                expired += 1
+        return expired
+
+    async def claim_process_checks(
+        self, limit: int, *, requested_after: dt.datetime
+    ) -> list[ProcessCheckRequest]:
+        claimed: list[ProcessCheckRequest] = []
+        for check in self._checks_oldest_first():
+            if len(claimed) >= limit:
+                break
+            if check["status"] != "pending" or check["requested_at"] < requested_after:
+                continue
+            check["status"] = "running"
+            claimed.append(
+                ProcessCheckRequest(
+                    id=check["id"], process_id=check["process_id"],
+                    revision_id=check["revision_id"],
+                    deleted=check["process_id"] in self.deleted_processes,
+                )
+            )
+        return claimed
 
     async def attach_check_run(self, check_id: str, run_id: str) -> None:
-        return None
+        self.checks[check_id]["run_id"] = run_id
+
+    async def list_finishable_checks(self, limit: int) -> list[FinishableCheck]:
+        out: list[FinishableCheck] = []
+        for check in self._checks_oldest_first():
+            if len(out) >= limit:
+                break
+            run = self._attached_run(check) if check["status"] == "running" else None
+            if run is None or run["status"] not in TERMINAL_STATUSES:
+                continue
+            out.append(
+                FinishableCheck(
+                    check_id=check["id"], run_id=run["run_id"], run_status=run["status"],
+                    error=run.get("error"),
+                )
+            )
+        return out
+
+    async def fail_lost_checks(
+        self, *, requested_before: dt.datetime, result: dict[str, Any]
+    ) -> int:
+        failed = 0
+        for check in self._checks_oldest_first():
+            if (
+                check["status"] == "running"
+                and self._attached_run(check) is None
+                and check["requested_at"] < requested_before
+            ):
+                self._fail_check(check, result)
+                failed += 1
+        return failed
 
     async def finish_check(
         self, check_id: str, *, status: str, result: dict[str, Any] | None
-    ) -> None:
-        return None
+    ) -> bool:
+        check = self.checks[check_id]
+        if check["status"] not in ("pending", "running"):
+            return False
+        check.update(status=status, result=result, finished_at=dt.datetime.now(dt.UTC))
+        return True
 
 
 class _FakeCollectingRun(CollectingRun):

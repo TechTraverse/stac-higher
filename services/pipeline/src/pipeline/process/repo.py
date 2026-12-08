@@ -30,6 +30,7 @@ from typing import Any, NamedTuple
 from pipeline.process.hardware import DEFAULT_HARDWARE_PROFILE
 from pipeline.process.ledger import (
     CAPACITY_RETRY_SECONDS,
+    TERMINAL_STATUSES,
     capacity_detail,
     extract_capacity_detail,
 )
@@ -210,6 +211,19 @@ class ProcessCheckRequest:
     id: str
     process_id: str
     revision_id: str
+    #: #55 D3: the process was soft-deleted after the request was made; the
+    #: drain refuses it instead of starting a run.
+    deleted: bool = False
+
+
+@dataclass(frozen=True)
+class FinishableCheck:
+    """A `running` check whose run has reached a terminal status (#55 D4)."""
+
+    check_id: str
+    run_id: str
+    run_status: str
+    error: str | None
 
 
 @dataclass(frozen=True)
@@ -558,18 +572,58 @@ class ProcessRepo(abc.ABC):
     # -- the ADR 0004 test-run bridge ----------------------------------------
 
     @abc.abstractmethod
-    async def claim_process_checks(self, limit: int) -> list[ProcessCheckRequest]:
-        """Claim pending test-run requests (FOR UPDATE SKIP LOCKED)."""
+    async def expire_process_checks(
+        self, *, requested_before: dt.datetime, result: dict[str, Any]
+    ) -> int:
+        """Fail every `pending` check requested before the cutoff (#55 D5).
+
+        Runs before the claim, so a request that waited too long (the
+        pre-drain backlog, an executor outage) is never started on a stale
+        revision. Returns how many were expired.
+        """
+
+    @abc.abstractmethod
+    async def claim_process_checks(
+        self, limit: int, *, requested_after: dt.datetime
+    ) -> list[ProcessCheckRequest]:
+        """Claim pending test-run requests (FOR UPDATE SKIP LOCKED), oldest first.
+
+        Only requests made after ``requested_after`` are claimed, which is
+        what bounds a claimed-but-unattached check's age (#55 D6).
+        """
 
     @abc.abstractmethod
     async def attach_check_run(self, check_id: str, run_id: str) -> None:
         """Point a claimed check at the run it produced."""
 
     @abc.abstractmethod
+    async def list_finishable_checks(self, limit: int) -> list[FinishableCheck]:
+        """`running` checks whose run is terminal (`ledger.TERMINAL_STATUSES`).
+
+        A sweep, not a hook: terminal run statuses are written in several
+        places (reconciler, runner, requeue/cancel, the app's cancel), and a
+        sweep over the ledger catches all of them (#55 D4).
+        """
+
+    @abc.abstractmethod
+    async def fail_lost_checks(
+        self, *, requested_before: dt.datetime, result: dict[str, Any]
+    ) -> int:
+        """Fail `running` checks with no run, requested before the cutoff (#55 D6).
+
+        Covers a worker that died between claim and attach, and a run row
+        deleted from under the check (`run_id` is `ON DELETE SET NULL`).
+        """
+
+    @abc.abstractmethod
     async def finish_check(
         self, check_id: str, *, status: str, result: dict[str, Any] | None
-    ) -> None:
-        """Write a test request's outcome for the UI poll."""
+    ) -> bool:
+        """Write a test request's outcome for the UI poll.
+
+        Never overwrites a final verdict (`done`/`failed`): returns False when
+        the check was already finished.
+        """
 
 
 @dataclass
@@ -1479,27 +1533,43 @@ class PgProcessRepo(ProcessRepo):
             )
             await conn.commit()
 
+    async def expire_process_checks(  # pragma: no cover
+        self, *, requested_before: dt.datetime, result: dict[str, Any]
+    ) -> int:
+        async with await self._connect() as conn:
+            cur = await conn.execute(
+                "UPDATE stac_higher.process_checks"
+                "   SET status = 'failed', result = %s::jsonb, finished_at = now()"
+                " WHERE status = 'pending' AND requested_at < %s",
+                (json.dumps(result), requested_before),
+            )
+            await conn.commit()
+            return cur.rowcount
+
     async def claim_process_checks(  # pragma: no cover
-        self, limit: int
+        self, limit: int, *, requested_after: dt.datetime
     ) -> list[ProcessCheckRequest]:
         async with await self._connect() as conn:
             cur = await conn.execute(
                 "WITH pending AS ("
                 "  SELECT id FROM stac_higher.process_checks"
-                "   WHERE status = 'pending'"
+                "   WHERE status = 'pending' AND requested_at >= %s"
                 "   ORDER BY requested_at LIMIT %s FOR UPDATE SKIP LOCKED"
                 ")"
                 " UPDATE stac_higher.process_checks c"
                 "    SET status = 'running'"
-                "   FROM pending WHERE c.id = pending.id"
-                " RETURNING c.id, c.process_id, c.revision_id",
-                (limit,),
+                "   FROM pending, stac_higher.processes p"
+                "  WHERE c.id = pending.id AND p.id = c.process_id"
+                " RETURNING c.id, c.process_id, c.revision_id,"
+                "           p.deleted_at IS NOT NULL",
+                (requested_after, limit),
             )
             rows = await cur.fetchall()
             await conn.commit()
         return [
             ProcessCheckRequest(
-                id=str(r[0]), process_id=str(r[1]), revision_id=str(r[2])
+                id=str(r[0]), process_id=str(r[1]), revision_id=str(r[2]),
+                deleted=bool(r[3]),
             )
             for r in rows
         ]
@@ -1512,18 +1582,53 @@ class PgProcessRepo(ProcessRepo):
             )
             await conn.commit()
 
+    async def list_finishable_checks(  # pragma: no cover
+        self, limit: int
+    ) -> list[FinishableCheck]:
+        async with await self._connect() as conn:
+            cur = await conn.execute(
+                "SELECT c.id, r.id, r.status, r.error"
+                "  FROM stac_higher.process_checks c"
+                "  JOIN stac_higher.process_runs r ON r.id = c.run_id"
+                " WHERE c.status = 'running' AND r.status = ANY(%s)"
+                " ORDER BY c.requested_at LIMIT %s",
+                (list(TERMINAL_STATUSES), limit),
+            )
+            rows = await cur.fetchall()
+        return [
+            FinishableCheck(
+                check_id=str(r[0]), run_id=str(r[1]), run_status=str(r[2]),
+                error=r[3],
+            )
+            for r in rows
+        ]
+
+    async def fail_lost_checks(  # pragma: no cover
+        self, *, requested_before: dt.datetime, result: dict[str, Any]
+    ) -> int:
+        async with await self._connect() as conn:
+            cur = await conn.execute(
+                "UPDATE stac_higher.process_checks"
+                "   SET status = 'failed', result = %s::jsonb, finished_at = now()"
+                " WHERE status = 'running' AND run_id IS NULL"
+                "   AND requested_at < %s",
+                (json.dumps(result), requested_before),
+            )
+            await conn.commit()
+            return cur.rowcount
+
     async def finish_check(  # pragma: no cover
         self, check_id: str, *, status: str, result: dict[str, Any] | None
-    ) -> None:
+    ) -> bool:
         async with await self._connect() as conn:
-            await conn.execute(
+            cur = await conn.execute(
                 "UPDATE stac_higher.process_checks"
                 "   SET status = %s, result = %s::jsonb, finished_at = now()"
-                " WHERE id = %s",
+                " WHERE id = %s AND status IN ('pending', 'running')",
                 (status, json.dumps(result) if result is not None else None, check_id),
             )
             await conn.commit()
-
+            return cur.rowcount > 0
 
 #: Every requeue gives the executor columns back: the run is no longer
 #: admitted (K-3's marker) and nothing of this attempt's submission survives.

@@ -25,6 +25,7 @@ from pipeline.jobs.process import (
     JOB_RUN_TICK,
     JOB_SWEEP,
 )
+from pipeline.jobs.process_checks import JOB_CHECK_DRAIN
 from pipeline.jobs.staging_cleanup import JOB_NAME as CLEANUP_JOB
 from pipeline.main import build_queue
 from pipeline.notify.fanout import WEBHOOK_JOB_NAME
@@ -43,6 +44,8 @@ def test_build_queue_registers_all_periodic_jobs():
     assert {JOB_RUN_TICK, JOB_CRON, JOB_SWEEP, JOB_REAP} <= registered
     # G-3: the immediate-run job, so a trigger does not wait for the tick.
     assert JOB_RUN_NOW in registered
+    # #55: the UI test-run drain, its own job beside the run tick.
+    assert JOB_CHECK_DRAIN in registered
     # M3-A: the pgstac query-queue drain (a sampler when pg_cron owns the drain).
     assert PGSTAC_DRAIN_JOB in registered
     # C-2: the image scan drain (the scanner as a platform run, ADR 0021).

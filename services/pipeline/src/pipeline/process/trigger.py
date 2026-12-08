@@ -82,8 +82,19 @@ async def trigger_run(
     # ceiling the verdict just applied.
     enqueued_now = False
     if run_id is not None and not verdict.deferred and enqueue_now is not None:
-        await enqueue_now(run_id)
-        enqueued_now = True
+        try:
+            await enqueue_now(run_id)
+            enqueued_now = True
+        except Exception:
+            # The run row is already committed and the tick will claim it, so
+            # this is a delay, not a failure: raising would tell the caller
+            # no run exists (#55: a check marked "could not start" for a run
+            # that then executes).
+            logger.warning(
+                "immediate dispatch failed; the run tick will pick the run up",
+                extra={"process_id": process_id, "run_id": run_id},
+                exc_info=True,
+            )
 
     if verdict.deferred:
         PROCESS_RATE_DEFERRALS.inc()

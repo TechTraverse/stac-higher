@@ -19,6 +19,10 @@ The rules are deliberately conservative:
   terminal rows (``delivered``/``dead``) past the window whose item no longer
   exists in pgstac (GC'd or manually deleted — the row is provenance for
   nothing). Non-terminal rows are live state and are never swept here.
+- ``process_checks`` (#55): finished rows only (``done``/``failed``) whose
+  verdict is older than the process-checks window — the "Run once" card polls
+  a check for seconds, not days. ``pending``/``running`` rows belong to the
+  drain (``jobs/process_checks.py``), which expires and fails them itself.
 - ``staged_uploads`` (P7-H): TERMINAL rows only
   (``finalized``/``rejected``/``expired``) past the window — long past any
   client's poll and (for ``rejected``) far outside the push-rejection
@@ -42,6 +46,7 @@ class HistorySweepResult:
     ingest_files_deleted: int
     delivery_log_deleted: int
     staged_uploads_deleted: int
+    process_checks_deleted: int = 0
 
 
 class HistoryRepo(abc.ABC):
@@ -64,6 +69,11 @@ class HistoryRepo(abc.ABC):
         Returns 0 when pgstac is absent (unit/CI DBs)."""
 
     @abc.abstractmethod
+    async def delete_old_process_checks(self, days: int) -> int:
+        """``done``/``failed`` process checks whose verdict is older than the
+        window (#55). Never a ``pending`` or ``running`` row."""
+
+    @abc.abstractmethod
     async def delete_terminal_staged_uploads(self, days: int) -> int:
         """``finalized``/``rejected``/``expired`` staged-upload rows whose
         verdict is older than the window (P7-H). Live rows are never swept."""
@@ -74,6 +84,7 @@ async def history_tick(
     *,
     checks_days: int,
     history_days: int,
+    process_checks_days: int,
 ) -> HistorySweepResult:
     stranded = await repo.fail_stranded_checks()
     checks = await repo.delete_old_connection_checks(checks_days)
@@ -81,12 +92,14 @@ async def history_tick(
     deliveries = await repo.delete_dead_association_delivery_log(history_days)
     deliveries += await repo.delete_itemless_terminal_deliveries(history_days)
     staged = await repo.delete_terminal_staged_uploads(history_days)
+    process_checks = await repo.delete_old_process_checks(process_checks_days)
     return HistorySweepResult(
         checks_deleted=checks,
         checks_failed_stranded=stranded,
         ingest_files_deleted=ingest,
         delivery_log_deleted=deliveries,
         staged_uploads_deleted=staged,
+        process_checks_deleted=process_checks,
     )
 
 
@@ -127,6 +140,15 @@ class PgHistoryRepo(HistoryRepo):
             " WHERE c.id = ck.connection_id AND c.deleted_at IS NOT NULL"
             " AND ck.status IN ('pending','running')",
             (),
+        )
+
+    async def delete_old_process_checks(self, days: int) -> int:  # pragma: no cover
+        return await self._execute(
+            "DELETE FROM stac_higher.process_checks"
+            " WHERE status IN ('done', 'failed')"
+            " AND coalesce(finished_at, requested_at)"
+            "     < now() - make_interval(days => %s)",
+            (days,),
         )
 
     async def delete_dead_association_ingest_files(  # pragma: no cover

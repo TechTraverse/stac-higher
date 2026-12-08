@@ -33,6 +33,7 @@ def register(queue: QueueBackend, settings: Settings) -> None:
             repo,
             checks_days=settings.connection_checks_retention_days,
             history_days=settings.history_retention_days,
+            process_checks_days=settings.process_checks_retention_days,
         )
         if (
             result.checks_deleted
@@ -40,6 +41,7 @@ def register(queue: QueueBackend, settings: Settings) -> None:
             or result.ingest_files_deleted
             or result.delivery_log_deleted
             or result.staged_uploads_deleted
+            or result.process_checks_deleted
         ):
             logger.info(
                 "history retention sweep",
@@ -49,6 +51,7 @@ def register(queue: QueueBackend, settings: Settings) -> None:
                     "ingest_files_deleted": result.ingest_files_deleted,
                     "delivery_log_deleted": result.delivery_log_deleted,
                     "staged_uploads_deleted": result.staged_uploads_deleted,
+                    "process_checks_deleted": result.process_checks_deleted,
                     "scheduled_timestamp": timestamp,
                 },
             )
