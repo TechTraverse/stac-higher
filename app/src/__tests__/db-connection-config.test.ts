@@ -154,7 +154,9 @@ describe("poolConfigFromEnv DATABASE_URL in production", () => {
     try {
       expect(() => poolConfigFromEnv({})).toThrow(/DATABASE_URL is not set/);
     } finally {
-      process.env.NODE_ENV = before;
+      // Assigning undefined would store the string "undefined".
+      if (before === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = before;
     }
   });
 });

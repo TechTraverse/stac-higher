@@ -18,6 +18,12 @@
 //      wins over the DATABASE_*_MS variables. Keep them out of the URL too.
 //  (b) With PGSSLROOTCERT unset the config carries no `ssl` key, so pg's own
 //      PGSSLMODE handling is untouched (today's behaviour).
+//  (c) pg sends `statement_timeout` and `idle_in_transaction_session_timeout`
+//      as STARTUP parameters on every new connection. RDS and Postgres accept
+//      them, and the deployment connects to RDS directly. A pooler put in
+//      front must pass them through: PgBouncer refuses unknown startup
+//      parameters unless listed in `ignore_startup_parameters`, and listing
+//      them there silently drops the limits; RDS Proxy pins such sessions.
 //
 // Timeouts (#219), each a whole number of milliseconds; a malformed value
 // throws, naming the variable. 0 sets no limit from the app: pg sends nothing

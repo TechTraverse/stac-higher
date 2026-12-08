@@ -1878,6 +1878,10 @@ let migrated = false;
 // lock: until then, calls return at once; after it, the next call runs again
 // (applying nothing, re-trying the trigger).
 let triggerRetryAt = 0;
+// The run in progress, shared by every caller that arrives while it runs: a
+// cold pod's concurrent first requests would otherwise each start their own
+// run, each holding a pool client while it queues on the advisory lock (#219).
+let inFlight: Promise<void> | null = null;
 
 /** Run the outbox-trigger reconcile under a savepoint. Returns false when it
  * gave up waiting for its lock (rolled back to the savepoint, warned); any
@@ -1904,7 +1908,15 @@ async function reconcileOutboxTrigger(client: PoolClient): Promise<boolean> {
 export async function runMigrations(): Promise<void> {
   if (migrated) return;
   if (Date.now() < triggerRetryAt) return;
+  if (!inFlight) {
+    inFlight = migrateOnce().finally(() => {
+      inFlight = null;
+    });
+  }
+  return inFlight;
+}
 
+async function migrateOnce(): Promise<void> {
   await query(`CREATE SCHEMA IF NOT EXISTS stac_higher`);
   await query(`
     CREATE TABLE IF NOT EXISTS stac_higher.migrations (

@@ -168,3 +168,28 @@ describe("runMigrations and the outbox trigger", () => {
     expect(db.executed).not.toContain("ROLLBACK TO SAVEPOINT reconcile_outbox_trigger");
   });
 });
+
+describe("runMigrations concurrency (#219)", () => {
+  it("callers that arrive during a run share it instead of starting their own", async () => {
+    const { runMigrations } = await freshModule();
+
+    await Promise.all([runMigrations(), runMigrations(), runMigrations()]);
+
+    // One transaction, one advisory-lock wait.
+    expect(db.executed.filter((sql) => sql === "BEGIN")).toHaveLength(1);
+    expect(
+      db.executed.filter((sql) => sql.startsWith("SELECT pg_advisory_xact_lock")),
+    ).toHaveLength(1);
+  });
+
+  it("a failed run is not cached: the next call tries again", async () => {
+    const { runMigrations } = await freshModule();
+    db.reconcileError = Object.assign(new Error("permission denied"), { code: "42501" });
+    await expect(runMigrations()).rejects.toThrow("permission denied");
+
+    db.reconcileError = null;
+    db.executed = [];
+    await runMigrations();
+    expect(db.executed.at(-1)).toBe("COMMIT");
+  });
+});
