@@ -58,6 +58,11 @@ async def world():
     try:
         yield ids
     finally:
+        # PgFlowMonitorRepo opened the process-wide pool on this test's event
+        # loop; close it here, or a later test closes it from another loop.
+        from pipeline.db.pool import close_pools
+
+        await close_pools()
         for process in ("extractor", "transform"):
             await _exec(
                 "DELETE FROM stac_higher.process_runs WHERE process_id = %s", (ids[process],))
