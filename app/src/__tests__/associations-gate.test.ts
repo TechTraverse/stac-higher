@@ -52,6 +52,16 @@ describe("matchGatedRoute — /api/collections/[id]/connections (Phase 4)", () =
     expect(matchGatedRoute("GET", `${base}/${ASSOC}/deliveries`)).toBeNull();
   });
 
+  it("gates the two ingest-file verbs as audited retry / dismiss (#75)", () => {
+    for (const action of ["retry", "dismiss"] as const) {
+      expect(
+        matchGatedRoute("POST", `${base}/${ASSOC}/ingest-files/${action}`),
+      ).toEqual({ action, resourceType: "collection_connection", resourceId: ASSOC });
+    }
+    // Listing failed files stays an open read.
+    expect(matchGatedRoute("GET", `${base}/${ASSOC}/ingest-files`)).toBeNull();
+  });
+
   it("gates POST .../backfill as an audited backfill action (Slice C)", () => {
     expect(matchGatedRoute("POST", `${base}/${ASSOC}/backfill`)).toEqual({
       action: "backfill",
