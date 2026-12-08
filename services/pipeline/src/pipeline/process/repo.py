@@ -224,7 +224,6 @@ class FinishableCheck:
     run_id: str
     run_status: str
     error: str | None
-    output_count: int
 
 
 @dataclass(frozen=True)
@@ -1588,8 +1587,7 @@ class PgProcessRepo(ProcessRepo):
     ) -> list[FinishableCheck]:
         async with await self._connect() as conn:
             cur = await conn.execute(
-                "SELECT c.id, r.id, r.status, r.error,"
-                "       jsonb_array_length(coalesce(r.output_items, '[]'::jsonb))"
+                "SELECT c.id, r.id, r.status, r.error"
                 "  FROM stac_higher.process_checks c"
                 "  JOIN stac_higher.process_runs r ON r.id = c.run_id"
                 " WHERE c.status = 'running' AND r.status = ANY(%s)"
@@ -1600,7 +1598,7 @@ class PgProcessRepo(ProcessRepo):
         return [
             FinishableCheck(
                 check_id=str(r[0]), run_id=str(r[1]), run_status=str(r[2]),
-                error=r[3], output_count=int(r[4]),
+                error=r[3],
             )
             for r in rows
         ]

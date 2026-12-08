@@ -787,9 +787,11 @@ container a triggered run uses. What to expect:
   list like any other.
 - **It never publishes.** Whatever your code writes to its staging prefix
   stays there and is never added to the catalog, emitted or delivered; the
-  staged files age out with the rest of staging. The result shows how many
-  output items the run reported, so you can check your code without touching
-  the output collection.
+  staged files age out with the rest of staging. The result's `output_items`
+  is how many item documents (`*.json` outside `inputs/`) the run wrote to
+  its staging prefix, so you can check your code without touching the output
+  collection. Nothing validates them: a document finalize would reject still
+  counts.
 - **The card ends `done` or `failed`.** `done` means the run succeeded;
   `failed` means it died or was cancelled. The result shows `run_id`,
   `run_status`, `output_items` and the run's `error`. A run that fails and

@@ -684,7 +684,7 @@ class FakeProcessRepo(ProcessRepo):
             out.append(
                 FinishableCheck(
                     check_id=check["id"], run_id=run["run_id"], run_status=run["status"],
-                    error=run.get("error"), output_count=len(run.get("output_items") or []),
+                    error=run.get("error"),
                 )
             )
         return out

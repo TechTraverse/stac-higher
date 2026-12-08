@@ -9,6 +9,7 @@ import datetime as dt
 import pytest
 
 from _process_fake import FakeProcessRepo
+from pipeline.finalize.process_run import staged_document_keys
 from pipeline.jobs.process_checks import drain_checks_tick
 from pipeline.process.checks import LOST_ERROR, RESULT_KEYS
 from pipeline.process.repo import RateWindow
@@ -26,13 +27,26 @@ class Harness:
     def __init__(self, repo: FakeProcessRepo | None = None):
         self.repo = repo or FakeProcessRepo()
         self.run_now: list[str] = []
+        #: Item documents each run left in staging (`count_outputs`).
+        self.staged: dict[str, int] = {}
+        #: Runs whose staging listing raises.
+        self.unlistable: set[str] = set()
+        #: When set, the immediate dispatch raises.
+        self.enqueue_error: Exception | None = None
 
     async def tick(self, *, executor_available: bool = True, batch_size: int = 20):
         async def enqueue_now(run_id: str) -> None:
+            if self.enqueue_error is not None:
+                raise self.enqueue_error
             self.run_now.append(run_id)
 
+        async def count_outputs(run_id: str) -> int:
+            if run_id in self.unlistable:
+                raise RuntimeError("storage unreachable")
+            return self.staged.get(run_id, 0)
+
         return await drain_checks_tick(
-            self.repo, now=NOW, enqueue_now=enqueue_now,
+            self.repo, now=NOW, enqueue_now=enqueue_now, count_outputs=count_outputs,
             executor_available=executor_available, max_age=MAX_AGE, lost_grace=GRACE,
             batch_size=batch_size,
         )
@@ -138,6 +152,42 @@ async def test_one_check_that_cannot_start_does_not_block_the_next(monkeypatch):
     assert h.check("good")["status"] == "running"
 
 
+async def test_a_failed_immediate_dispatch_still_attaches_the_created_run():
+    """The run row exists and the run tick will claim it: the check must
+    follow that run, not report it as never started."""
+    h = Harness()
+    h.enqueue_error = RuntimeError("queue table unavailable")
+    h.repo.add_check("c1", requested_at=ago(seconds=5))
+
+    result = await h.tick()
+
+    assert result.started == 1 and result.start_failed == 0
+    check = h.check("c1")
+    assert check["status"] == "running" and check["run_id"] == h.runs()[0]["run_id"]
+
+
+async def test_one_check_whose_bookkeeping_raises_does_not_strand_its_batch(monkeypatch):
+    h = Harness()
+    for i in range(3):
+        h.repo.add_check(f"c{i}", requested_at=ago(seconds=10 - i))
+    real_attach = h.repo.attach_check_run
+
+    async def attach(check_id, run_id):
+        if check_id == "c0":
+            raise RuntimeError("connection reset")
+        await real_attach(check_id, run_id)
+
+    monkeypatch.setattr(h.repo, "attach_check_run", attach)
+
+    result = await h.tick()
+
+    assert result.failed_legs == [] and result.check_errors == 1
+    assert result.started == 2
+    assert h.check("c1")["run_id"] is not None and h.check("c2")["run_id"] is not None
+    # c0 was claimed but never attached: the lost leg fails it after the grace.
+    assert h.check("c0")["status"] == "running" and h.check("c0")["run_id"] is None
+
+
 # -- expire ---------------------------------------------------------------------
 
 
@@ -182,9 +232,12 @@ async def _started(h: Harness, check_id: str = "c1") -> dict:
 
 
 async def test_a_succeeded_run_finishes_the_check_done():
+    """`output_items` counts what the run staged: a test run never reaches
+    finalize, so its run row's own `output_items` stays empty."""
     h = Harness()
     run = await _started(h)
-    run.update(status="succeeded", output_items=[{"id": "a"}, {"id": "b"}], error=None)
+    run.update(status="succeeded", output_items=[], error=None)
+    h.staged[run["run_id"]] = 2
 
     result = await h.tick()
 
@@ -240,6 +293,28 @@ async def test_a_finished_check_is_never_reopened():
     await h.tick()
 
     assert h.check("c1") == verdict
+
+
+async def test_a_check_whose_outputs_cannot_be_counted_waits_without_blocking_others():
+    h = Harness()
+    first = await _started(h, "c1")
+    second = await _started(h, "c2")
+    first.update(status="succeeded", error=None)
+    second.update(status="succeeded", error=None)
+    h.unlistable.add(first["run_id"])
+
+    result = await h.tick(batch_size=1)
+
+    assert result.failed_legs == [] and result.check_errors == 1
+    # Batch of one: c1 failed, so the leg stopped instead of relisting it.
+    assert result.finished == 0
+    assert h.check("c1")["status"] == "running"
+
+    h.unlistable.clear()
+    result = await h.tick()
+
+    assert result.finished == 2
+    assert h.check("c1")["status"] == "done" and h.check("c2")["status"] == "done"
 
 
 # -- lost -----------------------------------------------------------------------
@@ -311,3 +386,13 @@ async def test_an_expire_leg_that_raises_does_not_stop_the_start(monkeypatch):
 async def test_an_idle_tick_reports_nothing():
     result = await Harness().tick()
     assert not result.any()
+
+
+def test_staged_documents_are_the_json_outside_inputs():
+    """The count a check reports is the set finalize would resolve."""
+    prefix = "staging/runs/r1/"
+    keys = [
+        f"{prefix}a.json", f"{prefix}b.json", f"{prefix}a.tif",
+        f"{prefix}inputs/batch-1/manifest.json", f"{prefix}inputs/batch-1/x.json",
+    ]
+    assert staged_document_keys(keys, prefix) == [f"{prefix}a.json", f"{prefix}b.json"]

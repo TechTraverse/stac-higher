@@ -1685,3 +1685,26 @@ async def test_a_submission_that_cannot_be_recorded_is_discarded():
         await _run(run, executor, repo)
     assert executor.cancelled == [f"mem-{run.id}"]
     assert executor.reaped == [f"mem-{run.id}"]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_immediate_dispatch_still_returns_the_queued_run():
+    """#55: the run row is committed before the dispatch, and the run tick
+    claims it anyway, so a dispatch fault must not read as 'no run'."""
+    repo = FakeProcessRepo()
+
+    async def enqueue_now(run_id: str) -> None:
+        raise RuntimeError("queue table unavailable")
+
+    result = await trigger_run(
+        repo,
+        process_id=PROC,
+        revision_id=REV,
+        source_id=SRC,
+        input_items=[{"item_id": "i1"}],
+        now=NOW,
+        enqueue_now=enqueue_now,
+    )
+
+    assert result.run_id == repo.enqueued[0]["run_id"]
+    assert result.enqueued_now is False and not result.deferred

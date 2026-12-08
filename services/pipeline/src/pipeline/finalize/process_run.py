@@ -92,6 +92,18 @@ MANIFEST_SUFFIX = "/manifest.json"
 DEFAULT_CATALOG_HREF_BASE = "/"
 
 
+def staged_document_keys(keys: Sequence[str], prefix: str) -> list[str]:
+    """The run's output item documents among ``keys`` (everything listed under
+    its ``prefix``): every ``*.json`` outside the platform-staged ``inputs/``.
+    Finalize resolves exactly these; a test run's check counts them (#55 D1),
+    since a test run never reaches finalize."""
+    inputs_prefix = f"{prefix}{INPUTS_SEGMENT}/"
+    return sorted(
+        k for k in keys
+        if not k.startswith(inputs_prefix) and k.endswith(ITEM_DOCUMENT_SUFFIX)
+    )
+
+
 def build_process_request(
     run_id: str,
     output_collections: tuple[str, ...],
@@ -231,8 +243,8 @@ class ProcessRunResolver(ProducerResolver):
         manifest_keys = [
             k for k in keys if k.startswith(inputs_prefix) and k.endswith(MANIFEST_SUFFIX)
         ]
+        document_keys = staged_document_keys(keys, prefix)
         keys = [k for k in keys if not k.startswith(inputs_prefix)]
-        document_keys = sorted(k for k in keys if k.endswith(ITEM_DOCUMENT_SUFFIX))
         available = set(keys)
 
         if not document_keys:

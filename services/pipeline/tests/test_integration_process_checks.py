@@ -152,8 +152,8 @@ async def test_attach_then_finishable_lists_only_terminal_runs(proc):
     rows = [c for c in await repo.list_finishable_checks(1000)
             if c.check_id in {finished, live, retrying}]
 
-    assert [(c.check_id, c.run_id, c.run_status, c.error, c.output_count) for c in rows] == [
-        (finished, done_run, "succeeded", None, 2)
+    assert [(c.check_id, c.run_id, c.run_status, c.error) for c in rows] == [
+        (finished, done_run, "succeeded", None)
     ]
 
 

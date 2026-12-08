@@ -14,17 +14,23 @@ the whole check lifecycle, in four ordered legs:
    created then could never be submitted.
 3. **finish** — a sweep over the ledger: every `running` check whose run is
    terminal gets its verdict (D4). A sweep, not a hook, because terminal run
-   statuses are written in several places, including the app's cancel.
+   statuses are written in several places, including the app's cancel. The
+   result's ``output_items`` counts the item documents the run left in its
+   staging prefix: a test run never reaches finalize, so the run row's own
+   ``output_items`` (what finalize published) is always empty for it.
 4. **fail lost** — a `running` check with no run, past the max age plus a
    grace, is failed (D6).
 
 Its own job, not a leg of ``process_run_tick`` (D2): a drain fault must not
 stall production runs. Each leg is guarded on its own so one cannot block the
-next. A test run never publishes (D1, ``Reconciler._after_commit``).
+next, and inside the start and finish legs each check is guarded on its own,
+so one check's fault cannot strand the rest of its batch. A test run never
+publishes (D1, ``Reconciler._after_commit``).
 """
 
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import logging
 from collections.abc import Awaitable, Callable
@@ -59,6 +65,10 @@ class DrainResult:
     refused: int = 0
     start_failed: int = 0
     finished: int = 0
+    #: Checks a start or finish leg could not handle this tick (logged; a
+    #: pending or finishable check is retried next tick, a claimed one is
+    #: failed by the lost leg after the grace).
+    check_errors: int = 0
     lost: int = 0
     #: Legs that raised (logged; the next leg still ran).
     failed_legs: list[str] = field(default_factory=list)
@@ -66,7 +76,7 @@ class DrainResult:
     def any(self) -> bool:
         return bool(
             self.expired or self.started or self.refused or self.start_failed
-            or self.finished or self.lost or self.failed_legs
+            or self.finished or self.lost or self.check_errors or self.failed_legs
         )
 
 
@@ -131,13 +141,18 @@ async def drain_checks_tick(
     *,
     now: dt.datetime,
     enqueue_now: Callable[[str], Awaitable[None]],
+    count_outputs: Callable[[str], Awaitable[int]],
     executor_available: bool,
     max_age: dt.timedelta,
     lost_grace: dt.timedelta,
     batch_size: int = DEFAULT_BATCH_SIZE,
     max_batches: int = MAX_BATCHES_PER_TICK,
 ) -> DrainResult:
-    """One tick of the four legs, over the repo seam. Never raises."""
+    """One tick of the four legs, over the repo seam. Never raises.
+
+    ``count_outputs(run_id)`` returns how many item documents the run left in
+    its staging prefix.
+    """
     out = DrainResult()
     max_age_seconds = int(max_age.total_seconds())
 
@@ -150,7 +165,16 @@ async def drain_checks_tick(
         for _ in range(max_batches):
             claimed = await repo.claim_process_checks(batch_size, requested_after=now - max_age)
             for check in claimed:
-                await _start_one(repo, check, now=now, enqueue_now=enqueue_now, out=out)
+                try:
+                    await _start_one(repo, check, now=now, enqueue_now=enqueue_now, out=out)
+                except Exception:
+                    # The claim already moved it to `running`: if it has no
+                    # run, the lost leg fails it after the grace.
+                    out.check_errors += 1
+                    logger.exception(
+                        "process check start failed",
+                        extra={"check_id": check.id, "process_id": check.process_id},
+                    )
             if len(claimed) < batch_size:
                 return
         logger.warning(
@@ -161,17 +185,31 @@ async def drain_checks_tick(
     async def finish() -> None:
         for _ in range(max_batches):
             rows = await repo.list_finishable_checks(batch_size)
+            progressed = False
             for row in rows:
-                written = await repo.finish_check(
-                    row.check_id,
-                    status=check_status_for_run(row.run_status),
-                    result=run_result(
-                        run_id=row.run_id, run_status=row.run_status,
-                        output_items=row.output_count, error=row.error,
-                    ),
-                )
+                try:
+                    output_items = await count_outputs(row.run_id)
+                    written = await repo.finish_check(
+                        row.check_id,
+                        status=check_status_for_run(row.run_status),
+                        result=run_result(
+                            run_id=row.run_id, run_status=row.run_status,
+                            output_items=output_items, error=row.error,
+                        ),
+                    )
+                except Exception:
+                    # Left `running`: the next tick lists it again.
+                    out.check_errors += 1
+                    logger.exception(
+                        "process check finish failed",
+                        extra={"check_id": row.check_id, "run_id": row.run_id},
+                    )
+                    continue
+                progressed = True
                 out.finished += int(written)
-            if len(rows) < batch_size:
+            # A full batch of checks that all failed would be listed again
+            # unchanged: stop rather than spin to the cap.
+            if len(rows) < batch_size or not progressed:
                 return
 
     async def fail_lost() -> None:
@@ -195,16 +233,30 @@ async def drain_checks_tick(
 def register(queue: QueueBackend, settings: Settings) -> None:
     # Imported here, not at module top: jobs.process wires the whole run path,
     # and this module's pure tick must stay importable without it.
+    from pipeline.finalize.process_run import staged_document_keys
     from pipeline.jobs.process import JOB_RUN_NOW, _executor_or_none
+    from pipeline.storage.keys import run_staging_prefix
+    from pipeline.storage.platform import build_platform_client, list_objects
 
     async def _enqueue_now(run_id: str) -> None:
         await queue.enqueue(JOB_RUN_NOW, {"run_id": run_id})
+
+    async def _count_outputs(run_id: str) -> int:
+        prefix = run_staging_prefix(run_id)
+
+        def count() -> int:
+            client = build_platform_client(settings)
+            keys = [key for key, _ in list_objects(client, settings.staging_bucket, prefix)]
+            return len(staged_document_keys(keys, prefix))
+
+        return await asyncio.to_thread(count)
 
     async def process_check_drain(timestamp: int) -> None:
         result = await drain_checks_tick(
             PgProcessRepo(settings.database_url),
             now=dt.datetime.now(dt.UTC),
             enqueue_now=_enqueue_now,
+            count_outputs=_count_outputs,
             executor_available=_executor_or_none(settings, JOB_CHECK_DRAIN) is not None,
             max_age=dt.timedelta(seconds=settings.process_check_max_age_seconds),
             lost_grace=dt.timedelta(seconds=settings.process_check_lost_grace_seconds),
@@ -219,6 +271,7 @@ def register(queue: QueueBackend, settings: Settings) -> None:
                     "start_failed": result.start_failed,
                     "finished": result.finished,
                     "lost": result.lost,
+                    "check_errors": result.check_errors,
                     "failed_legs": result.failed_legs,
                     "scheduled_timestamp": timestamp,
                 },
