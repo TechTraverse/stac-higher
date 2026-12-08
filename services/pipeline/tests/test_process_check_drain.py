@@ -396,3 +396,40 @@ def test_staged_documents_are_the_json_outside_inputs():
         f"{prefix}inputs/batch-1/manifest.json", f"{prefix}inputs/batch-1/x.json",
     ]
     assert staged_document_keys(keys, prefix) == [f"{prefix}a.json", f"{prefix}b.json"]
+
+
+async def test_the_registered_drain_skips_the_start_quietly_when_the_executor_is_down(
+    monkeypatch, caplog
+):
+    """process_run_tick already WARNs every minute while the executor is
+    down; the drain must not add a second WARNING for the same outage."""
+    import logging
+
+    import pipeline.jobs.process_checks as drain_module
+    import pipeline.process.factory as factory
+    from pipeline.config import Settings
+    from pipeline.process.executor import ExecutorUnavailable
+
+    def unavailable(settings):
+        raise ExecutorUnavailable("docker socket missing")
+
+    seen: dict = {}
+
+    async def fake_tick(repo, **kwargs):
+        seen.update(kwargs)
+        return drain_module.DrainResult()
+
+    monkeypatch.setattr(factory, "build_executor", unavailable)
+    monkeypatch.setattr(drain_module, "drain_checks_tick", fake_tick)
+
+    class Queue:
+        def register_periodic(self, fn, *, name, cron):
+            self.job = fn
+
+    queue = Queue()
+    drain_module.register(queue, Settings.from_env(env={}))
+    with caplog.at_level(logging.DEBUG):
+        await queue.job(0)
+
+    assert seen["executor_available"] is False
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]

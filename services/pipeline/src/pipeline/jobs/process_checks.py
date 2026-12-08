@@ -234,12 +234,27 @@ def register(queue: QueueBackend, settings: Settings) -> None:
     # Imported here, not at module top: jobs.process wires the whole run path,
     # and this module's pure tick must stay importable without it.
     from pipeline.finalize.process_run import staged_document_keys
-    from pipeline.jobs.process import JOB_RUN_NOW, _executor_or_none
+    from pipeline.jobs.process import JOB_RUN_NOW
+    from pipeline.process.executor import ExecutorUnavailable
+    from pipeline.process.factory import build_executor
     from pipeline.storage.keys import run_staging_prefix
     from pipeline.storage.platform import build_platform_client, list_objects
 
     async def _enqueue_now(run_id: str) -> None:
         await queue.enqueue(JOB_RUN_NOW, {"run_id": run_id})
+
+    def _executor_available() -> bool:
+        # Quiet on purpose: process_run_tick already logs this WARNING every
+        # minute while the executor is down; a second one here adds nothing.
+        try:
+            build_executor(settings)
+        except ExecutorUnavailable as err:
+            logger.debug(
+                "process check drain: executor unavailable, start leg skipped",
+                extra={"executor": settings.process_executor, "error": str(err)},
+            )
+            return False
+        return True
 
     async def _count_outputs(run_id: str) -> int:
         prefix = run_staging_prefix(run_id)
@@ -257,7 +272,7 @@ def register(queue: QueueBackend, settings: Settings) -> None:
             now=dt.datetime.now(dt.UTC),
             enqueue_now=_enqueue_now,
             count_outputs=_count_outputs,
-            executor_available=_executor_or_none(settings, JOB_CHECK_DRAIN) is not None,
+            executor_available=_executor_available(),
             max_age=dt.timedelta(seconds=settings.process_check_max_age_seconds),
             lost_grace=dt.timedelta(seconds=settings.process_check_lost_grace_seconds),
         )
