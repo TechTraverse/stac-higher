@@ -117,6 +117,25 @@ consumers (unchanged either way):
 - The trigger keeps its `update` branch anyway (harmless, and correct for any
   future direct-UPDATE path).
 
+## Amendment (2026-12-04 — the reconcile creates only, #219)
+
+Decision point 1's reconcile used to `DROP` and re-`CREATE` the trigger on
+every `runMigrations()` call. `DROP TRIGGER` takes ACCESS EXCLUSIVE on
+`pgstac.items` and every partition until COMMIT, so each pod start could queue
+behind a long query and stall every catalog read and write. The step now:
+
+- reads `pg_trigger` (no lock on the table) and does nothing when
+  `item_events_capture_trg` exists;
+- otherwise creates it under `lock_timeout` 10 s (SHARE ROW EXCLUSIVE: blocks
+  writes, not reads), inside a savepoint. A lock timeout rolls back to the
+  savepoint and warns; the run still commits, and a running app retries after
+  60 s instead of latching (residual risk: I-199).
+
+It now guarantees **existence, not definition**: a change to the trigger's
+definition must be a numbered migration that drops and re-creates it once.
+The `IF EXISTS` guard on `pgstac.items` and the self-healing on the next
+boot are unchanged.
+
 ## Consequences
 
 - The trigger path is validated against **pgstac `v0.9.11`** (pinned in

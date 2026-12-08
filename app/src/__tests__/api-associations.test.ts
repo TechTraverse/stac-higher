@@ -396,6 +396,18 @@ describe("/api/collections/[id]/connections/[assocId]", () => {
     expect(body.impact).toEqual(ASSOC_IMPACT);
   });
 
+  it("DELETE answers a row-lock timeout with a retryable 409 (#219)", async () => {
+    vi.mocked(deleteAssociation).mockRejectedValue(
+      Object.assign(new Error("canceling statement due to lock timeout"), { code: "55P03" }),
+    );
+    const res = await call(deleteRoute, authed(["operator"]), {
+      params,
+      method: "DELETE",
+    });
+    expect(res.status).toBe(409);
+    expect((await res.json()).retryable).toBe(true);
+  });
+
   it("GET /impact returns the counted impact for an operator", async () => {
     const res = await call(impactRoute, authed(["operator"]), { params });
     expect(res.status).toBe(200);

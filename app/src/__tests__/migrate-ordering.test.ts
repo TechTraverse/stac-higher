@@ -100,3 +100,28 @@ describe("runMigrations applies by name", () => {
     expect(db.inserted).toEqual([]);
   });
 });
+
+// #219: the pool's statement timeout must not cut a migration short, nor the
+// wait for the advisory lock while another process migrates.
+describe("runMigrations lifts the statement timeout for its transaction", () => {
+  it("issues SET LOCAL statement_timeout = 0 after BEGIN, before the lock and any migration", async () => {
+    await migrateWith([]);
+    const begin = db.executed.indexOf("BEGIN");
+    const lift = db.executed.indexOf("SET LOCAL statement_timeout = 0");
+    const lock = db.executed.findIndex((sql) => sql.includes("pg_advisory_xact_lock"));
+    const firstMigration = db.executed.findIndex((sql) =>
+      sql.includes("ADD COLUMN IF NOT EXISTS phase text"),
+    );
+    expect(begin).toBeGreaterThanOrEqual(0);
+    expect(lift).toBe(begin + 1);
+    expect(lock).toBe(lift + 1);
+    expect(firstMigration).toBeGreaterThan(lock);
+  });
+
+  it("lifts it even when there is nothing to apply (the lock wait still counts)", async () => {
+    await migrateWith([]);
+    const all = [...db.inserted];
+    await migrateWith(all);
+    expect(db.executed).toContain("SET LOCAL statement_timeout = 0");
+  });
+});

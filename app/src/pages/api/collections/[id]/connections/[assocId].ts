@@ -7,7 +7,8 @@
  *          `storage_mode: reference` stays restricted to s3 connections.
  * DELETE — operator|admin who can see it. Soft-delete (ADR 0009): history
  *          rows (ingest_files, delivery_log) are retained; responds 200 with
- *          the counted impact.
+ *          the counted impact, or 409 `{ retryable: true }` when an
+ *          ingest holds the rows (#219).
  *
  * A non-visible or wrong-collection association is a 404 (existence is
  * group-scoped). Role + audit live in the guard; re-checked here for defense.
@@ -26,6 +27,7 @@ import {
   toApiAssociation,
   updateAssociation,
 } from "@/lib/associations/storage";
+import { isLockTimeout, lockBusyBody } from "@/lib/db/bulk";
 
 export const GET: APIRoute = async ({ params, locals }) => {
   try {
@@ -110,6 +112,9 @@ export const DELETE: APIRoute = async ({ params, locals }) => {
     if (!deleted) return jsonResponse(404, { error: "Association not found" });
     return jsonResponse(200, { deleted: true, impact });
   } catch (err) {
+    // #219: the soft delete gave up waiting on a pipeline transaction's row
+    // locks. Retryable, so not a 500.
+    if (isLockTimeout(err)) return jsonResponse(409, lockBusyBody("association"));
     const message = err instanceof Error ? err.message : "Unknown error";
     return jsonResponse(500, { error: message });
   }

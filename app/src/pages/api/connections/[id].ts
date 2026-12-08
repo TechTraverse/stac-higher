@@ -9,7 +9,8 @@
  * DELETE — operator+ of the owning group, or admin. Soft-delete (ADR 0009):
  *          sets deleted_at, scrubs credentials + host-key pin, soft-deletes
  *          the connection's associations, and removes its reference-backed
- *          items from the catalog. Responds 200 with the counted impact.
+ *          items from the catalog. Responds 200 with the counted impact,
+ *          or 409 `{ retryable: true }` when an ingest holds the rows (#219).
  *
  * A connection outside the caller's groups is a 404 (existence is
  * group-scoped, §7). Role enforcement + audit live in the middleware guard;
@@ -33,6 +34,7 @@ import {
   connectionDeleteImpact,
   softDeleteConnection,
 } from "@/lib/connections/deletion";
+import { isLockTimeout, lockBusyBody } from "@/lib/db/bulk";
 
 export const GET: APIRoute = async ({ params, locals }) => {
   try {
@@ -116,6 +118,9 @@ export const DELETE: APIRoute = async ({ params, locals }) => {
     if (!deleted) return notFound();
     return jsonResponse(200, { deleted: true, impact });
   } catch (err) {
+    // #219: the soft delete gave up waiting on a pipeline transaction's row
+    // locks. Retryable, so not a 500.
+    if (isLockTimeout(err)) return jsonResponse(409, lockBusyBody("connection"));
     const message = err instanceof Error ? err.message : "Unknown error";
     return jsonResponse(500, { error: message });
   }

@@ -42,7 +42,7 @@ export async function runMigrateCli(deps: {
       `Applying stac_higher migrations to ${
         deps.databaseUrl
           ? redactDatabaseUrl(deps.databaseUrl)
-          : "(DATABASE_URL unset — using the dev default)"
+          : "(DATABASE_URL unset — the dev default, refused in production)"
       }`,
     );
     await deps.migrate();
