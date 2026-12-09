@@ -18,6 +18,8 @@ from botocore.exceptions import ClientError, ReadTimeoutError
 from _fake_nodd import BUCKET, FakeNodd
 from pipeline.connections.adapters import s3 as s3_mod
 from pipeline.connections.adapters.s3 import S3Adapter
+from pipeline.process.inputs import InputPlan, RemoteFetch
+from pipeline.process.staging import InputStagingError, stage_inputs
 
 MB = 1024 * 1024
 
@@ -121,3 +123,62 @@ async def test_a_keyed_connection_signs_its_requests(nodd):
     _put(nodd, "private.nc", MB)
     await _adapter(nodd, anonymous=False).get("private.nc")
     assert all("Authorization" in headers for _, _, headers in nodd.requests)
+
+
+# --- staging end to end (T4) ------------------------------------------------ #
+
+RUN = "11111111-1111-4111-8111-111111111111"
+
+
+class _Bucket:
+    """The platform bucket, as ``stage_inputs`` writes to it."""
+
+    def __init__(self):
+        self.objects: dict[str, bytes] = {}
+
+    def put_object(self, Bucket, Key, Body, ContentType=None):
+        self.objects[Key] = Body
+
+
+def _staging_plan(keys: list[str]) -> InputPlan:
+    return InputPlan(
+        manifest={"version": 1, "items": []},
+        manifest_key=f"staging/runs/{RUN}/inputs/b/manifest.json",
+        fetches=tuple(
+            RemoteFetch(f"s3://{BUCKET}/{k}", f"staging/runs/{RUN}/inputs/b/{k}", k, "data")
+            for k in keys
+        ),
+        read_prefixes=(),
+    )
+
+
+async def test_one_stalled_input_no_longer_fails_the_run_s_staging(nodd):
+    keys = ["g1.nc", "g2.nc", "g3.nc"]
+    data = {k: _put(nodd, k, 2 * MB) for k in keys}
+    nodd.stalls["g2.nc"] = 1
+    adapter = _adapter(nodd)
+    bucket = _Bucket()
+
+    async def fetch(href: str) -> bytes:  # what build_remote_fetcher resolves to
+        return await adapter.get(href.removeprefix(f"s3://{BUCKET}/"))
+
+    plan = _staging_plan(keys)
+    await stage_inputs(plan, storage_client=bucket, bucket="stac-higher", fetch_remote=fetch)
+
+    for k in keys:
+        assert bucket.objects[f"staging/runs/{RUN}/inputs/b/{k}"] == data[k]
+    assert plan.manifest_key in bucket.objects
+
+
+async def test_a_stall_that_never_clears_still_names_the_read_timeout(nodd):
+    _put(nodd, "g1.nc", 2 * MB)
+    nodd.stalls["g1.nc"] = 99
+    adapter = _adapter(nodd)
+
+    async def fetch(href: str) -> bytes:
+        return await adapter.get(href.removeprefix(f"s3://{BUCKET}/"))
+
+    with pytest.raises(InputStagingError, match=r"item 'g1.nc' asset 'data'.*ReadTimeoutError"):
+        await stage_inputs(
+            _staging_plan(["g1.nc"]), storage_client=_Bucket(), bucket="b", fetch_remote=fetch
+        )
