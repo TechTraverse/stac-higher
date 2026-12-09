@@ -8,6 +8,13 @@ and S3's error shapes on demand: ``faults[key] = 404 | 403 | 503``, or
 builds for a real connection, but with a SHORT obstore retry budget: obstore
 retries 5xx and connection errors for up to 3 minutes by default.
 
+For a stalled download (#76): ``stalls[key] = n`` makes the next ``n`` GETs
+of ``key`` send their headers and the first half of the body, then go quiet
+for ``stall_seconds`` and drop the connection, the way a NODD read stalls
+mid-stream. ``faults_left[key] = n`` limits ``faults[key]`` to the next ``n``
+requests (a transient 503). ``requests`` records ``(method, key, headers)``
+for every request.
+
 ``close()`` collects garbage first: an HDF5 open that failed leaves an h5py
 file object whose finalizer HEADs the object (obspec-utils' reader), and it
 must not fire later, against a closed server, in the middle of another test.
@@ -20,6 +27,7 @@ import email.utils
 import gc
 import socket
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -71,6 +79,14 @@ class FakeNodd:
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
         self.faults: dict[str, int] = {}
+        #: key -> how many more requests ``faults[key]`` applies to (unset: all)
+        self.faults_left: dict[str, int] = {}
+        #: key -> how many more GETs of it stall mid-body
+        self.stalls: dict[str, int] = {}
+        #: how long a stalled GET stays silent before dropping the connection
+        self.stall_seconds = 1.5
+        #: every request, in order: (method, key, headers)
+        self.requests: list[tuple[str, str, dict[str, str]]] = []
         self.down = False
         #: key -> requests seen (HEAD and GET)
         self.hits: dict[str, int] = {}
@@ -118,7 +134,13 @@ class FakeNodd:
         path = req.path.split("?", 1)[0]
         _, bucket, key = path.split("/", 2)
         self.hits[key] = self.hits.get(key, 0) + 1
+        self.requests.append(("GET" if body else "HEAD", key, dict(req.headers)))
         status = 503 if self.down else self.faults.get(key)
+        if status is not None and key in self.faults_left:
+            self.faults_left[key] -= 1
+            if self.faults_left[key] <= 0:
+                del self.faults_left[key]
+                self.faults.pop(key, None)
         # Serve only files listed under the root, so a "../" key is a 404.
         files = {f.relative_to(self.root).as_posix(): f for f in self.root.rglob("*")}
         target = files.get(key) if bucket == BUCKET else None
@@ -156,5 +178,12 @@ class FakeNodd:
         req.send_header("Last-Modified", email.utils.formatdate(stat.st_mtime, usegmt=True))
         req.send_header("ETag", f'"{int(stat.st_mtime)}-{len(data)}"')
         req.end_headers()
+        if body and self.stalls.get(key, 0) > 0:
+            self.stalls[key] -= 1
+            req.wfile.write(chunk[: len(chunk) // 2])
+            req.wfile.flush()
+            time.sleep(self.stall_seconds)
+            req.close_connection = True
+            return
         if body:
             req.wfile.write(chunk)

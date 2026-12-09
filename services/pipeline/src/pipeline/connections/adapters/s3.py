@@ -14,11 +14,19 @@ For an **https** custom endpoint or the default AWS endpoint the hostname is
 kept (rewriting to an IP would break TLS SNI / certificate validation); the
 pre-connect ``resolve_pinned`` check still applies, leaving only a narrow
 rebind window against a public/TLS endpoint (low risk).
+
+Reads (#76): ``get`` downloads through s3transfer, not one ``get_object``
+body read. Botocore retries a request only up to its response headers; a
+source that stalls while the body streams (NOAA NODD does, daily) raised
+``ReadTimeoutError`` straight to the caller and failed a whole process run.
+s3transfer fetches 8 MB ranged parts one after another and retries a part
+whose body stalls, so a stall costs one part, not the run.
 """
 
 from __future__ import annotations
 
 import asyncio
+import io
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -26,9 +34,12 @@ from typing import Any, BinaryIO
 from urllib.parse import urlparse
 
 import boto3
+from boto3.exceptions import RetriesExceededError as Boto3RetriesExceeded
+from boto3.s3.transfer import TransferConfig
 from botocore import UNSIGNED
 from botocore.client import Config
 from botocore.exceptions import BotoCoreError, ClientError
+from s3transfer.exceptions import RetriesExceededError as TransferRetriesExceeded
 
 from pipeline.connections.adapters.base import FileEntry, StorageAdapter, TestResult
 from pipeline.connections.egress import EgressBlocked, resolve_pinned
@@ -38,6 +49,30 @@ from pipeline.storage.platform import gdal_endpoint, gdal_session_options
 #: The app's message (``app/src/lib/connections/schemas.ts``).
 S3_KEYS_REQUIRED = (
     "access_key_id and secret_access_key are required unless config.anonymous is true"
+)
+
+
+#: Seconds to open a connection, and the longest silence between bytes of a
+#: response (a gap, not a total: a large object may take far longer).
+CONNECT_TIMEOUT_SECONDS = 10
+READ_TIMEOUT_SECONDS = 30
+
+#: Request retries (#76): ``standard`` backs off with jitter on throttling
+#: (503 SlowDown) and transient errors. Not ``adaptive``: its rate limiter
+#: lives in the client, and the adapter builds a client per call.
+CLIENT_RETRIES = {"mode": "standard", "max_attempts": 3}
+
+_MB = 1024 * 1024
+
+#: How ``get`` downloads (#76): objects over 8 MB in 8 MB ranged parts, one
+#: at a time on the calling thread (already off the event loop), each part
+#: retried up to 5 times when its body stalls or breaks off. No added
+#: parallelism against the source.
+GET_TRANSFER = TransferConfig(
+    multipart_threshold=8 * _MB,
+    multipart_chunksize=8 * _MB,
+    num_download_attempts=5,
+    use_threads=False,
 )
 
 
@@ -159,9 +194,9 @@ class S3Adapter(StorageAdapter):
     def _make_client(self, endpoint_url: str | None) -> Any:
         config_kwargs: dict[str, Any] = {
             "s3": {"addressing_style": "path" if self._force_path_style else "auto"},
-            "connect_timeout": 10,
-            "read_timeout": 30,
-            "retries": {"max_attempts": 2},
+            "connect_timeout": CONNECT_TIMEOUT_SECONDS,
+            "read_timeout": READ_TIMEOUT_SECONDS,
+            "retries": dict(CLIENT_RETRIES),
         }
         if self._anonymous:
             # Public bucket (NODD): botocore skips signing entirely. Keys are
@@ -245,8 +280,17 @@ class S3Adapter(StorageAdapter):
 
         def _get() -> bytes:
             client = self._make_client(endpoint_url)
-            resp = client.get_object(Bucket=self._bucket, Key=path)
-            return resp["Body"].read()
+            buffer = io.BytesIO()
+            try:
+                client.download_fileobj(self._bucket, path, buffer, Config=GET_TRANSFER)
+            except (TransferRetriesExceeded, Boto3RetriesExceeded) as err:
+                # download_fileobj raises s3transfer's error; boto3 wraps it
+                # in its own only for download_file. Both carry the cause.
+                # Every attempt failed. Surface the real cause (a staging
+                # error reads "ReadTimeoutError: ...", not "Max Retries
+                # Exceeded"), keeping the wrapper in the chain.
+                raise err.last_exception from err
+            return buffer.getvalue()
 
         return await asyncio.to_thread(_get)
 
