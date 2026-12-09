@@ -128,12 +128,12 @@ this change (the issue's fallback). Decided after the live check.
 
 ## Tasks
 
-- [ ] **T1 fake server stalls.** Extend `tests/_fake_nodd.py`:
+- [x] **T1 fake server stalls.** Extend `tests/_fake_nodd.py`:
   `stalls[key] = n` makes the next `n` GETs of `key` send the headers and
   part of the body, then hang past the client's read timeout. Record request
   headers so a test can check for `Authorization` (anonymous stays
   unsigned) and `Range`.
-- [ ] **T2 adapter download (D1, D3).** `S3Adapter.get` via
+- [x] **T2 adapter download (D1, D3).** `S3Adapter.get` via
   `download_fileobj` + `_GET_TRANSFER`; timeouts as module constants.
   Tests against the fake server (egress pinning monkeypatched as in
   `test_adapters.py`, read timeout ~0.5 s):
@@ -144,12 +144,12 @@ this change (the issue's fallback). Decided after the live check.
     exactly `num_download_attempts` GETs;
   - a missing key raises at once, with one request;
   - an anonymous connection sends no `Authorization` header.
-- [ ] **T3 client retries (D2).** `standard` mode, `max_attempts 3`. Test: a
+- [x] **T3 client retries (D2).** `standard` mode, `max_attempts 3`. Test: a
   key answering 503 `SlowDown` once is fetched on the retry.
-- [ ] **T4 staging end to end.** `stage_inputs` with a real `S3Adapter` as
+- [x] **T4 staging end to end.** `stage_inputs` with a real `S3Adapter` as
   `fetch_remote`, against the fake server with one stalled input: every
   input and the manifest are written, no `InputStagingError`.
-- [ ] **T5 docs.** `docs/connections.md` (the `S3Adapter` paragraph: reads
+- [x] **T5 docs.** `docs/connections.md` (the `S3Adapter` paragraph: reads
   retry stalled bodies, request retry mode, timeouts); `docs/FEATURES.md`
   row.
 

@@ -179,7 +179,16 @@ The Python pipeline (`services/pipeline`) is the only runtime that decrypts
   `ftps`; `stac-api` reserved). SSH-family `test()` surfaces the server host
   key; `adapters/tofu.py` decides first-pin / match / hard-fail mismatch.
   `S3Adapter` builds an unsigned boto3 client (`botocore.UNSIGNED`) when
-  `anonymous` is set; the egress policy still vets the endpoint host. The s3
+  `anonymous` is set; the egress policy still vets the endpoint host.
+  Its client waits at most 10 s to connect and 30 s between bytes of a
+  response, and retries requests in botocore's `standard` mode (3 attempts,
+  backoff on `SlowDown`). `get` downloads through s3transfer: objects over
+  8 MB in 8 MB ranged parts, one at a time, each retried up to 5 times when
+  its body stalls or breaks off, so a source that goes quiet mid-download
+  (NOAA NODD does) costs one part, not the read (#76). When every attempt
+  fails, the original error (usually `ReadTimeoutError`) is raised, not the
+  library's "Max Retries Exceeded". A missing key fails on the first
+  `HeadObject` with `404`. The s3
   `config` shape is pinned by the `s3-connection-config.json` contract fixture.
 - **Registry check** — `connections/registry.py`'s `check_registry` is
   `GET https://{host}/v2/` with Basic auth, following a Bearer challenge to its
