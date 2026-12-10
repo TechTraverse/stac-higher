@@ -1,6 +1,8 @@
 import { useState } from "react";
 import { useStore } from "@nanostores/react";
 import { $catalogs, BUILT_IN_CATALOG_ID } from "@/stores/catalogStore";
+import { datetimeLocalToRfc3339 } from "@/lib/datetime-local";
+import { LocalTimeHint } from "@/components/shared/LocalTimeHint";
 import { itemHref } from "@/lib/browse/paths";
 import { useCollections } from "@/lib/query/collections";
 import { SignInAction } from "@/components/auth/SignInAction";
@@ -74,10 +76,9 @@ function SearchInner() {
     }
 
     if (datetimeStart || datetimeEnd) {
-      const start = datetimeStart
-        ? new Date(datetimeStart).toISOString()
-        : "..";
-      const end = datetimeEnd ? new Date(datetimeEnd).toISOString() : "..";
+      // The inputs hold UTC (same as the edit forms): exact RFC 3339, no zone shift.
+      const start = datetimeLocalToRfc3339(datetimeStart) ?? "..";
+      const end = datetimeLocalToRfc3339(datetimeEnd) ?? "..";
       params.datetime = `${start}/${end}`;
     }
 
@@ -175,20 +176,28 @@ function SearchInner() {
             </CardHeader>
             <CardContent className="space-y-3">
               <div className="space-y-1">
-                <Label className="text-xs">Start</Label>
+                <Label htmlFor="search-datetime-start" className="text-xs">
+                  Start (UTC)
+                </Label>
                 <Input
+                  id="search-datetime-start"
                   type="datetime-local"
                   value={datetimeStart}
                   onChange={(e) => setDatetimeStart(e.target.value)}
                 />
+                <LocalTimeHint value={datetimeStart} />
               </div>
               <div className="space-y-1">
-                <Label className="text-xs">End</Label>
+                <Label htmlFor="search-datetime-end" className="text-xs">
+                  End (UTC)
+                </Label>
                 <Input
+                  id="search-datetime-end"
                   type="datetime-local"
                   value={datetimeEnd}
                   onChange={(e) => setDatetimeEnd(e.target.value)}
                 />
+                <LocalTimeHint value={datetimeEnd} />
               </div>
             </CardContent>
           </Card>

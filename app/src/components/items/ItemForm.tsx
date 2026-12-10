@@ -325,12 +325,19 @@ export function ItemFormInner({ collectionId, existingItem: shownItem }: ItemFor
   }, [registry]);
 
   const watchAll = watch();
-  const previewItem = formToStacItem(
+  const formItem = formToStacItem(
     watchAll,
     collectionId,
     existingItem?.stac_version,
     buildOpts,
   );
+  // An edit previews the same merge the save sends, so an untouched value
+  // (a time with a fraction or an offset, which the form's datetime-local
+  // value cannot hold) shows as stored (#268).
+  const previewItem =
+    existingItem && loaded
+      ? mergeItemEdit({ loaded, edited: formItem, latest: existingItem })
+      : formItem;
 
   const onSubmit = async (data: ItemFormData) => {
     const item = formToStacItem(data, collectionId, existingItem?.stac_version, buildOpts);

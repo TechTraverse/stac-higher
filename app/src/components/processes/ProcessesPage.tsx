@@ -30,7 +30,7 @@ import { toast } from "sonner";
 import { useAuthMe } from "@/lib/query/auth";
 import { useAlerts } from "@/lib/monitoring/queries";
 import type { Alert } from "@/lib/monitoring/api";
-import { timeAgo } from "@/components/monitoring/shared";
+import { TimeAgo } from "@/components/shared/TimeAgo";
 import { RunSparkline } from "@/components/processes/RunSparkline";
 import {
   formatDuration,
@@ -203,7 +203,7 @@ function ProcessCard({
             <div>
               <span className="text-muted-foreground">Last run </span>
               <span className="font-semibold">
-                {last ? timeAgo(last.started_at ?? last.created_at) : "never"}
+                {last ? <TimeAgo value={last.started_at ?? last.created_at} /> : "never"}
               </span>
             </div>
             {last && (
