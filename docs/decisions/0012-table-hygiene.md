@@ -107,6 +107,12 @@ Now:
   is safe until month M+4 begins even if every reconcile fails meanwhile; the
   first call after that awaits a reconcile, so partitions exist before its
   writes.
+- The reconcile starts at the **current** month, not the next. A process that
+  already ran out under the old behaviour (or was down past its lookahead) has
+  no partition for the month it is in; creating only future months would leave
+  its writes failing until the month turned. During the migration-018 month
+  the legacy partition already covers the current month, so that one create
+  would overlap; the overlap error (42P17) is caught and means "covered".
 - Single-flight per process (callers share one run). It runs in its own short
   transaction, takes the migration advisory lock only if free (another pod is
   migrating or reconciling: step aside), sets `lock_timeout` 5 s, and reads the

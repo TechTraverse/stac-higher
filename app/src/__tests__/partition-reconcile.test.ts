@@ -73,7 +73,7 @@ describe("RECONCILE_PARTITIONS_SQL", () => {
   it("pre-creates PARTITION_MONTHS_AHEAD (3) months, and only creates what is missing", async () => {
     const mod = await freshModule();
     expect(mod.PARTITION_MONTHS_AHEAD).toBe(3);
-    expect(mod.RECONCILE_PARTITIONS_SQL).toContain("FOR m IN 1..3 LOOP");
+    expect(mod.RECONCILE_PARTITIONS_SQL).toContain("FOR m IN 0..3 LOOP");
     // Existence is read from the catalog first: the usual case takes no lock.
     expect(mod.RECONCILE_PARTITIONS_SQL).toContain("to_regclass");
     expect(mod.RECONCILE_PARTITIONS_SQL).not.toMatch(/DEFAULT/i);

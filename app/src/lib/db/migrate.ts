@@ -1888,10 +1888,14 @@ export function outboxTriggerRetryDelay(
 // provisioned for item_events and audit_log, PARTITION_MONTHS_AHEAD months
 // beyond the current one. It runs inside every migration run and then again,
 // separately from the once-only MIGRATIONS, on a time gate
-// (ensurePartitions) for the life of the process. The migration-018 legacy
-// partition covers everything through the END of its migration month, so the
-// earliest month this can ever create is migration-month + 1: reconciled
-// ranges can never overlap the legacy bound.
+// (ensurePartitions) for the life of the process. It starts at the CURRENT
+// month, not the next: a process that ran out of partitions under the old
+// once-only behaviour (or was down past its lookahead) has none for the month
+// it is in, and creating only future months would leave its writes failing
+// until the month turned. The migration-018 legacy partition covers
+// everything through the END of its migration month, so during that month the
+// current-month create would overlap it; that one error (42P17) is caught and
+// means "already covered".
 //
 // Margin: a successful run in month M leaves partitions through the end of
 // month M+3, so an idle process is safe until month M+4 begins even if no
@@ -1919,16 +1923,23 @@ export const RECONCILE_PARTITIONS_SQL = `
         JOIN pg_namespace n ON n.oid = c.relnamespace
         WHERE n.nspname = 'stac_higher' AND c.relname = tbl AND c.relkind = 'p'
       ) THEN
-        FOR m IN 1..${PARTITION_MONTHS_AHEAD} LOOP
+        FOR m IN 0..${PARTITION_MONTHS_AHEAD} LOOP
           month_start := date_trunc('month', now()) + make_interval(months => m);
           part_name := format('%s_y%sm%s', tbl,
             to_char(month_start, 'YYYY'), to_char(month_start, 'MM'));
           IF to_regclass(format('stac_higher.%I', part_name)) IS NULL THEN
-            EXECUTE format(
-              'CREATE TABLE IF NOT EXISTS stac_higher.%I'
-              || ' PARTITION OF stac_higher.%I FOR VALUES FROM (%L) TO (%L)',
-              part_name, tbl, month_start, month_start + interval '1 month'
-            );
+            BEGIN
+              EXECUTE format(
+                'CREATE TABLE IF NOT EXISTS stac_higher.%I'
+                || ' PARTITION OF stac_higher.%I FOR VALUES FROM (%L) TO (%L)',
+                part_name, tbl, month_start, month_start + interval '1 month'
+              );
+            EXCEPTION WHEN invalid_object_definition THEN
+              -- 42P17 "would overlap": the month is already covered by a
+              -- partition under another name (the migration-018 legacy
+              -- partition covers its migration month). Nothing to create.
+              NULL;
+            END;
           END IF;
         END LOOP;
       END IF;
