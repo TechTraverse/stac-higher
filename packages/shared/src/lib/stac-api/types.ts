@@ -3,6 +3,11 @@ export interface StacLink {
   rel: string;
   type?: string;
   title?: string;
+  /** STAC API paging links: `POST` links carry the request in `body`. */
+  method?: string;
+  body?: Record<string, unknown>;
+  /** When true, `body` is merged over the original request's body. */
+  merge?: boolean;
 }
 
 export interface StacAsset {
