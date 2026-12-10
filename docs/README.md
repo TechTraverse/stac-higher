@@ -11,7 +11,7 @@ Project documentation for STAC Higher, organized into these tracks:
 | **Design specs & plans** | [`superpowers/`](superpowers/) | Dated, approved design specs (milestone/slice scope sources — each queue's GitHub `epic` issue cites its spec) and their implementation plans. |
 | **Research** | [`research/`](research/) | Dated investigations that inform a decision (evidence, options, reproducible probes). Not specs; each names the ADR or spec it fed. |
 
-Delivery is planned in phases — see [`../ROADMAP.md`](../ROADMAP.md) for the full plan and the live phase-status table.
+Delivery is planned in phases — see [`../ROADMAP.md`](../ROADMAP.md) for the full plan. Live status is in the GitHub milestones and epics, not in any document.
 
 ## Reference docs (detailed, per area)
 

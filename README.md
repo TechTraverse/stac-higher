@@ -24,7 +24,7 @@ several catalogs on a map) and that client is still the front door.
 | Serving | OGC API Tiles and Features for the catalog's rasters and vectors; a map page that stacks products on one time axis | [`docs/serving.md`](docs/serving.md) |
 | Auth | OIDC login with pluggable claims mapping, group-scoped RBAC, append-only audit log | [`docs/auth.md`](docs/auth.md) |
 
-The long-term plan, locked decisions and phase status: [`ROADMAP.md`](ROADMAP.md).
+The long-term plan and locked decisions (live status is in the GitHub milestones): [`ROADMAP.md`](ROADMAP.md).
 
 ## Tech stack
 
