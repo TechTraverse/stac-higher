@@ -21,6 +21,51 @@ Astro server route with its access rule. Per-area design docs are linked from
 | **tipg** | :8085 | OGC API Features/Tiles for vector tables in the shared PostGIS. |
 | **cube-server** (profile `cube`) | :8086 | Not started by plain `docker compose up -d`; bring it up with `docker compose --profile cube up -d` (also starts the two one-shots). XYZ tiles + OGC EDR for registered virtual Icechunk cubes (`infra/cube-server/`, Z-7; design in [`serving.md`](serving.md) "the cube-server"). Read-only: DB login `cube_server` (member of migration 033's `stac_higher_cube_reader`, created by the `cube-db-role` one-shot from `infra/cube-server/compose-db-role.sql`) and Silo user `cube-reader` (policy `cube-read`, created by the `cube-silo-user` one-shot, reads only `assets/*/_cube/*`). Env: `CUBE_DB_DSN`, `CUBE_S3_ENDPOINT`, `CUBE_S3_ACCESS_KEY_ID`, `CUBE_S3_SECRET_ACCESS_KEY` (both optional, set both or neither: unset = the default AWS credential chain), `CUBE_S3_REGION` (default `us-east-1`), `PLATFORM_ASSET_BUCKET`, `CUBE_POLL_SECONDS` (15), `CUBE_CORS_ORIGINS` (`*`); libpq's `PGSSLMODE` / `PGSSLROOTCERT` apply to `CUBE_DB_DSN`. |
 
+**Ports are loopback-only (#239).** Every published port is bound to
+`127.0.0.1`: the stack ships default credentials (Postgres `password`, Keycloak
+`admin`, Silo `minioadmin`) and an unauthenticated catalog write API, so it must
+not listen on shared Wi-Fi. Service-to-service traffic uses the compose network
+and is unaffected. When another machine really must reach the stack, layer the
+opt-in overlay (it restores all-interface binding; trusted networks only, and
+the browser-facing `localhost` URLs then need pointing at this host):
+
+    docker compose -f docker-compose.yml -f docker-compose.lan.yml up -d
+
+**Container logs are capped.** Every service, one-shot init jobs included, uses
+the `x-logging` block at the top of `docker-compose.yml` (json-file, 10 MB x 3
+files, so about 30 MB per container). Process-run containers are not compose
+services and are covered by #222. No `mem_limit`s are set: the repo has no
+per-service memory measurement to justify a number, and a guessed limit would
+OOM-kill Postgres or the pipeline under the load harness.
+
+**The runtime images are not built by `up`.** The images that run user code
+(`stac-higher-process-runtime`, `stac-higher-process-runtime-stactools`) and
+the image scanner sit behind the build-only profile `runtime-images`; a missing
+one shows up as a graph with no items. Build them once, and after changing
+`services/process-runtime/` or `services/image-scanner/`:
+
+    docker compose --profile runtime-images build
+
+Plain `docker compose up -d` neither builds nor starts them. (`docker buildx
+bake -f services/process-runtime/docker-bake.hcl` builds the same images and is
+what CI uses.)
+
+### Freeing disk space
+
+Logs are capped, but images, build cache and volumes are not. In order of how
+much they usually give back, safest first:
+
+- `docker system df` shows where the space is.
+- `docker builder prune` drops build cache; `docker image prune` drops dangling
+  images (re-run `docker compose build` costs time, loses no data).
+- Finished process-run containers: `docker container prune` removes stopped
+  containers, including old run containers the pipeline left for log reading.
+- Data volumes (`pgdata`, `minio-data`, `keycloak-data`) hold the catalog and
+  assets. Removing them (`docker compose down -v`) wipes the stack; afterwards
+  rebuild the demos (`uv run python -m pipeline.demo seed`, see the demo
+  README). Never prune volumes on a machine that also runs other stacks.
+- A long-running GOES loop fills `minio-data` fastest: pause it after demos.
+
 **In a cluster** the Helm chart runs stac-fastapi, the auth-proxy (enforced
 with `auth.mode: oidc`, pass-through with `bypass`), titiler, tipg and the
 cube-server, each with its own database role and public host, and creates the
@@ -162,7 +207,9 @@ requests are rows the pipeline drains (ADR 0004).
 
 | Route | Method(s) | Purpose |
 |---|---|---|
-| `/api/proxy` | ALL | CORS proxy (`X-Proxy-Target` + `X-Proxy-Endpoint` headers); requires login (401 + `X-Proxy-Login-Required: 1` when anonymous) |
+| `/api/proxy` | ALL | CORS proxy (`X-Proxy-Target` header). Requires login (401 + `X-Proxy-Login-Required: 1` when anonymous). The target must lie inside a registered catalog (`/api/proxy-catalogs`): same scheme, host and effective port, and a path equal to or below the catalog's at a segment boundary, compared on the parsed URL; the parsed href is what gets fetched. Otherwise 403 `{ error, code: "proxy_target_not_registered" }`. The one built-in exception is the STAC Index list `https://stacindex.org/api/catalogs`, GET only. `X-Proxy-Endpoint` is no longer read (#265) |
+| `/api/proxy-catalogs` | GET, POST | List (any signed-in caller) / register (operator+, audited as `proxy_catalog` create) the external catalogs the proxy may reach. Global list (migration 035). The URL is normalized (lowercase host, default port and trailing slash dropped) and refused when it is not http(s), carries credentials, a query or a fragment, or is a literal private/loopback address (400 `invalid_url`). Idempotent: 201 new, 200 already registered. The proxy reads the list through a 15 s in-process cache, dropped on every register/delete in that process |
+| `/api/proxy-catalogs/[id]` | DELETE | Remove a registered catalog (operator+, audited) |
 | `/api/extensions` | GET, POST | List / create extensions |
 | `/api/extensions/[id]` | GET, PUT, DELETE | Get / update / delete an extension |
 | `/api/extensions/[id]/schema` | GET | Serve extension as JSON Schema |
