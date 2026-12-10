@@ -19,6 +19,19 @@ Per request the factory returns CQL2:
 - **`bulk_items` → `false`** without the BFF header (bulk push unsupported in
   Phase 7; the bulk body is never parsed).
 
+Alongside the factory, `create_app` adds `RefuseDirectCollectionWritesMiddleware`
+(`collection_writes.py`, #215) whenever the factory is the configured items
+filter:
+
+- **Collection writes** (`POST /collections`, `PUT`/`PATCH`/`DELETE
+  /collections/{id}`, matched ignoring case and one trailing slash) → `403`
+  without a valid `X-BFF-Auth`, for every role. Collection writes go only
+  through the app's BFF, which role-checks, applies the group rule, audits
+  and handles byte clean-up.
+- It runs just inside the auth middleware, so an anonymous write is still
+  `401`; it reuses the factory's constant-time header check and never logs
+  the value. Reads, item paths and `/search` pass through.
+
 ## Wiring
 
 - Image: `infra/proxy-policy/Dockerfile` — `FROM` the pinned upstream proxy

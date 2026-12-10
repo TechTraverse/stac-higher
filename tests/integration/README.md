@@ -48,10 +48,12 @@ So it is always safe to run; it only asserts against the enforced stack.
 
 - anonymous `POST /collections` → 401/403
 - anonymous `GET /collections` → 200 (reads stay public this phase)
-- alice (operator) `POST` / `PUT` / `DELETE /collections/*` → succeeds
-- bob (member) can still write **collections** — collection-level
-  transactions remain JWT-only (the ADR 0002 limitation, narrowed by ADR
-  0015 to collection level only; item writes are policy-gated below)
+- direct collection writes are refused (#215): alice (operator) and bob
+  (member) `POST` / `PUT` / `PATCH` / `DELETE /collections/*` → 403, as is a
+  wrong `X-BFF-Auth` value
+- with the correct `X-BFF-Auth` (the BFF's path), collection `POST` / `PUT` /
+  `DELETE` still land (skips when `CATALOG_BFF_SHARED_SECRET` is not in the
+  test process env)
 - master-realm token (wrong issuer/signature) → 401/403
 - same-realm token without the `stac-higher` audience → 401/403
 
@@ -62,8 +64,9 @@ when the enforced stack runs the plain upstream image (policy probe: a
 member item write must be 403). Uses `docker compose exec database psql` to
 flag a collection `externally_writable` (the settings API lives in the app,
 which this suite does not require); legs needing the flag skip if psql is
-unreachable, and the BFF legs skip when `CATALOG_BFF_SHARED_SECRET` is not
-in the test process env. Covers:
+unreachable. The whole suite skips when `CATALOG_BFF_SHARED_SECRET` is not
+in the test process env: its fixture collections are created through the
+BFF exemption, since direct collection writes are refused (#215). Covers:
 
 - reads unchanged with a filter configured: anonymous `GET
   /collections/{id}/items` keeps its FeatureCollection shape (the appended

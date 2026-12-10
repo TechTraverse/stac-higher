@@ -28,6 +28,12 @@ const TEST_CLIENT = { id: "stac-higher-test", secret: "stac-higher-test-secret" 
 const NOAUD_CLIENT = { id: "stac-higher-test-noaud", secret: "stac-higher-test-noaud-secret" };
 const ALICE = { username: "alice", password: "alice-password" }; // operator, /earth-observation
 const BOB = { username: "bob", password: "bob-password" }; // member, /weather
+// The secret the enforced stack was started with (tests/integration/README.md).
+// Collection writes at the proxy need it since #215; its legs skip without it.
+const BFF_SECRET = process.env.CATALOG_BFF_SHARED_SECRET ?? "";
+const BFF_SKIP = BFF_SECRET
+  ? false
+  : "CATALOG_BFF_SHARED_SECRET is not set in this process — export the same secret the stack was started with";
 
 const PROBE_TIMEOUT_MS = 3_000;
 const REQUEST_TIMEOUT_MS = 15_000;
@@ -56,9 +62,10 @@ async function probe(url) {
   }
 }
 
-async function proxyFetch(path, { method = "GET", token, body } = {}) {
+async function proxyFetch(path, { method = "GET", token, body, bff = false } = {}) {
   const headers = {};
   if (token) headers.authorization = `Bearer ${token}`;
+  if (bff) headers["x-bff-auth"] = BFF_SECRET;
   if (body !== undefined) headers["content-type"] = "application/json";
   return fetch(`${PROXY_URL}${path}`, {
     method,
@@ -97,10 +104,18 @@ const userToken = (user, client = TEST_CLIENT) =>
 async function deleteCollection(id) {
   try {
     const token = await userToken(ALICE);
-    await proxyFetch(`/collections/${id}`, { method: "DELETE", token });
+    // Direct collection writes are refused without the BFF header (#215).
+    await proxyFetch(`/collections/${id}`, { method: "DELETE", token, bff: true });
   } catch {
     /* cleanup only */
   }
+}
+
+/** A direct collection write must be refused by the proxy policy (#215). */
+async function assertRefused(res, what) {
+  const text = await res.text();
+  assert.equal(res.status, 403, `${what}: expected 403, got ${res.status}: ${text}`);
+  assert.match(text, /only through the STAC Higher app/, `${what}: not the #215 refusal: ${text}`);
 }
 
 // ---------------------------------------------------------------------------
@@ -154,14 +169,74 @@ test("anonymous GET /collections still works (reads stay public)", { skip }, asy
   assert.ok(Array.isArray(json.collections), "response has a collections array");
 });
 
-test("authenticated operator (alice) can POST, PUT, and DELETE a collection", { skip }, async (t) => {
+test("direct collection writes are refused for an operator (alice) — #215", { skip }, async (t) => {
+  // ADR 0002 accepted "any valid token can write collections"; #215 closed it:
+  // collection writes go only through the app's BFF (role, group rule, audit,
+  // byte clean-up), so the proxy refuses them without X-BFF-Auth — any role.
   const id = `itest-proxy-alice-${Date.now()}`;
   t.after(() => deleteCollection(id));
+  const token = await userToken(ALICE);
+
+  await assertRefused(
+    await proxyFetch("/collections", { method: "POST", token, body: collectionBody(id) }),
+    "operator POST /collections",
+  );
+  const absent = await proxyFetch(`/collections/${id}`);
+  assert.equal(absent.status, 404, `refused POST must not create: GET → ${absent.status}`);
+  await assertRefused(
+    await proxyFetch(`/collections/${id}`, { method: "PUT", token, body: collectionBody(id) }),
+    "operator PUT /collections/{id}",
+  );
+  await assertRefused(
+    await proxyFetch(`/collections/${id}`, { method: "DELETE", token }),
+    "operator DELETE /collections/{id}",
+  );
+});
+
+test("direct collection writes are refused for a member (bob) — #215", { skip }, async (t) => {
+  const id = `itest-proxy-bob-${Date.now()}`;
+  t.after(() => deleteCollection(id));
+  const token = await userToken(BOB);
+
+  await assertRefused(
+    await proxyFetch("/collections", { method: "POST", token, body: collectionBody(id) }),
+    "member POST /collections",
+  );
+  await assertRefused(
+    await proxyFetch(`/collections/${id}`, { method: "PATCH", token, body: { description: "x" } }),
+    "member PATCH /collections/{id}",
+  );
+  await assertRefused(
+    await proxyFetch(`/collections/${id}`, { method: "DELETE", token }),
+    "member DELETE /collections/{id}",
+  );
+});
+
+test("a wrong X-BFF-Auth value does not unlock a collection write", { skip }, async () => {
+  const token = await userToken(ALICE);
+  const res = await fetch(`${PROXY_URL}/collections`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${token}`,
+      "content-type": "application/json",
+      "x-bff-auth": "definitely-not-the-secret",
+    },
+    body: JSON.stringify(collectionBody(`itest-proxy-wrongbff-${Date.now()}`)),
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  });
+  await assertRefused(res, "POST /collections with a wrong X-BFF-Auth");
+});
+
+test("with the BFF header, collection POST, PUT and DELETE still land (the app's path)", { skip: skip || BFF_SKIP }, async (t) => {
+  const id = `itest-proxy-bff-${Date.now()}`;
+  t.after(() => deleteCollection(id));
+  // The BFF forwards the user's session token along with the header.
   const token = await userToken(ALICE);
 
   const created = await proxyFetch("/collections", {
     method: "POST",
     token,
+    bff: true,
     body: collectionBody(id),
   });
   assert.ok(
@@ -172,6 +247,7 @@ test("authenticated operator (alice) can POST, PUT, and DELETE a collection", { 
   const updated = await proxyFetch(`/collections/${id}`, {
     method: "PUT",
     token,
+    bff: true,
     body: collectionBody(id, "updated by integration test"),
   });
   assert.ok(
@@ -183,7 +259,7 @@ test("authenticated operator (alice) can POST, PUT, and DELETE a collection", { 
   assert.equal(fetched.status, 200, `GET after PUT expected 200, got ${fetched.status}`);
   assert.equal((await fetched.json()).description, "updated by integration test");
 
-  const deleted = await proxyFetch(`/collections/${id}`, { method: "DELETE", token });
+  const deleted = await proxyFetch(`/collections/${id}`, { method: "DELETE", token, bff: true });
   assert.ok(
     [200, 204].includes(deleted.status),
     `DELETE expected 200/204, got ${deleted.status}: ${await deleted.text()}`,
@@ -191,30 +267,6 @@ test("authenticated operator (alice) can POST, PUT, and DELETE a collection", { 
 
   const gone = await proxyFetch(`/collections/${id}`);
   assert.equal(gone.status, 404, `GET after DELETE expected 404, got ${gone.status}`);
-});
-
-test("member (bob) can still write COLLECTIONS — collection-level transactions stay JWT-only (ADR 0002/0015)", { skip }, async (t) => {
-  // ADR 0002 originally pinned "any valid token can write anywhere" as a
-  // documented limitation. ADR 0015's write-policy factory closed it for
-  // ITEM transactions (role floor + externally_writable — see
-  // proxy-policy.test.mjs), but deliberately left collection-level
-  // transactions PRIVATE_ENDPOINTS-token-gated: external clients do not
-  // create collections, and role-gating them can ride the same factory
-  // later. This test pins that REMAINING behavior so the suite fails loudly
-  // the day collection-level role gating lands and this expectation flips.
-  const id = `itest-proxy-bob-${Date.now()}`;
-  t.after(() => deleteCollection(id));
-  const token = await userToken(BOB);
-
-  const created = await proxyFetch("/collections", {
-    method: "POST",
-    token,
-    body: collectionBody(id),
-  });
-  assert.ok(
-    [200, 201].includes(created.status),
-    `POST expected 200/201 (documented remaining limitation), got ${created.status}: ${await created.text()}`,
-  );
 });
 
 test("token from another realm (wrong issuer/signature) is rejected", { skip }, async () => {

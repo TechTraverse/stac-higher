@@ -43,7 +43,9 @@ Policy (spec §5.2 / ADR 0015):
   push is unsupported in Phase 7; the bulk body is never parsed here.
 - Collection-level transactions (``POST /collections`` …) never reach this
   factory: the proxy routes them via ``collections_filter_path``, which has no
-  configured filter — they stay PRIVATE_ENDPOINTS-token-gated (ADR 0002).
+  configured filter. ``RefuseDirectCollectionWritesMiddleware``
+  (``collection_writes.py``, #215) refuses them without the BFF header, using
+  this factory's ``is_bff_request``.
 
 Failure posture for the DB set: serve the last-known-good set when a refresh
 fails; with no cached set at all, fail CLOSED (constant false) rather than
@@ -65,7 +67,7 @@ import logging
 import os
 import re
 import time
-from collections.abc import Awaitable, Callable, Collection, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -213,7 +215,15 @@ class ExternallyWritableItemsFilter:
             return CONSTANT_FALSE
         return {"op": "in", "args": [{"property": "collection"}, sorted(allowed)]}
 
-    def _bff_exempt(self, headers: dict[str, Any]) -> bool:
+    def is_bff_request(self, headers: Mapping[str, Any]) -> bool:
+        """Whether the request carries the BFF shared secret (constant-time).
+
+        Also the check behind the refusal of direct collection writes
+        (``collection_writes.py``), so the secret has one owner.
+        """
+        return self._bff_exempt(headers)
+
+    def _bff_exempt(self, headers: Mapping[str, Any]) -> bool:
         """Constant-time check of the BFF shared-secret header.
 
         Starlette lowercases header names, but the lookup is case-insensitive
