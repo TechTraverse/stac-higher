@@ -860,9 +860,9 @@ accident. `POST /search` is exempt — STAC's item search is a read that speaks
 POST, which is also why `/api/proxy` cannot simply be narrowed to GET/HEAD.
 
 **Still open (deliberately):** `/api/proxy` is `export const ALL` — it will
-forward any method to the declared endpoint. It is login-gated but not
+forward any method to a registered catalog (#265). It is login-gated but not
 role-gated or audited: any signed-in account, even with no roles, can send
-POST/PUT/DELETE to the hosts it allows. Nothing in
+POST/PUT/DELETE to the catalogs registered. Nothing in
 the app sends a write through it any more, but the capability is there for
 anything that can reach the route same-origin (`Sec-Fetch-Site: cross-site` is
 rejected and `PROXY_AUTH_TOKEN` can lock it down; `safeFetch` blocks
@@ -871,12 +871,35 @@ hex-form IPv4-mapped and the IANA special-purpose ranges, #212). Narrowing it is
 `/api/*` change and needs the `/search` carve-out above.
 
 **Login required (#212):** `/api/proxy` answers 401 to anonymous callers, so it
-is no longer a public relay. Any signed-in user can still reach any public host
-through it, and anything on `SAFE_FETCH_ALLOW_HOSTS` (in the local stack, the
-catalog's write API): its `X-Proxy-Endpoint` check compares two
-caller-controlled headers (and is a plain prefix match), so it is not a gate.
-Restricting targets to registered catalogs would close that and is not done.
-Tracked in: GitHub #265. `safeFetch` also checks the address it resolved, then lets `fetch`
+is no longer a public relay. **Registered catalogs only (#265):** a signed-in
+user can reach only the catalogs an operator or admin registered at
+`/api/proxy-catalogs` (migration 035), plus the one built-in allowance, the
+STAC Index list (GET, exact URL). The target is compared as a parsed URL
+(scheme, host, effective port, path at a segment boundary; userinfo and dot
+segments refused) and the parsed href is fetched; `X-Proxy-Endpoint` is no
+longer read. Residual risk, accepted for now:
+- **Redirects:** every redirect hop must also be inside a registered catalog
+  (`safeFetch`'s opt-in `allowRedirect`, used only by `/api/proxy`), so a
+  registered catalog cannot bounce the proxy to an unregistered host. The
+  cost: a catalog registered as `http://…` that redirects to `https://…`, or
+  one that redirects to a different host, is refused until that URL is
+  registered too.
+- **Method and path:** a registered catalog is reachable with any method on
+  any path under it (see the paragraph above); registration is role-gated and
+  audited, but one registration lets every signed-in user send POST/PUT/DELETE
+  there.
+- **Cache:** each app pod caches the list for 15 s and drops it on its own
+  register/delete only, so a removed catalog stays reachable through another
+  pod for up to 15 s.
+- **Names:** registration refuses literal private/loopback hosts only; a name
+  that resolves to private space is refused at fetch time by `safeFetch`.
+- **Existing browsers:** catalogs already saved with the proxy on in someone's
+  browser stop working (403, with a message) until an operator registers them;
+  nothing migrates localStorage entries to the server list.
+- `SAFE_FETCH_ALLOW_HOSTS` entries (in the local stack, the catalog's write
+  API) bypass `safeFetch`'s private-address check, and registration does not
+  refuse a hostname such as `localhost`, so an operator can register one.
+Tracked in: `app/src/lib/proxy/`; `proxy.test.ts`. `safeFetch` also checks the address it resolved, then lets `fetch`
 resolve the name again, so DNS rebinding is not closed (pinning the connect
 address needs an undici dispatcher, a new dependency). `POST
 /api/extensions/preview` and `/resolve-schema` require a login too (401).
