@@ -27,7 +27,7 @@ ADR 0004 targets a ~10s test-connection turnaround, but Procrastinate's periodic
 
 ### I-5 · Zod v4 ↔ zodResolver `as any` cast 🟡
 Form resolvers use an `as any` cast due to a Zod v4 / `@hookform/resolvers` type-inference mismatch. Known pattern, not a bug — don't "fix."
-- Tracked in: `AGENTS.md` "Gotchas"; `project-conventions` skill.
+- Tracked in: the `project-conventions` skill (forms).
 
 ---
 
@@ -50,7 +50,7 @@ node_modules trees). The app-scoped check (`npm run check` from `app/`) is
 the real gate — `npm run verify` runs it first (matching CI), and the scoped
 PostToolUse `astro check` hook covers edits. Never run the check from the
 repo root.
-- Tracked in: `AGENTS.md` "Gotchas".
+- Tracked in: `AGENTS.md` "Commands" (Verify).
 
 ---
 
