@@ -275,7 +275,7 @@ function SearchInner() {
                       : "Search failed"
                   }
                   hint={loginHint(error)}
-          action={<SignInAction error={error} />}
+                  action={<SignInAction error={error} />}
                   onRetry={() => refetch()}
                 />
               ) : items.length === 0 ? (
