@@ -2,7 +2,7 @@ import { useStore } from "@nanostores/react";
 import { $builtInCatalog } from "@/stores/catalogStore";
 import { useItem } from "@/lib/query/items";
 import { AppShell } from "@/components/layout/AppShell";
-import { ItemFormPage } from "./ItemForm";
+import { ItemFormInner } from "./ItemForm";
 import { LoadingState } from "@stac-higher/shared";
 import { ErrorState } from "@stac-higher/shared";
 
@@ -44,7 +44,7 @@ function ItemEditInner({
     );
   }
 
-  return <ItemFormPage collectionId={collectionId} existingItem={data} />;
+  return <ItemFormInner collectionId={collectionId} existingItem={data} />;
 }
 
 export function ItemEditPage({

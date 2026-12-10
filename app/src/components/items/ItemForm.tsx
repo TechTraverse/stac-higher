@@ -181,7 +181,8 @@ interface ItemFormInnerProps {
   existingItem?: StacItem;
 }
 
-function ItemFormInner({ collectionId, existingItem: shownItem }: ItemFormInnerProps) {
+/** The form without the shell: an edit page mounts it inside its own. */
+export function ItemFormInner({ collectionId, existingItem: shownItem }: ItemFormInnerProps) {
   // What the login proxy added on read is not the item's (#259): the form
   // neither shows it nor saves it.
   const existingItem = useMemo(

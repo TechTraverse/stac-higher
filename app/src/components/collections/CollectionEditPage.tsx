@@ -2,7 +2,7 @@ import { useStore } from "@nanostores/react";
 import { $builtInCatalog } from "@/stores/catalogStore";
 import { useCollection } from "@/lib/query/collections";
 import { AppShell } from "@/components/layout/AppShell";
-import { CollectionFormPage } from "./CollectionForm";
+import { CollectionFormInner } from "./CollectionForm";
 import { LoadingState } from "@stac-higher/shared";
 import { ErrorState } from "@stac-higher/shared";
 
@@ -34,7 +34,7 @@ function CollectionEditInner({ collectionId }: { collectionId: string }) {
     );
   }
 
-  return <CollectionFormPage existingCollection={data} />;
+  return <CollectionFormInner existingCollection={data} />;
 }
 
 export function CollectionEditPage({ collectionId }: { collectionId: string }) {
