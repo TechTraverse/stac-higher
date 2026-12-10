@@ -169,6 +169,27 @@ describe("POST .../deliveries/[deliveryId]/redeliver", () => {
     expect(redeliverDeadRow).toHaveBeenCalledWith(ASSOC_ID, DELIVERY_ID);
   });
 
+  it("403s an operator outside the connection's group who only manages the collection (#216)", async () => {
+    const res = await call(
+      redeliverRoute,
+      authed(["operator"], ["unrelated"]),
+      params,
+      "POST",
+    );
+    expect(res.status).toBe(403);
+    expect(redeliverDeadRow).not.toHaveBeenCalled();
+  });
+
+  it("202s an admin outside the connection's group (#216)", async () => {
+    const res = await call(
+      redeliverRoute,
+      authed(["admin"], ["unrelated"]),
+      params,
+      "POST",
+    );
+    expect(res.status).toBe(202);
+  });
+
   it("403s a member (operator+ action)", async () => {
     const res = await call(redeliverRoute, authed(["member"]), params, "POST");
     expect(res.status).toBe(403);

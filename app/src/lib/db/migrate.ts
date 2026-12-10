@@ -1802,6 +1802,27 @@ const MIGRATIONS = [
       SET LOCAL lock_timeout TO DEFAULT;
     `,
   },
+  {
+    // #265: the external catalogs the server proxy (/api/proxy) may reach.
+    // Global (not per-user, not per-group): an operator or admin registers a
+    // catalog once and every signed-in user can then browse it through the
+    // proxy. `url` is stored NORMALIZED by the API (lib/proxy/catalog-url.ts:
+    // lowercase host, default port dropped, no trailing slash) so the UNIQUE
+    // constraint dedupes; the CHECK is a backstop for the shape only
+    // (http(s), a host with no credentials, no query, fragment or trailing
+    // slash), not the validator.
+    name: "035_proxy_catalogs",
+    sql: `
+      CREATE TABLE IF NOT EXISTS stac_higher.proxy_catalogs (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        url text NOT NULL UNIQUE
+          CHECK (url ~ '^https?://[^[:space:]/?#@]+(/[^[:space:]?#]*[^[:space:]?#/])?$'),
+        name text,
+        created_by text NOT NULL,
+        created_at timestamptz NOT NULL DEFAULT now()
+      );
+    `,
+  },
 ];
 
 // Idempotent reconcile: attach the outbox trigger to pgstac.items whenever that

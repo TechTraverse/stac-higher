@@ -29,8 +29,13 @@ services:
     image: atmoz/sftp:alpine@sha256:6d41b9200f8115ce925bbd295376cb3c6b72634a267f41946e5aee4efe482186
     command: demo:demo:::upload
     ports:
-      - "2222:22" # host-side convenience; adapters use the in-network :22
+      - "127.0.0.1:2222:22" # host-side convenience; adapters use the in-network :22
     restart: "no"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 
   # Plain FTP (delfer/alpine-ftp-server) with passive mode. No TLS.
   # Alpine-based and multi-arch (works on arm64 / Apple Silicon). NOTE: this
@@ -45,9 +50,14 @@ services:
       - MIN_PORT=21100
       - MAX_PORT=21110
     ports:
-      - "2121:21"
-      - "21100-21110:21100-21110"
+      - "127.0.0.1:2121:21"
+      - "127.0.0.1:21100-21110:21100-21110"
     restart: "no"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 
   # FTPS (vsftpd with a self-signed cert) — explicit TLS (AUTH TLS). Point an
   # `ftps` connection here with config.implicit=false.
@@ -70,6 +80,11 @@ services:
       - SSL_ENABLE=YES
       - SSL_TLS_FORCE=YES
     ports:
-      - "2130:21"
-      - "21200-21210:21200-21210"
+      - "127.0.0.1:2130:21"
+      - "127.0.0.1:21200-21210:21200-21210"
     restart: "no"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

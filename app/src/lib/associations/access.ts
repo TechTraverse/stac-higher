@@ -117,6 +117,39 @@ export async function loadVisibleAssociation(
 }
 
 /**
+ * #216: refuse a change to an EXISTING link unless the caller may USE its
+ * connection (member of the connection's group, or admin). Visibility alone is
+ * not enough — a collection's manager can see a link whose connection belongs
+ * to another group, and changing where or how it writes (or restarting it)
+ * would spend that group's stored credentials. Works in both directions and
+ * reads the group off the loaded row, so it costs no query. The caller can
+ * already see the link, so this is a 403 (not the 404 that hides existence).
+ * Returns null when allowed.
+ */
+export function refuseUnusableLinkConnection(
+  auth: AuthContext | undefined,
+  association: AssociationWithGroup,
+): Response | null {
+  if (!auth?.authenticated) {
+    return authzError(
+      401,
+      "unauthenticated",
+      "Authentication required for this action",
+    );
+  }
+  const identity = auth.identity;
+  const groupId = association.connectionGroupId;
+  if (isAdmin(identity) || (groupId !== null && identity.groups.includes(groupId))) {
+    return null;
+  }
+  return authzError(
+    403,
+    "forbidden",
+    "You do not have permission to use this link's connection",
+  );
+}
+
+/**
  * Resolve the connection referenced in a create body and confirm the caller may
  * use it. Returns the connection's protocol (needed to validate storage_mode)
  * or an error response. A connection the caller can't see is reported as an
