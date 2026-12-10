@@ -2885,6 +2885,12 @@ than they look:
 - Mitigated by: the bounded wait, the retry, and the warning in the app log. On a steady deployment the trigger exists and this path never runs.
 - Tracked in: `app/src/lib/db/migrate.ts` (`RECONCILE_OUTBOX_TRIGGER_SQL`, `OUTBOX_TRIGGER_RETRY_MS`, `outboxTriggerRetryDelay`); `outbox-trigger-reconcile.test.ts`.
 
+### I-200 · No catch-all partition for `item_events` / `audit_log`; no alert for a missing partition 🟡
+The two monthly-partitioned tables have no DEFAULT partition, and nothing alerts when next month's partition is missing. The app re-provisions three months ahead on a 12 h / month-change gate (#218, [ADR 0012](decisions/0012-table-hygiene.md) amendment), so a missing partition needs the reconcile to fail for months while the app runs, or a process idle past the margin whose first call also fails. Then item writes abort in the outbox trigger until it succeeds (audit inserts are swallowed). A DEFAULT partition was rejected: once it holds rows for a month, creating that month's partition fails, and creating it scans the default under a lock on a hot table.
+- Mitigated by: the 3-month lookahead, the retry after 5 min, and the `[migrate] reconciling monthly partitions ... failed` warning in the app log.
+- Follow-up if wanted: a read-only pipeline monitor that raises an alert (new alert kind, so a contract fixture plus both runtimes' tests) when next month's partition is absent.
+- Tracked in: `app/src/lib/db/migrate.ts` (`RECONCILE_PARTITIONS_SQL`, `PARTITION_MONTHS_AHEAD`); `partition-reconcile.test.ts`.
+
 ## Resolved — archived
 
 Fully-closed entries live in [`ISSUES-ARCHIVE.md`](ISSUES-ARCHIVE.md); stubs here keep inbound references landing.
