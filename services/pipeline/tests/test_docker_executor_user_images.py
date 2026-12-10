@@ -114,12 +114,13 @@ def test_a_user_image_runs_as_10001_with_a_tmpfs_whatever_the_image_says():
     assert config["Image"] == PINNED
 
 
-def test_a_platform_image_keeps_its_own_user_and_gets_no_tmpfs():
+def test_a_platform_image_keeps_its_own_user():
     engine = Engine()
     executor(engine).submit(spec(image="stac-higher-process-runtime:local", user_image=False))
     config = engine.created()
     assert "User" not in config
-    assert "Tmpfs" not in config["HostConfig"]
+    # (#222: its scratch is a sized /tmp and workdir; see the end of the file.)
+    assert "/home/runner" in config["HostConfig"]["Tmpfs"]
     # A platform image is never inspected or pulled through the proxy.
     assert not any(p.startswith("/images/") for p in engine.paths())
 
@@ -318,3 +319,53 @@ def test_request_headers_reach_the_wire(monkeypatch):
     ex = DockerExecutor(docker_host="tcp://proxy:2375")
     ex._request("POST", "/images/create?fromImage=x", headers={"X-Registry-Auth": "abc"})
     assert seen["auth"] == "abc"
+
+
+# -- #222: log rotation, process cap, read-only platform root ---------------
+
+
+def _platform_spec(**overrides) -> RunSpec:
+    return spec(image="stac-higher-process-runtime:local", user_image=False, **overrides)
+
+
+@pytest.mark.parametrize("platform", [False, True])
+def test_every_run_has_a_rotated_log_and_a_process_cap(platform):
+    engine = Engine()
+    executor(engine).submit(_platform_spec() if platform else spec())
+    host = engine.created()["HostConfig"]
+    # Host disk: Docker's default driver keeps a run's whole output forever.
+    assert host["LogConfig"] == {
+        "Type": "json-file",
+        "Config": {"max-size": "10m", "max-file": "3"},
+    }
+    # A fork bomb must hit a ceiling, not the host's pid table.
+    assert host["PidsLimit"] == 1024
+
+
+def test_a_platform_run_has_a_read_only_root_with_sized_scratch_like_the_pod():
+    engine = Engine()
+    executor(engine).submit(_platform_spec())
+    host = engine.created()["HostConfig"]
+    assert host["ReadonlyRootfs"] is True
+    # Same writable paths as kubernetes_manifests.build_job: /tmp and the
+    # platform image's workdir, each sized by memory_mb.
+    scratch = "rw,exec,nosuid,nodev,size=256m"
+    assert host["Tmpfs"] == {"/tmp": scratch, "/home/runner": scratch}
+
+
+def test_an_image_scan_run_gets_the_scanner_workdir():
+    engine = Engine()
+    executor(engine).submit(
+        _platform_spec(kind="image_scan", process_id="33333333-3333-4333-8333-333333333333")
+    )
+    host = engine.created()["HostConfig"]
+    assert host["ReadonlyRootfs"] is True
+    assert set(host["Tmpfs"]) == {"/tmp", "/home/scanner"}
+
+
+def test_a_user_image_root_stays_writable_as_documented():
+    # docs/processes.md "What every user image gets": ReadonlyRootfs is NOT
+    # forced for user images (their own VOLUMEs and scratch space).
+    engine = Engine()
+    executor(engine).submit(spec())
+    assert "ReadonlyRootfs" not in engine.created()["HostConfig"]

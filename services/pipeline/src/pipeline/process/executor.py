@@ -94,6 +94,10 @@ IMAGE_ID_LABEL = "stac-higher.image-id"
 #: Spec §3.2 / §14 decision 1: the platform runtime's `runner` uid. Docker
 #: forces it on user images; Kubernetes on every run pod (K5-R14).
 RUN_UID = 10001
+#: The platform images' WORKDIR (services/process-runtime, image-scanner): the
+#: second writable path of a run on a read-only root, beside ``/tmp`` — on a
+#: pod and in a Docker container alike.
+PLATFORM_WORKDIRS = {"process": "/home/runner", "image_scan": "/home/scanner"}
 
 
 class ExecutorError(Exception):
@@ -335,7 +339,9 @@ class Executor(abc.ABC):
 
     @abc.abstractmethod
     def logs(self, handle: RunHandle, max_bytes: int) -> bytes:
-        """The run's combined stdout/stderr, truncated to ``max_bytes``.
+        """The run's combined stdout/stderr, truncated to ``max_bytes``. A
+        backend may return ONE byte more when the log was longer, so the
+        caller's ``logs.cap`` can tell and append its truncation marker.
 
         UNTRUSTED CONTENT (ADR 0013): the caller writes this to object storage
         and never interleaves it into the pipeline's own logs.
