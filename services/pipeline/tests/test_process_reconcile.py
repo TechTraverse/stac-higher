@@ -561,3 +561,77 @@ async def test_the_storage_client_is_built_on_first_use_and_cached():
     for _ in range(2):
         await rec.reconcile(await h.submitted())
     assert built == [1]
+
+
+# -- #222: the log is read BEFORE the row lock ---------------------------------
+
+
+class _OrderedExecutor(MemoryExecutor):
+    def __init__(self, events, **kw):
+        super().__init__(**kw)
+        self.events = events
+
+    def logs(self, handle, max_bytes):
+        self.events.append("read-log")
+        return super().logs(handle, max_bytes)
+
+
+class _OrderedRepo(FakeProcessRepo):
+    events: list
+
+    def collecting(self, run_id, *, handle):
+        outer = super().collecting(run_id, handle=handle)
+
+        class _Ctx:
+            async def __aenter__(_self):
+                self.events.append("lock")
+                return await outer.__aenter__()
+
+            async def __aexit__(_self, *exc):
+                self.events.append("unlock")
+                return await outer.__aexit__(*exc)
+
+        return _Ctx()
+
+
+def _ordered() -> tuple[Harness, list]:
+    events: list = []
+    repo = _OrderedRepo(runtime={"kind": "inline_python", "retry": {"max_attempts": 3}})
+    repo.events = events
+    h = Harness(_OrderedExecutor(events, default_states=[exited(0)], log_output=b"ok"), repo)
+    h.store.puts = _Recording(events, h.store.puts)
+    return h, events
+
+
+class _Recording(list):
+    def __init__(self, events, initial):
+        super().__init__(initial)
+        self.events = events
+
+    def append(self, item):
+        self.events.append("store-log")
+        super().append(item)
+
+
+async def test_an_exit_reads_the_log_before_taking_the_row_lock():
+    h, events = _ordered()
+    run = await h.submitted()
+    assert await h.reconciler().reconcile(run) == "succeeded"
+    # Read (bounded, from the daemon) before the lock; the object-store write
+    # stays inside it so a stale reader cannot overwrite a later attempt's log.
+    assert events == ["read-log", "lock", "store-log", "unlock"]
+
+
+async def test_a_cancel_reads_the_log_before_taking_the_row_lock():
+    h, events = _ordered()
+    run = await h.submitted(cancel=True)
+    await h.reconciler().reconcile(run)
+    assert events.index("read-log") < events.index("lock")
+
+
+async def test_a_run_another_observer_collected_stores_no_log():
+    h, events = _ordered()
+    run = await h.submitted()
+    h.row(run.id)["status"] = "succeeded"  # someone else got there first
+    assert await h.reconciler().reconcile(run) == "skipped"
+    assert "store-log" not in events

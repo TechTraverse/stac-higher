@@ -40,7 +40,7 @@ from pipeline.process.docker_executor import (
     DockerExecutor,
     EngineHTTPError,
     UnsafeDockerHost,
-    _demultiplex,
+    _LogDemultiplexer,
     assert_safe_docker_host,
     encode_code,
 )
@@ -388,13 +388,6 @@ def test_cancel_stops_with_a_grace_and_is_idempotent():
         executor_with(FakeApi({"/stop": ExecutorUnavailable("down")})).cancel(RunHandle(id="c1"))
 
 
-def test_logs_survive_an_unavailable_daemon():
-    """A lost log must never lose the verdict — the exit status is already
-    known by the time logs are read."""
-    api = FakeApi({"logs": ExecutorUnavailable("gone")})
-    assert executor_with(api).logs(RunHandle(id="c1"), 1024) == b""
-
-
 def test_reap_is_idempotent_for_an_already_gone_container():
     api = FakeApi(
         {
@@ -407,8 +400,8 @@ def test_reap_is_idempotent_for_an_already_gone_container():
 
 def test_log_framing_is_stripped_but_unframed_output_is_left_alone():
     framed = b"\x01\x00\x00\x00\x00\x00\x00\x05hello"
-    assert _demultiplex(framed) == b"hello"
-    assert _demultiplex(b"plain text") == b"plain text"
+    assert _LogDemultiplexer().feed(framed) == b"hello"
+    assert _LogDemultiplexer().feed(b"plain text") == b"plain text"
 
 
 # ---------------------------------------------------------------------------

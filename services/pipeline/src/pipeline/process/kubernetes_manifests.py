@@ -55,6 +55,7 @@ from types import MappingProxyType
 
 from pipeline.process.executor import (
     IMAGE_ID_LABEL,
+    PLATFORM_WORKDIRS,
     PRIORITIES,
     PROCESS_ID_LABEL,
     RUN_ID_LABEL,
@@ -83,9 +84,6 @@ CONTAINER = "run"
 JOB_DEADLINE_SLACK_SECONDS = 600
 #: SIGTERM, then SIGKILL after this — Docker's stop grace (K-4).
 TERMINATION_GRACE_SECONDS = 10
-#: The platform images' WORKDIR (services/process-runtime, image-scanner):
-#: writable on a read-only root.
-PLATFORM_WORKDIRS = {"process": "/home/runner", "image_scan": "/home/scanner"}
 NAME_PREFIX = {"process": "stac-run-", "image_scan": "stac-scan-"}
 #: K-6 A6: a disrupted pod fails its Job with reason ``PodFailurePolicy``
 #: (``status()`` maps that to ``lost``: requeue, no attempt spent).

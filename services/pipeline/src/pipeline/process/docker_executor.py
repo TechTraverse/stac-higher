@@ -38,18 +38,20 @@ import asyncio
 import base64
 import contextlib
 import datetime as dt
+import http.client
 import json
 import logging
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass, field
 from urllib.parse import urlparse
 
 from pipeline.images.reference import is_image_digest, is_image_reference
 from pipeline.process.executor import (
     IMAGE_ID_LABEL,
+    PLATFORM_WORKDIRS,
     PROCESS_ID_LABEL,
     RESYNC,
     RUN_ID_LABEL,
@@ -108,6 +110,18 @@ EVENT_FILTERS = {
 #: Spec §3.2 / §14 decision 1: every user image runs as the platform
 #: runtime's `runner` uid, whatever its own USER says.
 USER_IMAGE_USER = f"{RUN_UID}:{RUN_UID}"
+#: #222: what one read of a run's log pulls off the socket. Memory for a log
+#: is O(max_bytes + this), however long the log is.
+LOG_READ_CHUNK = 64 * 1024
+#: #222: Docker's default driver keeps a container's whole output on the host
+#: disk forever; a job that prints in a loop fills it. json-file rotation at
+#: the size the kubelet rotates a pod's log (10 MiB), three files kept.
+LOG_CONFIG = {"Type": "json-file", "Config": {"max-size": "10m", "max-file": "3"}}
+#: #222: a ceiling on processes/threads per run, so a fork bomb hits the
+#: container's limit, not the host's pid table. Generous for threaded
+#: numpy/GDAL/boto3 pools. (The Kubernetes Job sets none: the kubelet's
+#: ``podPidsLimit`` is node config.)
+PIDS_LIMIT = 1024
 _CONTAINER_NAME_PREFIX = {"process": "stac-run-", "image_scan": "stac-scan-"}
 
 #: Docker reports a SIGKILLed container as 137. It cannot distinguish OUR
@@ -465,6 +479,8 @@ class DockerExecutor(Executor):
                 # its own namespace; costs nothing for our own image.
                 "CapDrop": ["ALL"],
                 "SecurityOpt": ["no-new-privileges"],
+                "LogConfig": {**LOG_CONFIG, "Config": dict(LOG_CONFIG["Config"])},
+                "PidsLimit": PIDS_LIMIT,
             },
             # Named so an operator looking at `docker ps` can tell what a
             # stray container was, and so the reap sweep can find orphans.
@@ -485,6 +501,20 @@ class DockerExecutor(Executor):
             config["HostConfig"]["Tmpfs"] = {
                 "/tmp": f"rw,nosuid,nodev,size={spec.memory_mb}m"
             }
+        else:
+            # #222, as the pod does (kubernetes_manifests.build_job): a
+            # platform image runs on a read-only root whose only writable
+            # paths are /tmp and the image's workdir, each sized by
+            # memory_mb. `exec` because an emptyDir is not noexec either, and
+            # Docker's tmpfs default is. A user image keeps a writable root
+            # (docs/processes.md: its own VOLUMEs and scratch space).
+            scratch = f"rw,exec,nosuid,nodev,size={spec.memory_mb}m"
+            tmpfs = {"/tmp": scratch}
+            workdir = PLATFORM_WORKDIRS.get(spec.kind)
+            if workdir:
+                tmpfs[workdir] = scratch
+            config["HostConfig"]["ReadonlyRootfs"] = True
+            config["HostConfig"]["Tmpfs"] = tmpfs
         if spec.entrypoint:
             config["Entrypoint"] = list(spec.entrypoint)
         if spec.cmd:
@@ -639,11 +669,34 @@ class DockerExecutor(Executor):
                 await writer.wait_closed()
 
     def logs(self, handle: RunHandle, max_bytes: int) -> bytes:
-        query = "stdout=1&stderr=1&timestamps=0"
+        """The first ``max_bytes`` of the run's combined output, plus ONE more
+        byte when there was more (so ``logs.cap`` can mark the truncation).
+
+        #222: the stream is read in :data:`LOG_READ_CHUNK` pieces through an
+        incremental demultiplexer and the connection is closed once enough
+        arrived, so a log of any size costs O(max_bytes) memory. Not
+        ``tail=``: that counts lines, bounds nothing about bytes, and would
+        change which end of the log is kept (the head, as ``cap`` and
+        docs/processes.md have it). The log driver's rotation
+        (:data:`LOG_CONFIG`) bounds what exists on the host."""
+        want = max(max_bytes, 0) + 1
+        out = bytearray()
+        demux = _LogDemultiplexer()
+        path = f"/containers/{handle.id}/logs?stdout=1&stderr=1&timestamps=0"
         try:
-            payload = self._request(
-                "GET", f"/containers/{handle.id}/logs?{query}", raw=True
-            )
+            with self._open_stream(path) as stream:
+                try:
+                    while len(out) < want:
+                        chunk = stream.read(LOG_READ_CHUNK)
+                        if not chunk:
+                            break
+                        out += demux.feed(chunk)
+                except (OSError, http.client.HTTPException) as err:
+                    # Mid-log: keep what arrived, the verdict is already known.
+                    logger.warning(
+                        "process run logs cut short",
+                        extra={"run": handle.id, "error": str(err)},
+                    )
         except ExecutorUnavailable as err:
             # Losing the log must never lose the run's VERDICT — the exit
             # status is already known by the time this is called.
@@ -652,8 +705,31 @@ class DockerExecutor(Executor):
                 extra={"run": handle.id, "error": str(err)},
             )
             return b""
-        assert isinstance(payload, bytes)
-        return _demultiplex(payload)[:max_bytes]
+        return bytes(out[:want])
+
+    @contextlib.contextmanager
+    def _open_stream(self, path: str, *, timeout: int | None = None) -> Iterator:
+        """GET ``path`` and yield the response for incremental ``read(n)``s
+        (urllib decodes chunked transfer for us); closing it on exit hangs up
+        on a daemon still sending. Same error mapping as ``_request``."""
+        request = urllib.request.Request(f"{self._base}{path}", method="GET")
+        try:
+            response = urllib.request.urlopen(
+                request, timeout=timeout or self.request_timeout_seconds
+            )
+        except urllib.error.HTTPError as err:
+            detail = err.read().decode("utf-8", "replace")[:500]
+            raise EngineHTTPError(
+                f"docker GET {path} failed: {err.code} {detail}",
+                status=err.code,
+                detail=detail,
+            ) from err
+        except (urllib.error.URLError, OSError) as err:
+            raise ExecutorUnavailable(
+                f"docker GET {path} unreachable at {self.docker_host}: {err}"
+            ) from err
+        with response:
+            yield response
 
     def reap(self, handle: RunHandle) -> None:
         # An already-exited container is the common case, not a failure.
@@ -747,27 +823,47 @@ def _docker_time(raw: object) -> dt.datetime | None:
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=dt.UTC)
 
 
-def _demultiplex(payload: bytes) -> bytes:
-    """Strip Docker's 8-byte stream framing from a non-TTY log stream.
+class _LogDemultiplexer:
+    """Strip Docker's 8-byte stream framing from a non-TTY log stream,
+    incrementally: feed it whatever the socket returns, get payload back.
 
     Without a TTY the daemon frames each chunk as
-    ``[stream_byte, 0,0,0, big-endian length]`` + payload. Handing those
-    headers to an operator as "the log" would put binary noise in every line;
-    a stream that is not framed (TTY mode, or an empty body) is returned as
-    is rather than mangled.
+    ``[stream_byte, 0,0,0, big-endian length]`` + payload; a frame may
+    straddle reads. Handing those headers to an operator as "the log" would
+    put binary noise in every line, while a stream that is not framed (TTY
+    mode) must not be mangled: a header whose first byte is not a stream id
+    (0, 1, 2) switches to pass-through for the rest of the stream.
     """
-    out = bytearray()
-    offset = 0
-    length = len(payload)
-    while offset + 8 <= length:
-        stream = payload[offset]
-        if stream not in (0, 1, 2):
-            return payload  # not framed — leave it alone
-        size = int.from_bytes(payload[offset + 4 : offset + 8], "big")
-        offset += 8
-        out += payload[offset : offset + size]
-        offset += size
-    return bytes(out) if out else payload
+
+    def __init__(self) -> None:
+        self._header = bytearray()
+        self._remaining = 0
+        self._raw = False
+
+    def feed(self, data: bytes) -> bytes:
+        if self._raw:
+            return data
+        out = bytearray()
+        offset = 0
+        while offset < len(data):
+            if self._remaining:
+                take = min(self._remaining, len(data) - offset)
+                out += data[offset : offset + take]
+                offset += take
+                self._remaining -= take
+                continue
+            need = 8 - len(self._header)
+            self._header += data[offset : offset + need]
+            offset += min(need, len(data) - offset)
+            if self._header and self._header[0] not in (0, 1, 2):
+                self._raw = True
+                out += self._header + data[offset:]
+                self._header.clear()
+                return bytes(out)
+            if len(self._header) == 8:
+                self._remaining = int.from_bytes(self._header[4:8], "big")
+                self._header.clear()
+        return bytes(out)
 
 
 def encode_code(code: str) -> str:

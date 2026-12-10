@@ -420,6 +420,35 @@ def submit_run(
     )
 
 
+def read_run_log(executor: Executor, settings: Settings, *, handle: RunHandle) -> bytes:
+    """The run's log from the backend, at most ``process_log_max_bytes`` (plus
+    one byte, so the cap can tell it was truncated). Bounded in memory (#222)
+    and touches no database state, so the reconciler calls it BEFORE it takes
+    the run's row lock. Blocking: call through ``asyncio.to_thread``."""
+    return executor.logs(handle, settings.process_log_max_bytes)
+
+
+def store_collected_log(
+    settings: Settings,
+    storage_client,
+    payload: bytes,
+    *,
+    process_id: str,
+    run_id: str,
+) -> str | None:
+    """Write an already-read log at the run's deterministic key; the key, or
+    None when it could not be stored. Idempotent (same key, same bytes).
+    Blocking: call through ``asyncio.to_thread``."""
+    return store_run_log(
+        storage_client,
+        settings.staging_bucket,
+        process_id,
+        run_id,
+        payload,
+        settings.process_log_max_bytes,
+    )
+
+
 def collect_run_log(
     executor: Executor,
     settings: Settings,
@@ -434,12 +463,7 @@ def collect_run_log(
     the verdict (§9). Re-running it after a crash overwrites the same object
     with the same bytes. UNTRUSTED content: written to storage, never logged.
     Blocking: call through ``asyncio.to_thread``."""
-    payload = executor.logs(handle, settings.process_log_max_bytes)
-    return store_run_log(
-        storage_client,
-        settings.staging_bucket,
-        process_id,
-        run_id,
-        payload,
-        settings.process_log_max_bytes,
+    payload = read_run_log(executor, settings, handle=handle)
+    return store_collected_log(
+        settings, storage_client, payload, process_id=process_id, run_id=run_id
     )

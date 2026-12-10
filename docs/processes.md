@@ -78,7 +78,10 @@ code:
   before your image is pulled, so a large image uses some of it.
 - **Long logs lose their beginning.** The cluster rotates a container's log
   at 10 MiB and serves only the newest file, so a run that prints more than
-  that keeps the later output, not the start (Docker keeps the start).
+  that keeps the later output, not the start. Docker keeps up to three
+  10 MiB log files per run, so the same holds past about 30 MiB of output;
+  from what is kept, the stored log is the first `PROCESS_LOG_MAX_BYTES`
+  (10 MB by default) and ends with a truncation marker when there was more.
 - **Images.** A private image is pulled from its registry directly with the
   credential you configured; the platform's images come through the
   deployment's registry mirror. An image that cannot be pulled fails the
@@ -195,6 +198,14 @@ container runtime; on any other host (Docker Desktop on macOS never has one)
 it **dies at launch** naming the profile, because no amount of waiting
 provides the hardware. A run asking for more CPUs than the host has dies the
 same way.
+
+Every Docker run also has a **ceiling of 1024 processes and threads** (a
+fork bomb or runaway thread pool hits it inside the container, not the
+host), and its output is rotated by the Docker log driver (3 files of 10 MiB)
+so a job that prints in a loop cannot fill the host's disk. On the platform
+image the root filesystem is **read-only**, as on a cluster: write to `/tmp`
+or the working directory (`/home/runner`), both in memory and sized by
+`memory_mb`. A run on your own image keeps a writable root (see below).
 
 ## Bring your own image
 
