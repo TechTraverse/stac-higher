@@ -50,4 +50,32 @@ describe("400 with a detail list", () => {
     render(<ErrorState message={new StacApiError("e", 400, "<img src=x onerror=alert(1)>").message} />);
     expect(document.querySelector("img")).toBeNull();
   });
+
+  it("keeps a gateway's HTML error page out of the message", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        new Response("<html><body><h1>502 Bad Gateway</h1></body></html>", {
+          status: 502,
+          statusText: "Bad Gateway",
+          headers: { "Content-Type": "text/html" },
+        }),
+      ),
+    );
+    await expect(stacFetch("/collections")).rejects.toThrow(
+      /^STAC API error: 502 Bad Gateway$/,
+    );
+  });
+
+  it("keeps a plain-text error body", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        new Response("upstream timed out", { status: 504, statusText: "Gateway Timeout" }),
+      ),
+    );
+    await expect(stacFetch("/collections")).rejects.toThrow(
+      "STAC API error: 504 Gateway Timeout: upstream timed out",
+    );
+  });
 });

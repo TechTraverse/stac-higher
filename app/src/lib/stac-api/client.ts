@@ -130,7 +130,9 @@ export async function stacFetch<T>(
         detail =
           errorBody?.detail ?? errorBody?.message ?? JSON.stringify(errorBody);
       } catch {
-        detail = raw;
+        // A gateway's HTML error page is not an explanation; keep it out of
+        // the message.
+        if (!/^\s*</.test(raw)) detail = raw;
       }
     }
     throw new StacApiError(
