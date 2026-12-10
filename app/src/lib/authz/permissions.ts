@@ -305,6 +305,20 @@ export function matchGatedRoute(
     }
   }
 
+  // #265: the external catalogs the server proxy may reach. The 201/200 body
+  // carries `id`, so the guard's created-id extraction audits a register.
+  if (m === "POST" && path === "/api/proxy-catalogs") {
+    return { action: "create", resourceType: "proxy_catalog", resourceId: null };
+  }
+  const proxyCatalogId = path.match(/^\/api\/proxy-catalogs\/([^/]+)$/);
+  if (proxyCatalogId && m === "DELETE") {
+    return {
+      action: "delete",
+      resourceType: "proxy_catalog",
+      resourceId: proxyCatalogId[1],
+    };
+  }
+
   // Phase 3: minting presigned upload URLs is a gated mutation (operator+),
   // audited by the guard. Phase 7 (P7-C): the same route's STAGED mode (body
   // without `item`) is covered by this row too — its 200 body carries a
