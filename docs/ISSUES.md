@@ -787,7 +787,7 @@ access, and the public-URL stage (I-91) still buffer.
 
 ## UI remodel (ADR 0017, 2026-09-01)
 
-Carried out of the remodel. Full per-slice follow-up list: `app/UI-TODO.md`.
+Carried out of the remodel. Full per-slice follow-up list: `docs/archive/UI-TODO.md`.
 
 ### I-84 · `/api/alerts` omits `process_id` / `source_id` — 🟢 resolved (A-1, 2026-09-09)
 `ApiAlert` gained `process_id` (the EFFECTIVE process — the alert's own, else
@@ -838,7 +838,7 @@ current number.
 Covered by `app/src/__tests__/overview.test.ts` (27 cases over health ranking,
 the three alert-attribution paths, unattributed alerts, lineage roll-up,
 ingest-only counts and `successRate`). Residual noted in
-`app/UI-TODO.md`: `buildProductRows`' `lateFlow` branch is unreachable, because
+`docs/archive/UI-TODO.md`: `buildProductRows`' `lateFlow` branch is unreachable, because
 `isLate`'s match set is already claimed by the firing/acknowledged branches.
 The verdict is identical either way, so it is dead, not wrong.
 

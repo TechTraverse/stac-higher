@@ -758,7 +758,7 @@ nav, home became the product overview, and UI copy says *product / source /
 destination / pipeline graph* while routes, APIs and schema keep
 *collection / association / graph*. Design brief:
 `docs/superpowers/specs/2026-08-31-ui-remodel-design.md`; slice log:
-`app/UI-TODO.md`.
+`docs/archive/UI-TODO.md`.
 
 | Page | Contents |
 |---|---|
@@ -814,7 +814,7 @@ pages with a lineage panel, NOAA light-default theming, and full adoption of
 the Phase 9 terminology note's "product / source / destination" copy
 (copy-only; routes and APIs unchanged). Presentation-layer only by
 invariant. Brief: `docs/superpowers/specs/2026-08-31-ui-remodel-design.md`;
-slice log: `app/UI-TODO.md` (historical; moved to `docs/archive/`).
+slice log: `docs/archive/UI-TODO.md` (historical).
 
 ---
 
