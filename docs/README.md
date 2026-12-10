@@ -5,6 +5,7 @@ Project documentation for STAC Higher, organized into these tracks:
 | Track | Where | What it holds |
 |---|---|---|
 | **Features** | [`FEATURES.md`](FEATURES.md) | Catalog of what's built, per delivery phase — status, entry points, and links to the detailed reference doc for each area. |
+| **Glossary** | [`GLOSSARY.md`](GLOSSARY.md) | What the short codes (`K-5`, `M3-G`, `Z-8b`, `R-11`, `P9-F`, `I-122`) mean and where each is defined. |
 | **Decision records** | [`decisions/`](decisions/README.md) | Architecture Decision Records (ADRs): one file per significant, hard-to-reverse choice, with context and consequences. |
 | **Outstanding issues** | [`ISSUES.md`](ISSUES.md) | Carried-forward work, known limitations / residual risk, deferrals to later phases, and test/infra gaps. Fully-resolved entries move to [`ISSUES-ARCHIVE.md`](ISSUES-ARCHIVE.md) (one-line stubs remain). |
 | **Design specs & plans** | [`superpowers/`](superpowers/) | Dated, approved design specs (milestone/slice scope sources — each queue's GitHub `epic` issue cites its spec) and their implementation plans. |

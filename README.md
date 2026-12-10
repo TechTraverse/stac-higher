@@ -77,7 +77,7 @@ how those pieces fit is in [`docs/AI-STRATEGY.md`](docs/AI-STRATEGY.md).
 
 ## Documentation
 
-[`docs/README.md`](docs/README.md) is the index: what's built
+[`docs/README.md`](docs/README.md) is the index (the short codes you will meet, such as `K-5` or `I-122`, are explained in [`docs/GLOSSARY.md`](docs/GLOSSARY.md)): what's built
 ([`FEATURES.md`](docs/FEATURES.md)), decisions ([`decisions/`](docs/decisions/README.md)),
 known limitations ([`ISSUES.md`](docs/ISSUES.md)), and the dated design specs
 and implementation plans ([`docs/superpowers/`](docs/superpowers/)).
