@@ -17,12 +17,8 @@ import { registeredCatalogUrls } from "@/lib/proxy/storage";
 // sending it to a caller-chosen host would leak a credential this app consumed.
 // No in-app client sends upstream credentials through the proxy.
 const FORWARDED_REQUEST_HEADERS = ["content-type", "accept"];
-const FORWARDED_RESPONSE_HEADERS = [
-  "content-type",
-  "cache-control",
-  "etag",
-  "last-modified",
-];
+// No cache-control / etag / last-modified: see `ALL` below (#267).
+const FORWARDED_RESPONSE_HEADERS = ["content-type"];
 
 const jsonError = (message: string, status: number): Response =>
   jsonResponse(status, { error: message });
@@ -48,7 +44,20 @@ function tokensMatch(a: string, b: string): boolean {
   return timingSafeEqual(aBuf, bBuf);
 }
 
-export const ALL: APIRoute = async ({ request, locals }) => {
+// #267: every call is the one URL /api/proxy (the catalog is the X-Proxy-Target
+// request header) and the answer depends on the caller's session, so no HTTP
+// cache may store any response from this route, the route's own refusals
+// included. `no-store` rather than `private` + `Vary`: a still-fresh private
+// entry would be served after sign-out (masking the 401), and revalidation
+// (`no-cache`) is not forwarded upstream, so it would only cost a full refetch.
+// The upstream's own policy and validators are deliberately not passed on.
+export const ALL: APIRoute = async (ctx) => {
+  const res = await handle(ctx);
+  res.headers.set("Cache-Control", "no-store");
+  return res;
+};
+
+const handle: APIRoute = async ({ request, locals }) => {
   // Login required (#212): the proxy fetches a caller-chosen public host, so
   // anonymous callers would make the app an open relay. Any authenticated
   // role will do; dev-bypass mode carries a static authenticated identity, so

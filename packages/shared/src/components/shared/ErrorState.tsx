@@ -1,5 +1,6 @@
 import { Card, CardContent } from "@shared/components/ui/card";
 import { Button } from "@shared/components/ui/button";
+import type { ReactNode } from "react";
 import { AlertCircle } from "lucide-react";
 
 interface ErrorStateProps {
@@ -8,6 +9,8 @@ interface ErrorStateProps {
   /** Optional muted second line under the message. */
   hint?: string;
   onRetry?: () => void;
+  /** Optional extra action (e.g. a sign-in button) shown beside Try Again. */
+  action?: ReactNode;
 }
 
 export function ErrorState({
@@ -15,6 +18,7 @@ export function ErrorState({
   message,
   hint,
   onRetry,
+  action,
 }: ErrorStateProps) {
   return (
     <Card className="border-destructive/50">
@@ -25,10 +29,15 @@ export function ErrorState({
           {message}
         </p>
         {hint && <p className="text-xs text-muted-foreground mb-4 max-w-sm">{hint}</p>}
-        {onRetry && (
-          <Button variant="outline" onClick={onRetry}>
-            Try Again
-          </Button>
+        {(action || onRetry) && (
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            {action}
+            {onRetry && (
+              <Button variant="outline" onClick={onRetry}>
+                Try Again
+              </Button>
+            )}
+          </div>
         )}
       </CardContent>
     </Card>

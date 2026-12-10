@@ -5,6 +5,7 @@ import { CollectionMetadata } from "@/components/collections/CollectionMetadata"
 import { ItemCard } from "@stac-higher/shared";
 import { JsonViewer } from "@stac-higher/shared";
 import { ErrorState } from "@stac-higher/shared";
+import { SignInAction } from "@/components/auth/SignInAction";
 import { loginHint } from "@/lib/stac-api/login-required";
 import { Skeleton } from "@stac-higher/shared";
 import { Button } from "@stac-higher/shared";
@@ -68,6 +69,7 @@ function BrowseCollectionInner({
             error instanceof Error ? error.message : "Collection not found"
           }
           hint={loginHint(error)}
+          action={<SignInAction error={error} />}
           onRetry={() => refetch()}
         />
       ) : (
