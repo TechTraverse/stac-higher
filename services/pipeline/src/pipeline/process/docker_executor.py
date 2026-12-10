@@ -191,6 +191,15 @@ _OCI_COMMAND_FAILURES = (
     "is a directory",
 )
 
+#: Where the runtime reports a failure to execute the command, as opposed to
+#: one setting the container up.
+_OCI_EXEC_CONTEXT = (
+    "unable to start container process",
+    "exec:",
+    "fork/exec",
+    "exec format error",
+)
+
 _REASON_LIMIT = 300
 
 
@@ -243,7 +252,11 @@ def classify_refusal(err: EngineHTTPError, *, phase: str) -> ExecutorError | Non
         )
     if phase == "start" and err.status >= 500:
         lowered = err.detail.lower()
-        if any(marker in lowered for marker in _OCI_COMMAND_FAILURES):
+        # Only an error from executing the command itself. The same words
+        # ("no such file or directory", "permission denied") also appear in
+        # host-side failures (a mount source, a device), which may pass.
+        about_exec = any(marker in lowered for marker in _OCI_EXEC_CONTEXT)
+        if about_exec and any(marker in lowered for marker in _OCI_COMMAND_FAILURES):
             return RunRejected(
                 f"the run's command could not be started: {_oci_reason(err.detail)}"
             )

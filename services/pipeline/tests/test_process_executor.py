@@ -306,6 +306,11 @@ def test_a_create_refusal_is_a_per_run_outcome_not_an_outage(error, expected):
         (_http(500, "exec format error"), RunRejected),
         (_http(500, OCI_OTHER), RunStartFailed),
         (_http(500, "containerd died"), RunStartFailed),
+        # The same words about the host, not the command: may pass, so it
+        # spends an attempt instead of ending the run at once.
+        (_http(500, "error while creating mount source path '/x': no such file or directory"),
+         RunStartFailed),
+        (_http(500, "error gathering device information: permission denied"), RunStartFailed),
         (_http(403, "denied by policy"), RunStartFailed),
         (_http(404, "No such container"), RunStartFailed),
         (_http(409, "already started"), RunStartFailed),
