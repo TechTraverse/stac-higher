@@ -1,5 +1,5 @@
 import { stripProxyDecoration } from "./proxyDecoration";
-import type { StacAsset, StacCollection } from "./types";
+import type { StacAsset, StacCollection, StacLink, StacProvider } from "./types";
 
 /**
  * An asset carrying this key is written by a pipeline job (the cube sink's
@@ -36,9 +36,16 @@ export function mergeCollectionEdit(args: {
   const base = loaded as unknown as Record<string, unknown>;
 
   for (const key of Object.keys(mine)) {
-    if (key === "extent" || key === "assets" || key === "stac_extensions" || key === "summaries") continue;
+    if (SPECIAL_KEYS.has(key)) continue;
     if (!sameJson(mine[key], base[key])) setOrDelete(out, key, mine[key]);
   }
+
+  // Per entry (#124): the form's schemas strip fields they don't know, so an
+  // edited entry is laid over its stored copy instead of replacing the list.
+  const providers = mergeEntries(loaded.providers, edited.providers, latest.providers, PROVIDER_ENTRY);
+  // An untouched list stays as stored; an edited one that ends empty is dropped.
+  setOrDelete(out, "providers", providers === latest.providers ? providers : nonEmpty(providers));
+  setOrDelete(out, "links", mergeEntries(loaded.links, edited.links, latest.links, LINK_ENTRY));
 
   setOrDelete(out, "summaries", mergeSummaries(loaded.summaries, edited.summaries, latest.summaries));
   out.extent = mergeExtent(loaded.extent, edited.extent, latest.extent);
@@ -49,6 +56,122 @@ export function mergeCollectionEdit(args: {
     mergeExtensions(loaded.stac_extensions, edited.stac_extensions, latest.stac_extensions),
   );
   return out as unknown as StacCollection;
+}
+
+/** Keys merged by their own rule, not by the generic "changed wins" loop. */
+const SPECIAL_KEYS = new Set([
+  "extent",
+  "assets",
+  "stac_extensions",
+  "summaries",
+  "providers",
+  "links",
+]);
+
+/** How to merge one kind of list entry: its identity and the fields the form owns. */
+interface EntryKind<T> {
+  key: (entry: T) => string;
+  /** The fields the form shows; one the form leaves empty is removed. */
+  owned: readonly string[];
+}
+
+const PROVIDER_ENTRY: EntryKind<StacProvider> = {
+  key: (p) => p.name,
+  owned: ["name", "description", "roles", "url"],
+};
+
+// The collection form has no links editor today, so links always compare
+// unchanged; this keeps a future editor from stripping `method`, `body`,
+// `auth:refs`, ... off every link.
+const LINK_ENTRY: EntryKind<StacLink> = {
+  key: (l) => JSON.stringify([l.href, l.rel]),
+  owned: ["href", "rel", "type", "title"],
+};
+
+/**
+ * A list merged per entry (#124), the way `mergeAssets` merges per key.
+ *
+ * An untouched list is the stored list. Otherwise the result follows the
+ * form's order: each form entry is matched to the entry it was when the form
+ * opened (by identity, else by position for an entry whose identity the user
+ * changed), and that entry's stored copy (by identity) is the base:
+ *
+ * - unchanged: the stored copy, or nothing if another writer removed it;
+ * - changed: the form's fields laid over the stored copy, so fields the form
+ *   doesn't know survive; an owned field left empty is removed;
+ * - no match: a new entry, as the form built it.
+ *
+ * A loaded entry no form entry matched was removed by the user. Stored
+ * entries another writer added since the form opened are kept, at the end.
+ */
+export function mergeEntries<T extends object>(
+  loaded: T[] | undefined,
+  edited: T[] | undefined,
+  latest: T[] | undefined,
+  kind: EntryKind<T>,
+): T[] | undefined {
+  if (sameJson(edited ?? [], loaded ?? [])) return latest;
+  const before = loaded ?? [];
+  const mine = edited ?? [];
+
+  // Pair each form entry with a loaded entry: identity first, then position.
+  const pairOf = new Array<number | undefined>(mine.length);
+  const claimed = new Set<number>();
+  mine.forEach((entry, i) => {
+    const j = before.findIndex((b, k) => !claimed.has(k) && kind.key(b) === kind.key(entry));
+    if (j >= 0) {
+      pairOf[i] = j;
+      claimed.add(j);
+    }
+  });
+  mine.forEach((_entry, i) => {
+    if (pairOf[i] === undefined && i < before.length && !claimed.has(i)) {
+      pairOf[i] = i;
+      claimed.add(i);
+    }
+  });
+
+  // Each loaded entry's stored copy, by identity (duplicates in order).
+  const storedOf = new Map<number, T>();
+  const used = new Set<number>();
+  const stored = latest ?? [];
+  before.forEach((b, j) => {
+    const k = stored.findIndex((s, n) => !used.has(n) && kind.key(s) === kind.key(b));
+    if (k >= 0) {
+      storedOf.set(j, stored[k]);
+      used.add(k);
+    }
+  });
+
+  const out: T[] = [];
+  mine.forEach((entry, i) => {
+    const j = pairOf[i];
+    if (j === undefined) {
+      out.push(withoutEmptyOwned(entry, kind.owned));
+    } else if (sameJson(entry, before[j])) {
+      if (storedOf.has(j)) out.push(storedOf.get(j)!);
+    } else {
+      out.push(withoutEmptyOwned({ ...(storedOf.get(j) ?? {}), ...entry } as T, kind.owned));
+    }
+  });
+  stored.forEach((s, n) => {
+    // Added by another writer since the form opened.
+    if (!used.has(n) && !before.some((b) => kind.key(b) === kind.key(s))) out.push(s);
+  });
+  return out;
+}
+
+function nonEmpty<T>(list: T[] | undefined): T[] | undefined {
+  return list && list.length > 0 ? list : undefined;
+}
+
+function withoutEmptyOwned<T extends object>(entry: T, owned: readonly string[]): T {
+  const out = { ...entry } as Record<string, unknown>;
+  for (const field of owned) {
+    const v = out[field];
+    if (v === undefined || v === "" || (Array.isArray(v) && v.length === 0)) delete out[field];
+  }
+  return out as T;
 }
 
 /**
