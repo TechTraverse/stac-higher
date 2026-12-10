@@ -1,4 +1,5 @@
 import { mergeAssets, mergeExtensions, sameJson } from "./collectionEdit";
+import { stripProxyDecoration } from "./proxyDecoration";
 import type { StacItem } from "./types";
 
 /**
@@ -369,16 +370,17 @@ const MERGED_SEPARATELY = ["properties", "assets", "stac_extensions", "links"];
  * the form showed and the user removed is removed, every other key (including
  * ones the form never showed) stays as stored. `assets` merge per asset key.
  * `links` and any top-level field the form does not build pass through.
+ * What the login proxy adds on read is stripped from `latest` first.
  */
-export function mergeItemEdit({
-  loaded,
-  edited,
-  latest,
-}: {
+export function mergeItemEdit(args: {
   loaded: StacItem;
   edited: StacItem;
   latest: StacItem;
 }): StacItem {
+  // The re-read came through the login proxy, which decorates it (#259):
+  // none of that may be written back.
+  const { loaded, edited } = args;
+  const latest = stripProxyDecoration(args.latest);
   const out: Record<string, unknown> = { ...latest };
   const mine = edited as unknown as Record<string, unknown>;
   const base = loaded as unknown as Record<string, unknown>;
