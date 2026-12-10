@@ -19,6 +19,7 @@ import {
   DialogFooter,
 } from "@/components/ui/dialog";
 import { isLoginRequired, STACINDEX_SIGN_IN_MESSAGE } from "@/lib/stac-api/client";
+import { SignInAction } from "@/components/auth/SignInAction";
 import { createLoginRequiredError } from "@/lib/stac-api/login-required";
 import { $catalogs, addCatalog } from "@/stores/catalogStore";
 import { STACINDEX_CATALOGS_URL } from "@/lib/proxy/constants";
@@ -179,6 +180,7 @@ export function StacIndexImportDialog({ open, onOpenChange }: Props) {
           <ErrorState
             title="Could not load StacIndex"
             message={(query.error as Error)?.message ?? "Unknown error"}
+            action={<SignInAction error={query.error} />}
             onRetry={() => query.refetch()}
           />
         ) : (

@@ -5,6 +5,7 @@ import { CollectionCard } from "@stac-higher/shared";
 import { LoadingState } from "@stac-higher/shared";
 import { EmptyState } from "@stac-higher/shared";
 import { ErrorState } from "@stac-higher/shared";
+import { SignInAction } from "@/components/auth/SignInAction";
 import { loginHint } from "@/lib/stac-api/login-required";
 import { Input } from "@stac-higher/shared";
 import { Layers, Search } from "lucide-react";
@@ -75,6 +76,7 @@ function BrowseCollectionsInner({ catalogId, src }: BrowseRouteProps) {
             error instanceof Error ? error.message : "Failed to load collections"
           }
           hint={loginHint(error)}
+          action={<SignInAction error={error} />}
           onRetry={() => refetch()}
         />
       ) : filtered.length === 0 && search ? (
