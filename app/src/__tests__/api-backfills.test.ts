@@ -111,6 +111,17 @@ describe("POST .../backfill", () => {
     expect(insertBackfill).toHaveBeenCalledWith(ASSOC_ID, "user-1");
   });
 
+  it("403s an operator outside the connection's group who only manages the collection (#216)", async () => {
+    const res = await call(backfillRoute, authed(["operator"], ["unrelated"]), params);
+    expect(res.status).toBe(403);
+    expect(insertBackfill).not.toHaveBeenCalled();
+  });
+
+  it("202s an admin outside the connection's group (#216)", async () => {
+    const res = await call(backfillRoute, authed(["admin"], ["unrelated"]), params);
+    expect(res.status).toBe(202);
+  });
+
   it("403s a member (operator+ action)", async () => {
     const res = await call(backfillRoute, authed(["member"]), params);
     expect(res.status).toBe(403);
