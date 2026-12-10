@@ -27,7 +27,12 @@ ADR 0004 targets a ~10s test-connection turnaround, but Procrastinate's periodic
 
 ### I-5 · Zod v4 ↔ zodResolver `as any` cast 🟡
 Form resolvers use an `as any` cast due to a Zod v4 / `@hookform/resolvers` type-inference mismatch. Known pattern, not a bug — don't "fix."
-- Tracked in: `AGENTS.md` "Gotchas"; `project-conventions` skill.
+- Tracked in: the `project-conventions` skill (forms).
+
+### I-201 · A collection edit can overwrite a publish that lands between its re-read and its `PUT` 🟡
+Saving **Edit product** re-reads the stored collection and three-way merges the user's changes into it (#102, #124), then sends a full-document `PUT`. A pipeline publish (the cube sink's collection writer, Z-5) that lands in the milliseconds between the re-read and the `PUT` is overwritten: `assets.cube`, `extent.temporal` and `cube:dimensions` go back one publish. Closing the window needs a conditional write (ETag / `If-Match`) through the BFF, and stac-fastapi-pgstac offers neither on collections today. Accepted, not scoped: the window is milliseconds and needs a user save to coincide with a publish, and the damage is a one-publish rollback that repairs itself.
+- Mitigated by: the next commit's publish, and the hourly maintenance republish (Z-6), which always rewrite the pipeline-owned keys of an enabled cube sink's collection.
+- Tracked in: `app/src/lib/stac-api/collectionEdit.ts` (`mergeCollectionEdit`); `CollectionForm.tsx` (`onSubmit`).
 
 ---
 
@@ -50,7 +55,7 @@ node_modules trees). The app-scoped check (`npm run check` from `app/`) is
 the real gate — `npm run verify` runs it first (matching CI), and the scoped
 PostToolUse `astro check` hook covers edits. Never run the check from the
 repo root.
-- Tracked in: `AGENTS.md` "Gotchas".
+- Tracked in: `AGENTS.md` "Commands" (Verify).
 
 ---
 
@@ -803,7 +808,7 @@ access, and the public-URL stage (I-91) still buffer.
 
 ## UI remodel (ADR 0017, 2026-09-01)
 
-Carried out of the remodel. Full per-slice follow-up list: `app/UI-TODO.md`.
+Carried out of the remodel. Full per-slice follow-up list: `docs/archive/UI-TODO.md`.
 
 ### I-84 · `/api/alerts` omits `process_id` / `source_id` — 🟢 resolved (A-1, 2026-09-09)
 `ApiAlert` gained `process_id` (the EFFECTIVE process — the alert's own, else
@@ -854,7 +859,7 @@ current number.
 Covered by `app/src/__tests__/overview.test.ts` (27 cases over health ranking,
 the three alert-attribution paths, unattributed alerts, lineage roll-up,
 ingest-only counts and `successRate`). Residual noted in
-`app/UI-TODO.md`: `buildProductRows`' `lateFlow` branch is unreachable, because
+`docs/archive/UI-TODO.md`: `buildProductRows`' `lateFlow` branch is unreachable, because
 `isLate`'s match set is already claimed by the firing/acknowledged branches.
 The verdict is identical either way, so it is dead, not wrong.
 
@@ -2900,6 +2905,12 @@ than they look:
 `runMigrations()` creates `item_events_capture_trg` on `pgstac.items` only when it is missing, and waits at most 10 s for the lock (#219, ADR 0007 amendment). While pgstac exists but the trigger does not (pgstac created after the app's first migration, or the trigger dropped by hand) **item changes are not recorded in `item_events`, and those changes are lost to delivery, not deferred**. Before #219 the same window existed, but the reconcile queued for its lock instead, stalling every read and write on the items table. Now it gives up after 10 s, logs `[migrate] item_events_capture_trg is missing …`, and a running app retries with backoff: about 60 s, doubling to at most 10 min, ±25 % jitter, and only when no other pod holds the migration lock (#287; any app request on a migrating route triggers the attempt, and a retry that errors is logged and backed off rather than failing that request). Each attempt can still block writes on `pgstac.items` for up to 10 s, so the trigger is best created by the migrate job before a bulk load; the longer waits also lengthen the window in which changes go uncaptured. The migrate CLI leaves it to the next app start.
 - Mitigated by: the bounded wait, the retry, and the warning in the app log. On a steady deployment the trigger exists and this path never runs.
 - Tracked in: `app/src/lib/db/migrate.ts` (`RECONCILE_OUTBOX_TRIGGER_SQL`, `OUTBOX_TRIGGER_RETRY_MS`, `outboxTriggerRetryDelay`); `outbox-trigger-reconcile.test.ts`.
+
+### I-200 · No catch-all partition for `item_events` / `audit_log`; no alert for a missing partition 🟡
+The two monthly-partitioned tables have no DEFAULT partition, and nothing alerts when next month's partition is missing. The app re-provisions three months ahead on a 12 h / month-change gate (#218, [ADR 0012](decisions/0012-table-hygiene.md) amendment), so a missing partition needs the reconcile to fail for months while the app runs, or a process idle past the margin whose first call also fails. Then item writes abort in the outbox trigger until it succeeds (audit inserts are swallowed). A DEFAULT partition was rejected: once it holds rows for a month, creating that month's partition fails, and creating it scans the default under a lock on a hot table.
+- Mitigated by: the 3-month lookahead, the retry after 5 min, and the `[migrate] reconciling monthly partitions ... failed` warning in the app log.
+- Follow-up if wanted: a read-only pipeline monitor that raises an alert (new alert kind, so a contract fixture plus both runtimes' tests) when next month's partition is absent.
+- Tracked in: `app/src/lib/db/migrate.ts` (`RECONCILE_PARTITIONS_SQL`, `PARTITION_MONTHS_AHEAD`); `partition-reconcile.test.ts`.
 
 ## Resolved — archived
 

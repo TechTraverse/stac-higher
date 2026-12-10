@@ -6,7 +6,7 @@
  * C-4 adds each rescan's diff and tag drift to the history, and the admin
  * verbs.
  */
-import { Badge, Button, LoadingState } from "@stac-higher/shared";
+import { Badge, Button, LoadingState, Timestamp } from "@stac-higher/shared";
 import {
   Sheet,
   SheetContent,
@@ -17,7 +17,7 @@ import {
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Loader2, RefreshCw } from "lucide-react";
 import { toast } from "sonner";
-import { timeAgo } from "@/components/monitoring/shared";
+import { TimeAgo } from "@/components/shared/TimeAgo";
 import { useImage, useRescanImage } from "@/lib/images/queries";
 import { exceptionLapsed, readVerdict } from "@/lib/images/verdict";
 import { ImageAdminActions } from "./ImageAdminActions";
@@ -113,7 +113,7 @@ export function ImageDetailSheet({
             )}
             {image.stale && (
               <p className="text-warning">
-                Last scanned {timeAgo(image.last_scanned_at)}, outside the scan window: new
+                Last scanned <TimeAgo value={image.last_scanned_at} />, outside the scan window: new
                 deploys and launches are refused until a rescan passes.
               </p>
             )}
@@ -142,7 +142,7 @@ export function ImageDetailSheet({
                 <p className="text-muted-foreground">
                   Granted by {image.exception.by},{" "}
                   {isExceptionExpired(image.exception.expires_at, now) ? "expired" : "expires"}{" "}
-                  {new Date(image.exception.expires_at).toLocaleDateString()}
+                  <Timestamp value={image.exception.expires_at} precision="date" />
                 </p>
                 {lapsed && (
                   <p className="text-warning">
@@ -218,8 +218,12 @@ export function ImageDetailSheet({
                           </Badge>
                           <span>{s.kind}</span>
                           <span className="text-muted-foreground">
-                            requested {timeAgo(s.requested_at)}
-                            {s.finished_at ? `, finished ${timeAgo(s.finished_at)}` : ""}
+                            requested <TimeAgo value={s.requested_at} />
+                            {s.finished_at && (
+                              <>
+                                , finished <TimeAgo value={s.finished_at} />
+                              </>
+                            )}
                           </span>
                           {s.findings_ref && (
                             <a

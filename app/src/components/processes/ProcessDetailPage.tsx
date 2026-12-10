@@ -61,7 +61,7 @@ import { FlowStrip } from "@/components/monitoring/FlowStrip";
 import { useFlowHistory } from "@/lib/monitoring/graph-queries";
 import { useAlerts } from "@/lib/monitoring/queries";
 import { processVerdict } from "@/components/processes/health";
-import { healthDotClass, type LineageHealth } from "@stac-higher/shared";
+import { healthDotClass, Timestamp, type LineageHealth } from "@stac-higher/shared";
 import { useConnections } from "@/lib/connections/queries";
 import { useAuthMe } from "@/lib/query/auth";
 import { getTestRun, requestTestRun } from "@/lib/processes/api";
@@ -1035,7 +1035,7 @@ function RunRow({
             </Badge>
           )}
           <span className="text-sm text-muted-foreground">
-            {new Date(run.created_at).toLocaleString()}
+            <Timestamp value={run.created_at} />
           </span>
         </div>
         <div className="text-sm text-muted-foreground">

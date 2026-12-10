@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useForm, useFieldArray, Controller } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { useStore } from "@nanostores/react";
@@ -27,6 +27,7 @@ import {
   type PanelSchema,
   type RegistryEntry,
 } from "@/lib/stac-api/itemEdit";
+import { stripProxyDecoration } from "@/lib/stac-api/proxyDecoration";
 import { datetimeLocalToRfc3339, rfc3339ToDatetimeLocal } from "@/lib/datetime-local";
 import { LocalTimeHint } from "@/components/shared/LocalTimeHint";
 import { AppShell } from "@/components/layout/AppShell";
@@ -180,7 +181,14 @@ interface ItemFormInnerProps {
   existingItem?: StacItem;
 }
 
-function ItemFormInner({ collectionId, existingItem }: ItemFormInnerProps) {
+/** The form without the shell: an edit page mounts it inside its own. */
+export function ItemFormInner({ collectionId, existingItem: shownItem }: ItemFormInnerProps) {
+  // What the login proxy added on read is not the item's (#259): the form
+  // neither shows it nor saves it.
+  const existingItem = useMemo(
+    () => (shownItem ? stripProxyDecoration(shownItem) : undefined),
+    [shownItem],
+  );
   const catalog = useStore($builtInCatalog);
   const endpointUrl = catalog?.url ?? "";
   const isEdit = !!existingItem;
@@ -317,12 +325,19 @@ function ItemFormInner({ collectionId, existingItem }: ItemFormInnerProps) {
   }, [registry]);
 
   const watchAll = watch();
-  const previewItem = formToStacItem(
+  const formItem = formToStacItem(
     watchAll,
     collectionId,
     existingItem?.stac_version,
     buildOpts,
   );
+  // An edit previews the same merge the save sends, so an untouched value
+  // (a time with a fraction or an offset, which the form's datetime-local
+  // value cannot hold) shows as stored (#268).
+  const previewItem =
+    existingItem && loaded
+      ? mergeItemEdit({ loaded, edited: formItem, latest: existingItem })
+      : formItem;
 
   const onSubmit = async (data: ItemFormData) => {
     const item = formToStacItem(data, collectionId, existingItem?.stac_version, buildOpts);

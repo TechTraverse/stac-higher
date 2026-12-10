@@ -1,6 +1,6 @@
 import { useExtension } from "@/lib/extensions/queries";
 import { AppShell } from "@/components/layout/AppShell";
-import { ExtensionFormPage } from "./ExtensionForm";
+import { ExtensionFormInner } from "./ExtensionForm";
 import { LoadingState } from "@stac-higher/shared";
 import { ErrorState } from "@stac-higher/shared";
 
@@ -30,7 +30,7 @@ function ExtensionEditInner({ extensionId }: { extensionId: string }) {
     );
   }
 
-  return <ExtensionFormPage existingExtension={data} />;
+  return <ExtensionFormInner existingExtension={data} />;
 }
 
 export function ExtensionEditPage({ extensionId }: { extensionId: string }) {

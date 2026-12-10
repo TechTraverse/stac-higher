@@ -1,4 +1,4 @@
-import { useState, useCallback } from "react";
+import { useState, useCallback, useMemo } from "react";
 import { useForm, useFieldArray } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { useStore } from "@nanostores/react";
@@ -16,6 +16,7 @@ import { LocalTimeHint } from "@/components/shared/LocalTimeHint";
 import { datetimeLocalToRfc3339, rfc3339ToDatetimeLocal } from "@/lib/datetime-local";
 import { getCollection } from "@/lib/stac-api/collections";
 import { mergeCollectionEdit } from "@/lib/stac-api/collectionEdit";
+import { stripProxyDecoration } from "@/lib/stac-api/proxyDecoration";
 import { panelProperties, type PanelSchema, type RegistryEntry } from "@/lib/stac-api/itemEdit";
 import { useQueryClient } from "@tanstack/react-query";
 import { useExtensions } from "@/lib/extensions/queries";
@@ -145,6 +146,28 @@ export function loadedAsForm(collection: StacCollection, opts: SummaryOptions = 
   );
 }
 
+/**
+ * The sidebar's JSON: what a save would send (#124). Same schema parse and
+ * summary filter as the submit; on an edit, merged into the document as
+ * loaded, so it shows the keys the save keeps (`cube:dimensions`,
+ * `item_assets`, ...). The save itself merges into a fresh re-read instead,
+ * so a publish that lands while the form is open can still change it.
+ */
+export function buildPreview(
+  values: CollectionFormData,
+  existing: StacCollection | undefined,
+  opts: SummaryOptions,
+): StacCollection {
+  const parsed = collectionFormSchema.safeParse(values);
+  const edited = formToStacCollection(
+    parsed.success ? (parsed.data as CollectionFormData) : values,
+    existing?.stac_version,
+    opts,
+  );
+  if (!existing) return edited;
+  return mergeCollectionEdit({ loaded: loadedAsForm(existing, opts), edited, latest: existing });
+}
+
 export function stacCollectionToForm(collection: StacCollection): CollectionFormData {
   const bbox = collection.extent?.spatial?.bbox?.[0] ?? [0, 0, 0, 0];
   const interval = collection.extent?.temporal?.interval?.[0] ?? [null, null];
@@ -191,7 +214,13 @@ interface CollectionFormInnerProps {
  */
 const noun = { singular: "product", plural: "Products" };
 
-function CollectionFormInner({ existingCollection }: CollectionFormInnerProps) {
+/** The form without the shell: an edit page mounts it inside its own. */
+export function CollectionFormInner({ existingCollection: shownCollection }: CollectionFormInnerProps) {
+  // What the login proxy added on read is not the collection's (#259).
+  const existingCollection = useMemo(
+    () => (shownCollection ? stripProxyDecoration(shownCollection) : undefined),
+    [shownCollection],
+  );
   const catalog = useStore($builtInCatalog);
   const endpointUrl = catalog?.url ?? "";
   const isEdit = !!existingCollection;
@@ -272,12 +301,7 @@ function CollectionFormInner({ existingCollection }: CollectionFormInnerProps) {
   );
 
   const watchAll = watch();
-  // Same filter as the submit, so the preview shows no stray panel fields.
-  const previewCollection = formToStacCollection(
-    watchAll,
-    existingCollection?.stac_version,
-    summaryOpts(),
-  );
+  const previewCollection = buildPreview(watchAll, existingCollection, summaryOpts());
 
   const onSubmit = async (data: CollectionFormData) => {
     const opts = summaryOpts();

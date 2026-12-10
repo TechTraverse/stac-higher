@@ -22,7 +22,8 @@ interface ExtensionFormInnerProps {
   existingExtension?: StacExtension;
 }
 
-function ExtensionFormInner({ existingExtension }: ExtensionFormInnerProps) {
+/** The form without the shell: an edit page mounts it inside its own. */
+export function ExtensionFormInner({ existingExtension }: ExtensionFormInnerProps) {
   const isEdit = !!existingExtension;
   const createMutation = useCreateExtension();
   const updateMutation = useUpdateExtension();

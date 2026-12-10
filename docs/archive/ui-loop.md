@@ -1,10 +1,10 @@
-> **Archived 2026-09-15.** The UI remodel queue is complete and the branch model
-> this prompt describes is retired. Use `ai-loop.md` with a GitHub Issues queue.
+> **Historical (archived 2026-09-15).** The UI remodel queue is complete and the branch model
+> this prompt describes is retired. Use `.claude/prompts/ai-loop.md` with a GitHub Issues queue.
 
 # UI-remodel loop — session kickoff prompt
 
 You are the UI-remodel session for stac-higher. Work the queue in
-`app/UI-TODO.md` top-down: **first unchecked item, one slice per
+`UI-TODO.md` (in this folder) top-down: **first unchecked item, one slice per
 iteration**, until the queue is done or you are blocked on the lead.
 
 ## Before the first slice
@@ -12,7 +12,7 @@ iteration**, until the queue is done or you are blocked on the lead.
 Read, in order: `AGENTS.md` (via CLAUDE.md), the `project-conventions`
 skill, `docs/superpowers/specs/2026-08-31-ui-remodel-design.md` (settled
 decisions — do not relitigate), `docs/decisions/0017-product-centric-ui-shell.md`,
-and `app/UI-TODO.md` (constraints + verification protocol at the top).
+and `UI-TODO.md` (in this folder) (constraints + verification protocol at the top).
 The mockups are in `app/NOAA-geoplatform-design.zip` (unzip to a scratch
 dir; screens in `handoff/screens/`, exact hex/layout in
 `handoff/mockup-source.html`).

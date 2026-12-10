@@ -7,6 +7,7 @@ import {
   CardTitle,
 } from "@shared/components/ui/card";
 import { Badge } from "@shared/components/ui/badge";
+import { Timestamp } from "@shared/components/shared/Timestamp";
 import { MapPin, Calendar, Scale } from "lucide-react";
 
 interface CollectionCardProps {
@@ -23,12 +24,17 @@ function formatBbox(bbox: number[]): string {
   return `${bbox[0].toFixed(2)}, ${bbox[1].toFixed(2)} to ${bbox[2].toFixed(2)}, ${bbox[3].toFixed(2)}`;
 }
 
-function formatTemporalRange(interval: (string | null)[][]): string {
-  if (!interval?.[0]) return "N/A";
+/** Dates are UTC: each end says so, and its tooltip has the local reading. */
+function TemporalRange({ interval }: { interval: (string | null)[][] }) {
+  if (!interval?.[0]) return <>N/A</>;
   const [start, end] = interval[0];
-  const s = start ? new Date(start).toLocaleDateString() : "...";
-  const e = end ? new Date(end).toLocaleDateString() : "ongoing";
-  return `${s} - ${e}`;
+  return (
+    <>
+      {start ? <Timestamp value={start} precision="date" /> : "..."}
+      {" - "}
+      {end ? <Timestamp value={end} precision="date" /> : "ongoing"}
+    </>
+  );
 }
 
 export function CollectionCard({ collection, href }: CollectionCardProps) {
@@ -77,7 +83,7 @@ export function CollectionCard({ collection, href }: CollectionCardProps) {
           {temporal && (
             <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
               <Calendar className="h-3 w-3 shrink-0" />
-              <span className="truncate">{formatTemporalRange(temporal)}</span>
+              <span className="truncate"><TemporalRange interval={temporal} /></span>
             </div>
           )}
           {collection.keywords && collection.keywords.length > 0 && (

@@ -26,8 +26,8 @@ import {
   formatBytes,
   isLate,
   readFlowStats,
-  timeAgo,
 } from "./shared";
+import { TimeAgo } from "@/components/shared/TimeAgo";
 
 const COUNT_ORDER = ["delivered", "pending", "delivering", "failed", "dead"];
 
@@ -80,7 +80,7 @@ function FlowRow({
           {stats.files} files · {stats.items} items · {formatBytes(stats.bytes)}
           {stats.failed > 0 && ` · ${stats.failed} failed`}
           {" · last activity "}
-          {timeAgo(stats.lastActivityAt)}
+          <TimeAgo value={stats.lastActivityAt} />
           {stats.lastLatencySeconds !== null &&
             ` · last latency ${stats.lastLatencySeconds.toFixed(1)}s`}
         </p>

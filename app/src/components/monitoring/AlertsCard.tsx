@@ -25,7 +25,8 @@ import {
   useMarkAlertsRead,
   useResolveAlert,
 } from "@/lib/monitoring/queries";
-import { ALERT_STATE_VARIANT, alertKindLabel, timeAgo } from "./shared";
+import { ALERT_STATE_VARIANT, alertKindLabel } from "./shared";
+import { TimeAgo } from "@/components/shared/TimeAgo";
 
 function AlertRow({ alert, canAct }: { alert: Alert; canAct: boolean }) {
   const ack = useAckAlert();
@@ -54,8 +55,8 @@ function AlertRow({ alert, canAct }: { alert: Alert; canAct: boolean }) {
         </div>
         <p className="mt-1 break-words text-sm">{alert.message}</p>
         <p className="mt-0.5 text-xs text-muted-foreground">
-          {context || "context unavailable"} · first {timeAgo(alert.first_seen)} ·
-          last {timeAgo(alert.last_seen)}
+          {context || "context unavailable"} · first <TimeAgo value={alert.first_seen} /> ·
+          last <TimeAgo value={alert.last_seen} />
           {alert.acknowledged_by && ` · ack by ${alert.acknowledged_by}`}
         </p>
       </div>

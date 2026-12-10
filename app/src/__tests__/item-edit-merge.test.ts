@@ -28,6 +28,7 @@ import {
 } from "@/lib/stac-api/itemEdit";
 import { itemFormSchema, type ItemFormData } from "@/lib/stac-api/schemas";
 import type { StacItem } from "@/lib/stac-api/types";
+import { PROXY_AUTH_EXTENSION } from "@/lib/stac-api/proxyDecoration";
 
 const EO = "https://stac-extensions.github.io/eo/v1.0.0/schema.json";
 const VIEW = "https://stac-extensions.github.io/view/v1.0.0/schema.json";
@@ -425,5 +426,55 @@ describe("generic rows and create mode", () => {
       "col",
     );
     expect(built.properties).toEqual({ datetime: "2024-01-15T12:34:00Z", "eo:cloud_cover": 3 });
+  });
+});
+
+describe("login-proxy additions are not saved (#259)", () => {
+  const OIDC = {
+    type: "openIdConnect",
+    openIdConnectUrl: "http://localhost:8180/realms/r/.well-known/openid-configuration",
+  };
+  /** The stored item as the proxy returns it. */
+  const read = (item: StacItem): StacItem => ({
+    ...item,
+    stac_extensions: [
+      ...(item.stac_extensions ?? []).filter((u) => u !== PROXY_AUTH_EXTENSION),
+      PROXY_AUTH_EXTENSION,
+    ],
+    properties: {
+      ...item.properties,
+      "auth:schemes": { ...(item.properties["auth:schemes"] as object), oidc: OIDC },
+    },
+  });
+  /** The form opened on `shown`, saved onto the re-read `latest`. */
+  const saveOnto = (shown: StacItem, latest: StacItem, edit: (f: ItemFormData) => void = () => {}) => {
+    const form = stacItemToForm(shown);
+    edit(form);
+    const edited = formToStacItem(itemFormSchema.parse(form) as ItemFormData, "col", "1.0.0", {
+      stored: shown.properties,
+    });
+    return mergeItemEdit({ loaded: loadedAsForm(shown, "col"), edited, latest });
+  };
+
+  it("an untouched save onto a decorated re-read stores none of it", () => {
+    const stored = original();
+    expect(saveOnto(stored, read(stored))).toEqual(stored);
+  });
+
+  it("an edit saves the edit and still no decoration", () => {
+    const stored = original();
+    const saved = saveOnto(stored, read(stored), (f) => {
+      f.properties!.find((p) => p.key === "title")!.value = "Edited";
+    });
+    expect(saved).toEqual({ ...stored, properties: { ...stored.properties, title: "Edited" } });
+  });
+
+  it("an owner's own auth fields survive", () => {
+    const mine = { basic: { type: "http", scheme: "basic" } };
+    const stored = original();
+    stored.stac_extensions = [...stored.stac_extensions!, PROXY_AUTH_EXTENSION];
+    stored.properties = { ...stored.properties, "auth:schemes": mine };
+    const saved = saveOnto(stored, read(stored));
+    expect(saved).toEqual(stored);
   });
 });

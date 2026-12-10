@@ -1,4 +1,4 @@
-> **Archived 2026-09-15.** This queue is complete (UI-1…UI-15 merged). The workflow
+> **Historical (archived 2026-09-15).** This queue is complete (UI-1…UI-15 merged). The workflow
 > it describes (`ai/main`, `--no-ff` merges) is retired — see `CONTRIBUTING.md`.
 > Kept for its per-slice follow-up notes, which `docs/ISSUES.md` references.
 
