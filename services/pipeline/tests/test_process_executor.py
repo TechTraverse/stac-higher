@@ -1648,3 +1648,42 @@ def test_the_spec_carries_the_revisions_network_level_and_hosts():
         code="print(1)", env={}, credentials=creds,
     )
     assert (plain.network_level, plain.network_hosts) == ("isolated", ())
+
+
+# What Docker Engine really answers at start (captured 2026-12-10): HTTP 400,
+# not 500, with runc's chain in front of the reason.
+_REAL = (
+    "failed to create task for container: failed to create shim task: OCI runtime create "
+    "failed: runc create failed: unable to start container process: error during container "
+    "init: exec: "
+)
+
+
+@pytest.mark.parametrize(
+    ("tail", "reason"),
+    [
+        ('"/nonexistent": stat /nonexistent: no such file or directory',
+         'exec: "/nonexistent": stat /nonexistent: no such file or directory'),
+        ('"nope": executable file not found in $PATH',
+         'exec: "nope": executable file not found in $PATH'),
+        ('"/etc/hostname": permission denied', 'exec: "/etc/hostname": permission denied'),
+    ],
+)
+def test_the_real_engine_answer_for_an_unrunnable_command_names_the_command(tail, reason):
+    from pipeline.process.docker_executor import EngineHTTPError, classify_refusal
+
+    err = EngineHTTPError("start", status=400, detail=json.dumps({"message": _REAL + tail}))
+    classified = classify_refusal(err, phase="start")
+    assert isinstance(classified, RunRejected)
+    assert str(classified) == f"the run's command could not be started: {reason}"
+
+
+def test_a_plain_400_at_start_is_still_a_rejected_configuration():
+    from pipeline.process.docker_executor import EngineHTTPError, classify_refusal
+
+    err = EngineHTTPError(
+        "create", status=400, detail=json.dumps({"message": "Minimum memory limit allowed is 6MB"})
+    )
+    classified = classify_refusal(err, phase="create")
+    assert isinstance(classified, RunRejected)
+    assert "rejected this run's configuration: Minimum memory limit" in str(classified)

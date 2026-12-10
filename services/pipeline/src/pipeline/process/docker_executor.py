@@ -222,6 +222,7 @@ def _oci_reason(detail: str) -> str:
     marker = "unable to start container process: "
     if marker in text:
         text = text.split(marker, 1)[1]
+    text = text.removeprefix("error during container init: ")
     if text.endswith(": unknown"):
         text = text[: -len(": unknown")]
     return text
@@ -245,12 +246,9 @@ def classify_refusal(err: EngineHTTPError, *, phase: str) -> ExecutorError | Non
     """
     if err.status in _GATEWAY_STATUSES:
         return None
-    if err.status == 400:
-        return RunRejected(
-            "the container runtime rejected this run's configuration: "
-            + _engine_message(err.detail)
-        )
-    if phase == "start" and err.status >= 500:
+    # Checked before the plain 400: a current Engine answers 400 (older ones
+    # 500) when the command cannot be executed, with the same runtime text.
+    if phase == "start" and (err.status == 400 or err.status >= 500):
         lowered = err.detail.lower()
         # Only an error from executing the command itself. The same words
         # ("no such file or directory", "permission denied") also appear in
@@ -260,6 +258,11 @@ def classify_refusal(err: EngineHTTPError, *, phase: str) -> ExecutorError | Non
             return RunRejected(
                 f"the run's command could not be started: {_oci_reason(err.detail)}"
             )
+    if err.status == 400:
+        return RunRejected(
+            "the container runtime rejected this run's configuration: "
+            + _engine_message(err.detail)
+        )
     return RunStartFailed(
         f"the container runtime refused to {phase} this run (HTTP {err.status}); "
         "the pipeline log has the runtime's answer"
