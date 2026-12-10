@@ -1,5 +1,16 @@
 name: stac-higher
 
+# Every service's container log is capped, so a long-running stack cannot fill
+# the disk with logs (#239; the earlier disk-full incident). Docker's default
+# json-file driver rotates never. 10m x 3 keeps at most ~30 MB per container.
+# Containers the pipeline creates for process runs are not compose services
+# and are covered separately (#222).
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 # The pipeline image's build, shared by every service that runs it
 # (`pipeline` and the one-shot `pgstac-migrate`). It is an anchor rather than
 # two copies because the copies DID drift: `pgstac-migrate` kept the short
@@ -33,7 +44,7 @@ services:
       - PGPASSWORD=password
       - PGDATABASE=postgis
     ports:
-      - "5433:5432"
+      - "127.0.0.1:5433:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -46,6 +57,8 @@ services:
   # (the pgstac image only installs its schema via initdb on a FRESH volume).
   # Reuses the pipeline image, whose lockfile pins pypgstac in lockstep with
   # the loader; a no-op at matching versions. See ADR 0001 / ISSUES I-54.
+    logging: *default-logging
+
   pgstac-migrate:
     build: *pipeline-build
     image: stac-higher-pipeline
@@ -60,6 +73,7 @@ services:
       database:
         condition: service_healthy
     restart: "no"
+    logging: *default-logging
 
   api:
     # PINNED (was :latest) with the auth-proxy pin below — ADR 0015: the proxy
@@ -78,7 +92,7 @@ services:
       - WEB_CONCURRENCY=1
       - ENABLE_TRANSACTIONS_EXTENSIONS=TRUE
     ports:
-      - "8082:8082"
+      - "127.0.0.1:8082:8082"
     depends_on:
       database:
         condition: service_healthy
@@ -107,6 +121,8 @@ services:
   # protection and audience validation (reads stay public):
   #   docker compose -f docker-compose.yml -f infra/compose.auth-enforced.yml up -d --wait
   # See docs/decisions/0002-auth-proxy-enforcement.md.
+    logging: *default-logging
+
   auth-proxy:
     # PINNED (was :latest) — ADR 0015: the enforced overlay's write-policy
     # factory builds against this version's internal filter-context shape
@@ -129,7 +145,7 @@ services:
       - PRIVATE_ENDPOINTS={}
     ports:
       # The container listens on 8000 (fixed by the image); host port is 8081.
-      - "8081:8000"
+      - "127.0.0.1:8081:8000"
     depends_on:
       api:
         condition: service_healthy
@@ -143,6 +159,7 @@ services:
       timeout: 5s
       retries: 5
       start_period: 15s
+    logging: *default-logging
 
   keycloak:
     image: quay.io/keycloak/keycloak:26.3@sha256:357829ec7c4693397533035092ad13b0644bcc95ded311f33a3738c4d9e9bdba
@@ -156,7 +173,7 @@ services:
     ports:
       # Host 8180 (container 8080): 8080 is chronically contested on dev
       # machines (editors, other stacks); Keycloak stays 8080 in-network.
-      - "8180:8080"
+      - "127.0.0.1:8180:8080"
     volumes:
       # Persist the dev-mode data dir (H2 database) so realm state survives
       # restarts. --import-realm skips realms that already exist. Mounted at
@@ -178,6 +195,7 @@ services:
       timeout: 5s
       retries: 10
       start_period: 60s
+    logging: *default-logging
 
   minio:
     # PGSTY Silo, a maintained MinIO fork (#47). MinIO's own images are gone
@@ -191,8 +209,8 @@ services:
       - MINIO_ROOT_USER=minioadmin
       - MINIO_ROOT_PASSWORD=minioadmin
     ports:
-      - "9000:9000"
-      - "9001:9001"
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
     volumes:
       - minio-data:/data
     healthcheck:
@@ -217,6 +235,8 @@ services:
   # One-shot bootstrap: creates the default bucket, then exits.
   # stac-higher-deliveries: the destination bucket the GOES e2e and
   # `pipeline.demo goes-seed --deliver` deliver into (G-7).
+    logging: *default-logging
+
   minio-init:
     # The server image doubles as the client: it carries `mc` and a shell.
     image: pgsty/silo:RELEASE.2026-09-16T00-00-00Z@sha256:635197cb9f36d01bee221d34d1c7d7960f6a95c48b0b6c01d99cd13bdae51a46
@@ -241,6 +261,8 @@ services:
   # own service, not part of minio-init, so a failure here stops only the
   # cube-server — `pipeline` waits on minio-init. The attach is skipped when
   # the user already carries cube-read, so re-runs are no-ops.
+    logging: *default-logging
+
   cube-silo-user:
     profiles: ["cube"]
     image: pgsty/silo:RELEASE.2026-09-16T00-00-00Z@sha256:635197cb9f36d01bee221d34d1c7d7960f6a95c48b0b6c01d99cd13bdae51a46
@@ -287,6 +309,8 @@ services:
   # The executor pulls only digests that exist as an approved/flagged
   # container_images row, and it is still the proxy's only client. NETWORKS,
   # VOLUMES and EXEC stay off.
+    logging: *default-logging
+
   docker-socket-proxy:
     image: tecnativa/docker-socket-proxy:0.3.0@sha256:9e4b9e7517a6b660f2cc903a19b257b1852d5b3344794e3ea334ff00ae677ac2
     environment:
@@ -342,6 +366,7 @@ services:
     # minio, titiler, tipg, cube-server and the one-shot init jobs. Only the
     # pipeline is configured to use it (I-171).
     restart: unless-stopped
+    logging: *default-logging
 
   pipeline:
     build: *pipeline-build
@@ -458,7 +483,7 @@ services:
       # GOES spec §3.4: remote input files staged concurrently per run.
       - PROCESS_INPUT_STAGE_CONCURRENCY=${PROCESS_INPUT_STAGE_CONCURRENCY:-4}
     ports:
-      - "8083:8083"
+      - "127.0.0.1:8083:8083"
     depends_on:
       database:
         condition: service_healthy
@@ -491,6 +516,8 @@ services:
   # from the catalog — platform `/api/assets/...` hrefs are app-relative and
   # not resolvable here; reference-mode items with absolute URLs (or s3://
   # via the AWS_* env below, pointed at MinIO) tile directly.
+    logging: *default-logging
+
   titiler:
     # rasterio/psycopg wheels are not published for arm64 (eoAPI does the same)
     platform: linux/amd64
@@ -526,7 +553,7 @@ services:
       - PLATFORM_ASSET_BUCKET=${STAGING_BUCKET:-stac-higher}
       - ASSET_HREF_BASE=${ASSET_HREF_BASE:-/api/assets}
     ports:
-      - "8084:8084"
+      - "127.0.0.1:8084:8084"
     depends_on:
       database:
         condition: service_healthy
@@ -544,6 +571,8 @@ services:
   # OGC API Features + Tiles for vector TABLES in the shared PostGIS database
   # (tipg serves database tables/functions, not STAC collections — the
   # per-collection Settings toggle links it as the stack-wide vector surface).
+    logging: *default-logging
+
   tipg:
     image: ghcr.io/developmentseed/tipg:1.0.1@sha256:70ae557c4fab6983a5f302b91aa772548518ab0c9b9b4a0ebcf1c85ec7daaf54
     command: uvicorn tipg.main:app --host 0.0.0.0 --port 8085
@@ -556,7 +585,7 @@ services:
       - DB_MIN_CONN_SIZE=1
       - DB_MAX_CONN_SIZE=4
     ports:
-      - "8085:8085"
+      - "127.0.0.1:8085:8085"
     depends_on:
       database:
         condition: service_healthy
@@ -574,6 +603,8 @@ services:
   # One-shot (Z-7): the cube-server's LOGIN user, a member of migration 033's
   # read-only `stac_higher_cube_reader` group. Idempotent; runs in either order
   # with the app's migrations (infra/cube-server/compose-db-role.sql).
+    logging: *default-logging
+
   cube-db-role:
     profiles: ["cube"]
     image: ghcr.io/stac-utils/pgstac:v0.9.11@sha256:26d5c20c650736a65793ab61cb2e7113ecef0c036ec8c2d6c6838c7aa14e131d
@@ -595,6 +626,8 @@ services:
   # store. Read-only on both sides: the DB login sees five cube_sinks columns,
   # the Silo user reads only assets/*/_cube/*. Anonymous like titiler until
   # #34; it reads the virtual sources (NODD) directly — network egress rides #68.
+    logging: *default-logging
+
   cube-server:
     profiles: ["cube"]
     build:
@@ -608,7 +641,7 @@ services:
       - PLATFORM_ASSET_BUCKET=${STAGING_BUCKET:-stac-higher}
       - CUBE_POLL_SECONDS=15
     ports:
-      - "8086:8086"
+      - "127.0.0.1:8086:8086"
     depends_on:
       database:
         condition: service_healthy
@@ -625,6 +658,51 @@ services:
       retries: 5
       start_period: 20s
     restart: unless-stopped
+    logging: *default-logging
+
+  # ---- Platform images that run user code (profile `runtime-images`) --------
+  # `docker compose up` never builds the images that process runs execute in:
+  # the pipeline launches them by tag, and a missing tag shows up as a graph
+  # with no items (#239). Build them with
+  #
+  #   docker compose --profile runtime-images build
+  #
+  # (plain `up -d` ignores this profile, so it neither starts nor builds
+  # these). They are build-only: do not `up` the profile, they are not
+  # services. The definitions mirror services/process-runtime/docker-bake.hcl,
+  # which stays the source for CI and `docker buildx bake`.
+  process-runtime:
+    profiles: ["runtime-images"]
+    build:
+      context: ./services/process-runtime
+      dockerfile: Dockerfile
+    image: stac-higher-process-runtime:local
+    restart: "no"
+    logging: *default-logging
+
+  process-runtime-stactools:
+    profiles: ["runtime-images"]
+    build:
+      context: ./services/process-runtime
+      dockerfile: Dockerfile.stactools
+      additional_contexts:
+        base: service:process-runtime
+        fixtures: ./tests/contract-fixtures
+      args:
+        BASE_IMAGE: base
+    image: stac-higher-process-runtime-stactools:local
+    restart: "no"
+    logging: *default-logging
+
+  # The image scanner (C-2): needed once a user image is added on /images.
+  image-scanner:
+    profiles: ["runtime-images"]
+    build:
+      context: ./services/image-scanner
+      dockerfile: Dockerfile
+    image: stac-higher-image-scanner:local
+    restart: "no"
+    logging: *default-logging
 
 networks:
   # Dedicated network for process-run containers (ADR 0013: the egress-policy

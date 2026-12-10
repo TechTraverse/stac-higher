@@ -1,4 +1,4 @@
-import { useState, useCallback } from "react";
+import { useState, useCallback, useMemo } from "react";
 import { useForm, useFieldArray } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { useStore } from "@nanostores/react";
@@ -16,6 +16,7 @@ import { LocalTimeHint } from "@/components/shared/LocalTimeHint";
 import { datetimeLocalToRfc3339, rfc3339ToDatetimeLocal } from "@/lib/datetime-local";
 import { getCollection } from "@/lib/stac-api/collections";
 import { mergeCollectionEdit } from "@/lib/stac-api/collectionEdit";
+import { stripProxyDecoration } from "@/lib/stac-api/proxyDecoration";
 import { panelProperties, type PanelSchema, type RegistryEntry } from "@/lib/stac-api/itemEdit";
 import { useQueryClient } from "@tanstack/react-query";
 import { useExtensions } from "@/lib/extensions/queries";
@@ -191,7 +192,12 @@ interface CollectionFormInnerProps {
  */
 const noun = { singular: "product", plural: "Products" };
 
-function CollectionFormInner({ existingCollection }: CollectionFormInnerProps) {
+function CollectionFormInner({ existingCollection: shownCollection }: CollectionFormInnerProps) {
+  // What the login proxy added on read is not the collection's (#259).
+  const existingCollection = useMemo(
+    () => (shownCollection ? stripProxyDecoration(shownCollection) : undefined),
+    [shownCollection],
+  );
   const catalog = useStore($builtInCatalog);
   const endpointUrl = catalog?.url ?? "";
   const isEdit = !!existingCollection;

@@ -2107,6 +2107,9 @@ published ports to `127.0.0.1` is not a reliable fix on Docker Desktop
 (containers reach the host through `host.docker.internal`; untested). Treat a dev
 stack's Postgres credentials as disposable: never reuse them anywhere real,
 and do not scan images you would not run on that machine.
+Since #239 the published ports are bound to `127.0.0.1` by default (LAN
+binding is the opt-in `docker-compose.lan.yml`); that keeps other machines on the
+network out but does not change the scanner-on-the-bridge exposure above.
 
 **Production posture:** no deployment beyond a developer's machine may run
 the scanner on this network. The fix is an egress proxy that allows only
@@ -2881,6 +2884,12 @@ than they look:
 `runMigrations()` creates `item_events_capture_trg` on `pgstac.items` only when it is missing, and waits at most 10 s for the lock (#219, ADR 0007 amendment). While pgstac exists but the trigger does not (pgstac created after the app's first migration, or the trigger dropped by hand) **item changes are not recorded in `item_events`, and those changes are lost to delivery, not deferred**. Before #219 the same window existed, but the reconcile queued for its lock instead, stalling every read and write on the items table. Now it gives up after 10 s, logs `[migrate] item_events_capture_trg is missing …`, and a running app retries with backoff: about 60 s, doubling to at most 10 min, ±25 % jitter, and only when no other pod holds the migration lock (#287; any app request on a migrating route triggers the attempt, and a retry that errors is logged and backed off rather than failing that request). Each attempt can still block writes on `pgstac.items` for up to 10 s, so the trigger is best created by the migrate job before a bulk load; the longer waits also lengthen the window in which changes go uncaptured. The migrate CLI leaves it to the next app start.
 - Mitigated by: the bounded wait, the retry, and the warning in the app log. On a steady deployment the trigger exists and this path never runs.
 - Tracked in: `app/src/lib/db/migrate.ts` (`RECONCILE_OUTBOX_TRIGGER_SQL`, `OUTBOX_TRIGGER_RETRY_MS`, `outboxTriggerRetryDelay`); `outbox-trigger-reconcile.test.ts`.
+
+### I-200 · No catch-all partition for `item_events` / `audit_log`; no alert for a missing partition 🟡
+The two monthly-partitioned tables have no DEFAULT partition, and nothing alerts when next month's partition is missing. The app re-provisions three months ahead on a 12 h / month-change gate (#218, [ADR 0012](decisions/0012-table-hygiene.md) amendment), so a missing partition needs the reconcile to fail for months while the app runs, or a process idle past the margin whose first call also fails. Then item writes abort in the outbox trigger until it succeeds (audit inserts are swallowed). A DEFAULT partition was rejected: once it holds rows for a month, creating that month's partition fails, and creating it scans the default under a lock on a hot table.
+- Mitigated by: the 3-month lookahead, the retry after 5 min, and the `[migrate] reconciling monthly partitions ... failed` warning in the app log.
+- Follow-up if wanted: a read-only pipeline monitor that raises an alert (new alert kind, so a contract fixture plus both runtimes' tests) when next month's partition is absent.
+- Tracked in: `app/src/lib/db/migrate.ts` (`RECONCILE_PARTITIONS_SQL`, `PARTITION_MONTHS_AHEAD`); `partition-reconcile.test.ts`.
 
 ## Resolved — archived
 

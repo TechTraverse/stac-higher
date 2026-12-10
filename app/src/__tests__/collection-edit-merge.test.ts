@@ -273,3 +273,42 @@ describe("mergeCollectionEdit — summaries per key (#258)", () => {
     expect("summaries" in saved).toBe(false);
   });
 });
+
+describe("mergeCollectionEdit — login-proxy additions (#259)", () => {
+  const base: StacCollection = {
+    type: "Collection",
+    stac_version: "1.0.0",
+    id: "c",
+    description: "d",
+    license: "MIT",
+    extent: { spatial: { bbox: [[0, 0, 1, 1]] }, temporal: { interval: [[null, null]] } },
+    links: [],
+  };
+  const AUTH = "https://stac-extensions.github.io/authentication/v1.1.0/schema.json";
+  const OIDC = {
+    type: "openIdConnect",
+    openIdConnectUrl: "http://localhost:8180/realms/r/.well-known/openid-configuration",
+  };
+
+  it("an edit onto a decorated re-read stores neither the extension nor auth:schemes", () => {
+    const latest = {
+      ...base,
+      stac_extensions: [AUTH],
+      "auth:schemes": { oidc: OIDC },
+    } as unknown as StacCollection;
+    const saved = mergeCollectionEdit({ loaded: base, edited: { ...base, title: "T" }, latest });
+    expect(saved).toEqual({ ...base, stac_extensions: [], title: "T" });
+  });
+
+  it("an owner's own schemes survive", () => {
+    const mine = { basic: { type: "http", scheme: "basic" } };
+    const latest = {
+      ...base,
+      stac_extensions: [AUTH],
+      "auth:schemes": { ...mine, oidc: OIDC },
+    } as unknown as StacCollection;
+    const saved = mergeCollectionEdit({ loaded: base, edited: base, latest });
+    expect((saved as unknown as Record<string, unknown>)["auth:schemes"]).toEqual(mine);
+    expect(saved.stac_extensions).toEqual([AUTH]);
+  });
+});
