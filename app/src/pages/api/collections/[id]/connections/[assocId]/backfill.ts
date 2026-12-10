@@ -9,14 +9,18 @@
  * claims it, enqueues chunked bulk delivery jobs, and records progress.
  * Clients poll GET .../backfills/[backfillId].
  *
- * Access: operator+ with association visibility (group-owned); the middleware
+ * Access: operator+ with association visibility AND the right to use the
+ * connection (#216: its group, or admin — 403 otherwise); the middleware
  * guard audits this route with action "backfill". Only enabled deliver
  * associations qualify — ingest associations 400, disabled ones 409, and an
  * already-open backfill 409s instead of stacking duplicate bulk work.
  */
 import type { APIRoute } from "astro";
 import { jsonResponse } from "@/lib/http/response";
-import { loadVisibleAssociation } from "@/lib/associations/access";
+import {
+  loadVisibleAssociation,
+  refuseUnusableLinkConnection,
+} from "@/lib/associations/access";
 import { insertBackfill } from "@/lib/associations/backfills";
 
 export const POST: APIRoute = async ({ params, locals }) => {
@@ -29,6 +33,12 @@ export const POST: APIRoute = async ({ params, locals }) => {
     );
     if ("response" in loaded) return loaded.response;
     const association = loaded.association;
+    // #216: this writes with the connection's stored credentials.
+    const unusable = refuseUnusableLinkConnection(
+      locals.auth,
+      association,
+    );
+    if (unusable) return unusable;
     if (association.direction !== "deliver") {
       return jsonResponse(400, {
         error: "Backfill applies to deliver associations only",

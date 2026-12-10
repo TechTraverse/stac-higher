@@ -5,14 +5,19 @@
  * pipeline's retry sweep requeues it — the ADR 0004 bridge pattern, like
  * backfill; the app never enqueues jobs directly.
  *
- * Access: operator+ with association visibility (group-owned); the middleware
+ * Access: operator+ with association visibility AND the right to use the
+ * connection (#216: its group, or admin — 403 otherwise); the middleware
  * guard audits this route with action "redeliver". Only dead rows qualify —
  * pending/delivering/delivered/failed rows are already in the pipeline's
  * hands (409).
  */
 import type { APIRoute } from "astro";
 import { jsonResponse } from "@/lib/http/response";
-import { isUuid, loadVisibleAssociation } from "@/lib/associations/access";
+import {
+  isUuid,
+  loadVisibleAssociation,
+  refuseUnusableLinkConnection,
+} from "@/lib/associations/access";
 import { getDelivery, redeliverDeadRow } from "@/lib/associations/deliveries";
 
 export const POST: APIRoute = async ({ params, locals }) => {
@@ -24,6 +29,12 @@ export const POST: APIRoute = async ({ params, locals }) => {
       true,
     );
     if ("response" in loaded) return loaded.response;
+    // #216: this writes with the connection's stored credentials.
+    const unusable = refuseUnusableLinkConnection(
+      locals.auth,
+      loaded.association,
+    );
+    if (unusable) return unusable;
     if (loaded.association.direction !== "deliver") {
       return jsonResponse(400, {
         error: "Redeliver applies to deliver associations only",

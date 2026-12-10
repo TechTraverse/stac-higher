@@ -4,8 +4,11 @@
  *
  * GET    — any authenticated caller who can SEE the association.
  * PUT    — operator|admin who can see it; patches enabled/config/expectation.
+ *          Anything but a bare `{ enabled: false }` also needs the right to
+ *          USE the link's connection (its group, or admin): 403 (#216).
  *          `storage_mode: reference` stays restricted to s3 connections.
- * DELETE — operator|admin who can see it. Soft-delete (ADR 0009): history
+ * DELETE — operator|admin who can see it (no connection right needed: it
+ *          only stops the flow). Soft-delete (ADR 0009): history
  *          rows (ingest_files, delivery_log) are retained; responds 200 with
  *          the counted impact, or 409 `{ retryable: true }` when an
  *          ingest holds the rows (#219).
@@ -18,6 +21,7 @@ import { jsonResponse } from "@/lib/http/response";
 import {
   loadVisibleAssociation,
   refuseUnusableExtractor,
+  refuseUnusableLinkConnection,
   resolveUsableConnection,
 } from "@/lib/associations/access";
 import { parseAssociationUpdate } from "@/lib/associations/schemas";
@@ -65,6 +69,20 @@ export const PUT: APIRoute = async ({ params, request, locals }) => {
       });
     }
     const data = parsed.data;
+
+    // #216: every change to a link — either direction — needs rights on its
+    // connection, since it changes where/how files move with that group's
+    // stored credentials. The one exception is a bare disable
+    // (`{ enabled: false }`): it only stops writes, so a collection's manager
+    // is never locked into delivering their data to another group's server.
+    const bareDisable =
+      data.enabled === false &&
+      data.config === undefined &&
+      data.expectation === undefined;
+    if (!bareDisable) {
+      const refused = refuseUnusableLinkConnection(locals.auth, existing);
+      if (refused) return refused;
+    }
 
     if (data.config && existing.direction === "ingest" && locals.auth?.authenticated) {
       const connection = await resolveUsableConnection(

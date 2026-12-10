@@ -426,6 +426,89 @@ describe("/api/collections/[id]/connections/[assocId]", () => {
   });
 });
 
+describe("link changes need connection-usage rights (#216)", () => {
+  const params = { id: COLLECTION, assocId: ASSOC_ID };
+  const OUTSIDER = ["unrelated"]; // can manage the (unowned) collection, not the connection
+  const deliverRow: AssociationWithGroup = {
+    ...assoc,
+    direction: "deliver",
+    config: { path_template: "{filename}" },
+  };
+  const put = (auth: AuthContext, body: unknown) =>
+    call(putRoute, auth, { params, method: "PUT", body });
+
+  for (const direction of ["deliver", "ingest"] as const) {
+    describe(`${direction} link`, () => {
+      beforeEach(() => {
+        if (direction === "deliver") {
+          vi.mocked(getAssociation).mockResolvedValue(deliverRow);
+        }
+      });
+      const config =
+        direction === "deliver"
+          ? { path_template: "{collection}/{item_id}/{filename}", overwrite: "always" }
+          : { source_path: "/elsewhere" };
+
+      it("PUT config by an operator outside the connection's group is 403", async () => {
+        const res = await put(authed(["operator"], OUTSIDER), { config });
+        expect(res.status).toBe(403);
+        expect((await res.json()).code).toBe("forbidden");
+        expect(updateAssociation).not.toHaveBeenCalled();
+      });
+
+      it("PUT enabled:true or expectation by that operator is 403", async () => {
+        expect((await put(authed(["operator"], OUTSIDER), { enabled: true })).status).toBe(403);
+        expect(
+          (await put(authed(["operator"], OUTSIDER), { expectation: null })).status,
+        ).toBe(403);
+        expect(updateAssociation).not.toHaveBeenCalled();
+      });
+
+      it("PUT config by an in-group operator or an admin passes", async () => {
+        expect((await put(authed(["operator"]), { config })).status).toBe(200);
+        expect(
+          (await put(authed(["admin"], OUTSIDER), { config })).status,
+        ).toBe(200);
+        expect(updateAssociation).toHaveBeenCalledTimes(2);
+      });
+
+      it("PUT enabled:false alone stays allowed for the collection's manager", async () => {
+        const res = await put(authed(["operator"], OUTSIDER), { enabled: false });
+        expect(res.status).toBe(200);
+        expect(updateAssociation).toHaveBeenCalledOnce();
+      });
+
+      it("PUT enabled:false together with a config change is 403", async () => {
+        const res = await put(authed(["operator"], OUTSIDER), {
+          enabled: false,
+          config,
+        });
+        expect(res.status).toBe(403);
+        expect(updateAssociation).not.toHaveBeenCalled();
+      });
+
+      it("DELETE stays allowed for the collection's manager (stops deliveries, exfiltrates nothing)", async () => {
+        const res = await call(deleteRoute, authed(["operator"], OUTSIDER), {
+          params,
+          method: "DELETE",
+        });
+        expect(res.status).toBe(200);
+        expect(deleteAssociation).toHaveBeenCalledWith(ASSOC_ID);
+      });
+    });
+  }
+
+  it("a link whose connection has no group is usable by admins only", async () => {
+    vi.mocked(getAssociation).mockResolvedValue({
+      ...deliverRow,
+      connectionGroupId: null,
+    });
+    const config = { path_template: "{filename}" };
+    expect((await put(authed(["operator"]), { config })).status).toBe(403);
+    expect((await put(authed(["admin"]), { config })).status).toBe(200);
+  });
+});
+
 describe("extractor strategy on create/update (G-6)", () => {
   const PROC = "5c9f1c2e-0000-4000-8000-0000000000e1";
   const extractorConfig = {
