@@ -1,4 +1,4 @@
-import { useState, useCallback } from "react";
+import { useState, useCallback, useMemo } from "react";
 import { useForm, useFieldArray } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { useStore } from "@nanostores/react";
@@ -16,6 +16,12 @@ import { LocalTimeHint } from "@/components/shared/LocalTimeHint";
 import { datetimeLocalToRfc3339, rfc3339ToDatetimeLocal } from "@/lib/datetime-local";
 import { getCollection } from "@/lib/stac-api/collections";
 import { mergeCollectionEdit } from "@/lib/stac-api/collectionEdit";
+import { stripProxyDecoration } from "@/lib/stac-api/proxyDecoration";
+import { panelProperties, type PanelSchema, type RegistryEntry } from "@/lib/stac-api/itemEdit";
+import { useQueryClient } from "@tanstack/react-query";
+import { useExtensions } from "@/lib/extensions/queries";
+import { extensionSchemaKey, panelSchemaInfo } from "@/lib/extensions/panel-schema";
+import type { PreparedExtensionSchema } from "@/lib/extensions/ref-resolve";
 import { AppShell } from "@/components/layout/AppShell";
 import { JsonViewer } from "@stac-higher/shared";
 import { BboxInput } from "@stac-higher/shared";
@@ -59,20 +65,42 @@ const COMMON_LICENSES = [
 
 const PROVIDER_ROLES = ["licensor", "producer", "processor", "host"] as const;
 
+/** What decides which of a panel's fields are the extension's own (see `panelProperties`). */
+export interface SummaryOptions {
+  registry?: RegistryEntry[];
+  /** The loaded schema of an extension, when cached (its keys allow-list the panel). */
+  schema?: (url: string) => PanelSchema | undefined;
+  /** The summaries the collection already stored (none for a new collection). */
+  stored?: Record<string, unknown>;
+  /** The keys a panel was seeded with (it only owns those). */
+  seeded?: (url: string) => Set<string> | undefined;
+}
+
 export function formToStacCollection(
   data: CollectionFormData,
   stacVersion = "1.0.0",
+  opts: SummaryOptions = {},
 ): StacCollection {
   const assets: Record<string, { href: string; type?: string; title?: string; description?: string; roles?: string[] }> = {};
   data.assets?.forEach(({ key, asset }) => {
     assets[key] = asset;
   });
 
-  // Merge extension_properties (keyed by schema URL) into summaries
+  // Merge extension_properties (keyed by schema URL) into summaries, keeping
+  // only the fields each extension owns: the panel also reports schema-envelope
+  // keys and blank defaults nobody typed (#258).
   const extSummaries: Record<string, unknown> = {};
-  Object.values(data.extension_properties ?? {}).forEach((props) => {
+  Object.entries(data.extension_properties ?? {}).forEach(([url, props]) => {
     if (props && typeof props === "object") {
-      Object.assign(extSummaries, props);
+      Object.assign(
+        extSummaries,
+        panelProperties(url, props, {
+          registry: opts.registry,
+          schema: opts.schema?.(url),
+          stored: opts.stored,
+          seeded: opts.seeded?.(url),
+        }),
+      );
     }
   });
 
@@ -108,13 +136,36 @@ export function formToStacCollection(
  * schema parse and conversion as a submit, so an untouched field compares
  * equal to what the submit produces (the baseline of `mergeCollectionEdit`).
  */
-export function loadedAsForm(collection: StacCollection): StacCollection {
+export function loadedAsForm(collection: StacCollection, opts: SummaryOptions = {}): StacCollection {
   const form = stacCollectionToForm(collection);
   const parsed = collectionFormSchema.safeParse(form);
   return formToStacCollection(
     parsed.success ? (parsed.data as CollectionFormData) : form,
     collection.stac_version,
+    opts,
   );
+}
+
+/**
+ * The sidebar's JSON: what a save would send (#124). Same schema parse and
+ * summary filter as the submit; on an edit, merged into the document as
+ * loaded, so it shows the keys the save keeps (`cube:dimensions`,
+ * `item_assets`, ...). The save itself merges into a fresh re-read instead,
+ * so a publish that lands while the form is open can still change it.
+ */
+export function buildPreview(
+  values: CollectionFormData,
+  existing: StacCollection | undefined,
+  opts: SummaryOptions,
+): StacCollection {
+  const parsed = collectionFormSchema.safeParse(values);
+  const edited = formToStacCollection(
+    parsed.success ? (parsed.data as CollectionFormData) : values,
+    existing?.stac_version,
+    opts,
+  );
+  if (!existing) return edited;
+  return mergeCollectionEdit({ loaded: loadedAsForm(existing, opts), edited, latest: existing });
 }
 
 export function stacCollectionToForm(collection: StacCollection): CollectionFormData {
@@ -163,13 +214,35 @@ interface CollectionFormInnerProps {
  */
 const noun = { singular: "product", plural: "Products" };
 
-function CollectionFormInner({ existingCollection }: CollectionFormInnerProps) {
+/** The form without the shell: an edit page mounts it inside its own. */
+export function CollectionFormInner({ existingCollection: shownCollection }: CollectionFormInnerProps) {
+  // What the login proxy added on read is not the collection's (#259).
+  const existingCollection = useMemo(
+    () => (shownCollection ? stripProxyDecoration(shownCollection) : undefined),
+    [shownCollection],
+  );
   const catalog = useStore($builtInCatalog);
   const endpointUrl = catalog?.url ?? "";
   const isEdit = !!existingCollection;
 
   const createMutation = useCreateCollection(endpointUrl);
   const updateMutation = useUpdateCollection(endpointUrl);
+
+  const { data: registry } = useExtensions();
+  const queryClient = useQueryClient();
+  // The panels are seeded with the stored summaries for the extensions the
+  // collection had when the form opened; one added later starts empty.
+  const seededUrls = new Set(
+    Object.keys(existingCollection ? stacCollectionToForm(existingCollection).extension_properties ?? {} : {}),
+  );
+  const summaryOpts = (): SummaryOptions => ({
+    registry,
+    schema: (url) =>
+      panelSchemaInfo(queryClient.getQueryData<PreparedExtensionSchema>(extensionSchemaKey(url))),
+    stored: existingCollection?.summaries,
+    seeded: (url) =>
+      seededUrls.has(url) ? new Set(Object.keys(existingCollection?.summaries ?? {})) : new Set<string>(),
+  });
 
   const form = useForm<CollectionFormData>({
     resolver: zodResolver(collectionFormSchema) as any,
@@ -228,15 +301,14 @@ function CollectionFormInner({ existingCollection }: CollectionFormInnerProps) {
   );
 
   const watchAll = watch();
-  const previewCollection = formToStacCollection(
-    watchAll,
-    existingCollection?.stac_version,
-  );
+  const previewCollection = buildPreview(watchAll, existingCollection, summaryOpts());
 
   const onSubmit = async (data: CollectionFormData) => {
+    const opts = summaryOpts();
     const collection = formToStacCollection(
       data,
       existingCollection?.stac_version,
+      opts,
     );
 
     if (isEdit) {
@@ -253,7 +325,7 @@ function CollectionFormInner({ existingCollection }: CollectionFormInnerProps) {
         return;
       }
       const merged = mergeCollectionEdit({
-        loaded: loadedAsForm(existingCollection),
+        loaded: loadedAsForm(existingCollection, opts),
         edited: collection,
         latest,
       });

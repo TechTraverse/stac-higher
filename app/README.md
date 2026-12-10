@@ -2,7 +2,7 @@
 
 A modern web interface for building and operating a SpatioTemporal Asset Catalog (STAC) platform. Full CRUD for the platform's own catalog — collections, items and assets — with interactive map visualization, plus read-only browsing and search across any other STAC API you point it at.
 
-<!-- Add a screenshot here: ![STAC Higher Dashboard](docs/screenshot.png) -->
+This is the `app/` workspace of the monorepo. For the project overview, the quick start and the rest of the platform, see the [root README](../README.md).
 
 ## Features
 
@@ -33,7 +33,7 @@ what bringing third-party writes back would have to answer.
 
 ### Multi-API Support
 - Connect to multiple STAC API catalogs
-- Switch between catalogs from the header — cached data refreshes automatically
+- There is no global "active catalog": each page works on the catalog its URL or picker names, and query keys include the catalog URL so cached data never leaks between catalogs
 - Test connection button to verify API availability
 - Catalog configuration persisted to localStorage
 - **CORS Proxy**: Enable per-catalog server-side proxying to reach APIs that don't send CORS headers. Requests are routed through `/api/proxy` on the Astro server, so the browser never touches the remote origin directly.
@@ -58,7 +58,7 @@ what bringing third-party writes back would have to answer.
 
 | Layer | Technology |
 |---|---|
-| Framework | [Astro 6](https://astro.build/) (SSR) + [React 19](https://react.dev/) islands |
+| Framework | [Astro 7](https://astro.build/) (SSR) + [React 19](https://react.dev/) islands |
 | Maps | [MapLibre GL JS](https://maplibre.org/) via [react-map-gl](https://visgl.github.io/react-map-gl/) |
 | Styling | [Tailwind CSS 4](https://tailwindcss.com/) + [shadcn/ui](https://ui.shadcn.com/) (Radix primitives) |
 | Server State | [TanStack Query](https://tanstack.com/query) |
@@ -76,15 +76,20 @@ what bringing third-party writes back would have to answer.
 ### Prerequisites
 
 - [Node.js](https://nodejs.org/) >= 22.12.0
-- [Docker](https://www.docker.com/) and Docker Compose (for the STAC API backend and the extension database)
+- [Docker](https://www.docker.com/) and Docker Compose (for the STAC API backend and the app database)
+- `openssl` (to generate the credentials master key)
+
+The root [README](../README.md) lists the prerequisites for the whole repo (Python/uv for the pipeline, `gh` for contributing).
 
 ### Environment Variables
 
 | Variable | Default | Description |
 |---|---|---|
-| `DATABASE_URL` | `postgresql://username:password@localhost:5433/postgis` | PostgreSQL connection string for extension storage |
+| `DATABASE_URL` | the local compose database (port 5433) outside production; **required** in production | PostgreSQL connection string for the app's `stac_higher` schema |
+| `CREDENTIALS_MASTER_KEY` | none; **required** | 32 random bytes in standard base64 (`openssl rand -base64 32`), shared with the pipeline; encrypts stored connection credentials |
+| `SAFE_FETCH_ALLOW_HOSTS` | none; set to `localhost,127.0.0.1` for local dev | Without it, creating a collection against the local catalog answers 403 |
 
-The database is provided by the included docker-compose setup. For production, set `DATABASE_URL` to point at your PostgreSQL instance. The app runs schema migrations automatically on the first request.
+Copy `../.env.example` to `../.env` and fill in `CREDENTIALS_MASTER_KEY` (the root README's quick start shows how). The database is provided by the included docker-compose setup. The app runs schema migrations automatically on the first request. The full variable list and what breaks when one is wrong: [`docs/backend.md`](../docs/backend.md#app-environment) and [`docs/connections.md`](../docs/connections.md#the-master-key-credentials_master_key).
 
 The browser-facing URLs (`BUILTIN_CATALOG_PUBLIC_URL`, `TITILER_URL`, `TIPG_URL`, `CUBE_SERVER_URL`, `PROCESS_NETWORK_MAX`, and their legacy `PUBLIC_*` fallbacks) are read by the server from `process.env` per request; the full list is in [`docs/backend.md`](../docs/backend.md#app-environment). **`astro dev` does not load `app/.env` into `process.env` for these names** — the `PUBLIC_*` spellings used to be Vite-inlined from it, and no longer are. Export them in the dev server's shell instead, as `docs/backend.md` describes (`set -a; source ../.env; set +a` before `npm run dev`). A value that is not an absolute http(s) URL makes every page route answer 500 (API routes are unaffected), with the variable named in the server log.
 
@@ -95,14 +100,18 @@ The browser-facing URLs (`BUILTIN_CATALOG_PUBLIC_URL`, `TITILER_URL`, `TIPG_URL`
 git clone <repo-url>
 cd stac-higher
 
-# Start the STAC API backend + PostgreSQL database
+# Start the backend stack (pgstac, STAC API, auth proxy, pipeline, ...)
 docker compose up -d
 
-# Install frontend dependencies
-cd app
+# Create .env (see the root README quick start for the master key)
+cp .env.example .env   # then set CREDENTIALS_MASTER_KEY
+
+# Install dependencies: at the repo root only (one lockfile, workspace symlinks)
 npm install
 
-# Start the dev server
+# Start the dev server, with the environment exported into its shell
+cd app
+set -a; source ../.env; set +a
 npm run dev
 ```
 
@@ -122,17 +131,18 @@ npm run build-storybook  # static build to packages/shared/storybook-static/
 
 ## Scripts
 
-All scripts run from the `app/` directory.
+Run from the `app/` directory, except `npm run verify`, which runs from the repo root.
 
 | Script | Command | Description |
 |---|---|---|
 | Dev server | `npm run dev` | Start Astro dev server at localhost:4321 |
 | Build | `npm run build` | Production build to `dist/` |
 | Preview | `npm run preview` | Preview the production build |
-| Type check | `npx astro check` | Run TypeScript type checking |
+| Type check | `npm run check` | `astro check` at error severity |
+| Verify (repo root) | `npm run verify` | Typecheck + build + bundle check + unit tests: the CI gates |
 | Unit tests | `npm test` | Run Vitest unit tests |
 | Unit tests (watch) | `npm run test:watch` | Run Vitest in watch mode |
-| E2E tests | `npm run test:e2e` | Run Playwright browser tests |
+| E2E tests | `npm run test:e2e:ci` | Run Playwright browser tests (stack up; read the `run-e2e` skill first) |
 
 ## Project Structure
 
@@ -141,7 +151,7 @@ stac-higher/
   package.json                # npm workspaces root
   package-lock.json           # single lockfile for all workspaces
   docker-compose.yml          # pgstac + stac-fastapi + PostgreSQL backend
-  CLAUDE.md                   # Agent development guide
+  AGENTS.md                   # Canonical agent/contributor rules
   packages/
     shared/                   # @stac-higher/shared — reusable components, hooks, types,
                               #   stores, RJSF theme, and Storybook
@@ -228,7 +238,7 @@ cd app
 npm test
 ```
 
-143 tests across 8 test files covering:
+The suite lives under `src/__tests__/` and `src/**`; examples of what it covers:
 - **Zod schemas** (`schemas.test.ts`): validation of collection and item form data, edge cases for IDs, bbox, provider roles
 - **Bbox utilities** (`bbox.test.ts`): coordinate conversion and geometry-to-bbox extraction for all GeoJSON types
 - **API client** (`client.test.ts`): URL construction, request headers, error handling for 4xx/5xx, 204 responses
@@ -248,10 +258,7 @@ Playwright tests covering: catalog management workflow, CORS proxy flow, extensi
 
 ## Backend
 
-The `docker-compose.yml` at the repo root starts two services:
-
-- **database**: PostgreSQL 15 with PostGIS and pgstac extensions (port 5433). Also used by the Astro app for extension storage in the `stac_higher` schema.
-- **api**: stac-fastapi-pgstac with the Transaction extension enabled (port 8082)
+The `docker-compose.yml` at the repo root starts the whole local stack, not just a database and an API: pgstac on PostGIS (port 5433, also holding the app's `stac_higher` schema), stac-fastapi-pgstac (8082), the auth proxy (8081), Keycloak, object storage, the pipeline worker and scheduler, and the tilers. The service list, ports and credentials are in [`docs/backend.md`](../docs/backend.md).
 
 ```bash
 # Start

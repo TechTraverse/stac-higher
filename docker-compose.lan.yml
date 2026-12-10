@@ -1,0 +1,47 @@
+# Compose override: publish the local stack on EVERY network interface.
+#
+# The base docker-compose.yml publishes each port on 127.0.0.1 only, because
+# the stack ships default credentials (Postgres `password`, Keycloak and Silo
+# `admin` / `minioadmin`) and an unauthenticated catalog write API. Use this
+# file only when another machine must reach the stack (a phone on the same
+# Wi-Fi, a teammate's browser) and only on a network you trust:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.lan.yml up -d
+#
+# Anything published here is reachable by whoever shares your network.
+# `!override` (Compose 2.24+) replaces the base file's `ports` list instead of
+# appending to it. Keep this list in step with the base file; the compose test
+# (app/src/__tests__/compose/compose.test.ts) fails if a service is missing.
+#
+# Browser-facing URLs (OIDC_ISSUER, BUILTIN_CATALOG_PUBLIC_URL, ...) still say
+# `localhost`; a remote browser needs them pointed at this host's address.
+
+services:
+  database:
+    ports: !override
+      - "5433:5432"
+  api:
+    ports: !override
+      - "8082:8082"
+  auth-proxy:
+    ports: !override
+      - "8081:8000"
+  keycloak:
+    ports: !override
+      - "8180:8080"
+  minio:
+    ports: !override
+      - "9000:9000"
+      - "9001:9001"
+  pipeline:
+    ports: !override
+      - "8083:8083"
+  titiler:
+    ports: !override
+      - "8084:8084"
+  tipg:
+    ports: !override
+      - "8085:8085"
+  cube-server:
+    ports: !override
+      - "8086:8086"

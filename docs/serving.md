@@ -178,8 +178,12 @@ Z-6's hourly maintenance republishes through the same writer for sinks with a
   a field the user didn't change keeps the stored value (so a form opened
   before a publish can't roll back `extent.temporal` or the Datacube entry),
   and an asset carrying `stac_higher:cube_sink_id` always keeps the stored
-  copy: the form can neither edit nor delete it. A publish that lands between
-  the re-read and the `PUT` (milliseconds) can still be overwritten; the next
+  copy: the form can neither edit nor delete it. Providers and links merge
+  per entry (#124): an edited one is laid over its stored copy, so fields the
+  form doesn't know (`processing:*`, a link's `method`/`body`/`auth:refs`)
+  survive. The form's JSON preview shows this merge against the document as
+  loaded. A publish that lands between the re-read and the `PUT`
+  (milliseconds) can still be overwritten (`docs/ISSUES.md` I-201); the next
   commit or the hourly maintenance republish (Z-6) repairs it.
 - **`version`** is the snapshot the sink recorded
   (`cube_sinks.last_snapshot_id`). Only that tip is published, under a row lock

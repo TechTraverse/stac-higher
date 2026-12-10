@@ -1802,6 +1802,27 @@ const MIGRATIONS = [
       SET LOCAL lock_timeout TO DEFAULT;
     `,
   },
+  {
+    // #265: the external catalogs the server proxy (/api/proxy) may reach.
+    // Global (not per-user, not per-group): an operator or admin registers a
+    // catalog once and every signed-in user can then browse it through the
+    // proxy. `url` is stored NORMALIZED by the API (lib/proxy/catalog-url.ts:
+    // lowercase host, default port dropped, no trailing slash) so the UNIQUE
+    // constraint dedupes; the CHECK is a backstop for the shape only
+    // (http(s), a host with no credentials, no query, fragment or trailing
+    // slash), not the validator.
+    name: "035_proxy_catalogs",
+    sql: `
+      CREATE TABLE IF NOT EXISTS stac_higher.proxy_catalogs (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        url text NOT NULL UNIQUE
+          CHECK (url ~ '^https?://[^[:space:]/?#@]+(/[^[:space:]?#]*[^[:space:]?#/])?$'),
+        name text,
+        created_by text NOT NULL,
+        created_at timestamptz NOT NULL DEFAULT now()
+      );
+    `,
+  },
 ];
 
 // Idempotent reconcile: attach the outbox trigger to pgstac.items whenever that
@@ -1884,15 +1905,32 @@ export function outboxTriggerRetryDelay(
   return Math.min(backoff * (0.75 + 0.5 * random()), OUTBOX_TRIGGER_RETRY_MAX_MS);
 }
 
-// Idempotent reconcile (M2-G, ADR 0012): keep monthly partitions provisioned
-// for item_events and audit_log — next month and the one after, on EVERY
-// runMigrations() call. The migration-018 legacy partition covers everything
-// through the END of its migration month, so the earliest month this can ever
-// create is migration-month + 1: reconciled ranges can never overlap the
-// legacy bound. Two months of cushion means inserts keep routing even if the
-// app goes a full month between calls; a >2-month total outage would surface
-// as insert errors on the outbox trigger — recovered by any app request.
-const RECONCILE_PARTITIONS_SQL = `
+// Idempotent reconcile (M2-G, ADR 0012; #218): keep monthly partitions
+// provisioned for item_events and audit_log, PARTITION_MONTHS_AHEAD months
+// beyond the current one. It runs inside every migration run and then again,
+// separately from the once-only MIGRATIONS, on a time gate
+// (ensurePartitions) for the life of the process. It starts at the CURRENT
+// month, not the next: a process that ran out of partitions under the old
+// once-only behaviour (or was down past its lookahead) has none for the month
+// it is in, and creating only future months would leave its writes failing
+// until the month turned. The migration-018 legacy partition covers
+// everything through the END of its migration month, so during that month the
+// current-month create would overlap it; that one error (42P17) is caught and
+// means "already covered".
+//
+// Margin: a successful run in month M leaves partitions through the end of
+// month M+3, so an idle process is safe until month M+4 begins even if no
+// reconcile succeeds meanwhile; the first call after that awaits one.
+// It creates only what is missing (catalog lookup first, so the usual case
+// takes no lock on the parents). There is deliberately no DEFAULT partition
+// (docs/ISSUES.md I-200).
+export const PARTITION_MONTHS_AHEAD = 3;
+/** Re-run the reconcile this often, or when the UTC month changes. */
+export const PARTITION_RECONCILE_INTERVAL_MS = 12 * 3_600_000;
+/** After a failed (or stepped-aside) re-run, wait this long before the next. */
+export const PARTITION_RECONCILE_RETRY_MS = 5 * 60_000;
+const PARTITION_LOCK_TIMEOUT = "5s";
+export const RECONCILE_PARTITIONS_SQL = `
   DO $do$
   DECLARE
     tbl text;
@@ -1906,15 +1944,24 @@ const RECONCILE_PARTITIONS_SQL = `
         JOIN pg_namespace n ON n.oid = c.relnamespace
         WHERE n.nspname = 'stac_higher' AND c.relname = tbl AND c.relkind = 'p'
       ) THEN
-        FOR m IN 1..2 LOOP
+        FOR m IN 0..${PARTITION_MONTHS_AHEAD} LOOP
           month_start := date_trunc('month', now()) + make_interval(months => m);
           part_name := format('%s_y%sm%s', tbl,
             to_char(month_start, 'YYYY'), to_char(month_start, 'MM'));
-          EXECUTE format(
-            'CREATE TABLE IF NOT EXISTS stac_higher.%I'
-            || ' PARTITION OF stac_higher.%I FOR VALUES FROM (%L) TO (%L)',
-            part_name, tbl, month_start, month_start + interval '1 month'
-          );
+          IF to_regclass(format('stac_higher.%I', part_name)) IS NULL THEN
+            BEGIN
+              EXECUTE format(
+                'CREATE TABLE IF NOT EXISTS stac_higher.%I'
+                || ' PARTITION OF stac_higher.%I FOR VALUES FROM (%L) TO (%L)',
+                part_name, tbl, month_start, month_start + interval '1 month'
+              );
+            EXCEPTION WHEN invalid_object_definition THEN
+              -- 42P17 "would overlap": the month is already covered by a
+              -- partition under another name (the migration-018 legacy
+              -- partition covers its migration month). Nothing to create.
+              NULL;
+            END;
+          END IF;
         END LOOP;
       END IF;
     END LOOP;
@@ -1936,6 +1983,86 @@ let triggerAttempts = 0;
 // cold pod's concurrent first requests would otherwise each start their own
 // run, each holding a pool client while it queues on the advisory lock (#219).
 let inFlight: Promise<void> | null = null;
+
+// The partition gate (#218). When partitions were last reconciled successfully
+// (0 = never) and the UTC month then; the earliest time a re-run may start
+// (after a failure or a skip); and the re-run in progress, shared by callers.
+let partitionsAt = 0;
+let partitionsMonth = "";
+let partitionsRetryAt = 0;
+let partitionsInFlight: Promise<void> | null = null;
+
+const monthKey = (ms: number): string => new Date(ms).toISOString().slice(0, 7);
+
+function markPartitionsReconciled(): void {
+  partitionsAt = Date.now();
+  partitionsMonth = monthKey(partitionsAt);
+  partitionsRetryAt = 0;
+}
+
+function partitionsDue(): boolean {
+  const now = Date.now();
+  if (now < partitionsRetryAt) return false;
+  return (
+    monthKey(now) !== partitionsMonth ||
+    now - partitionsAt >= PARTITION_RECONCILE_INTERVAL_MS
+  );
+}
+
+/** Re-run the partition reconcile when its gate says it is due; in memory
+ * only otherwise. Never rejects: reads do not need the partitions, and a write
+ * that does needs one that is missing fails with its own error. A failure is
+ * warned and retried after PARTITION_RECONCILE_RETRY_MS, not at the next
+ * request and not after the full interval. Only the first call that finds the
+ * gate due waits; its concurrent callers share that run. */
+function ensurePartitions(): Promise<void> | undefined {
+  if (!partitionsDue()) return;
+  if (!partitionsInFlight) {
+    partitionsInFlight = reconcilePartitionsOnce().finally(() => {
+      partitionsInFlight = null;
+    });
+  }
+  return partitionsInFlight;
+}
+
+async function reconcilePartitionsOnce(): Promise<void> {
+  let client: PoolClient | undefined;
+  let broken: Error | undefined;
+  try {
+    client = await getClient();
+    await client.query("BEGIN");
+    // A hot table's lock must not turn a soft failure into a stuck reconcile.
+    await client.query(`SET LOCAL lock_timeout = '${PARTITION_LOCK_TIMEOUT}'`);
+    // Another pod is migrating or reconciling: step aside rather than queue
+    // (two CREATE TABLE ... PARTITION OF for one month would collide).
+    const lock = await client.query<{ locked: boolean }>(
+      "SELECT pg_try_advisory_xact_lock($1) AS locked",
+      [ADVISORY_KEY],
+    );
+    if (lock.rows[0]?.locked !== true) {
+      await client.query("ROLLBACK");
+      partitionsRetryAt = Date.now() + PARTITION_RECONCILE_RETRY_MS;
+      return;
+    }
+    await client.query(RECONCILE_PARTITIONS_SQL);
+    await client.query("COMMIT");
+    markPartitionsReconciled();
+  } catch (err) {
+    if (client) {
+      await client.query("ROLLBACK").catch((rollbackErr: unknown) => {
+        broken = rollbackErr instanceof Error ? rollbackErr : new Error(String(rollbackErr));
+      });
+    }
+    partitionsRetryAt = Date.now() + PARTITION_RECONCILE_RETRY_MS;
+    const msg = err instanceof Error ? err.message : String(err);
+    console.warn(
+      `[migrate] reconciling monthly partitions of item_events and audit_log failed: ${msg}; ` +
+        `retrying in ${PARTITION_RECONCILE_RETRY_MS / 1000} s. Writes into a month with no partition fail until it succeeds.`,
+    );
+  } finally {
+    client?.release(broken);
+  }
+}
 
 /** Run the outbox-trigger reconcile under a savepoint. Returns false when it
  * gave up waiting for its lock (rolled back to the savepoint, warned); any
@@ -1962,7 +2089,7 @@ async function reconcileOutboxTrigger(client: PoolClient): Promise<boolean> {
 }
 
 export async function runMigrations(): Promise<void> {
-  if (migrated) return;
+  if (migrated) return ensurePartitions();
   if (Date.now() < triggerRetryAt) return;
   if (!inFlight) {
     inFlight = migrateOnce().finally(() => {
@@ -2051,6 +2178,7 @@ async function runOnce(retrying: boolean): Promise<RunOutcome> {
 
     const ready = await applyMigrationsAndReconcile(client);
     await client.query("COMMIT");
+    markPartitionsReconciled(); // the run's last step created them
     return ready ? "ready" : "failed";
   } catch (err) {
     await client.query("ROLLBACK").catch((rollbackErr: unknown) => {

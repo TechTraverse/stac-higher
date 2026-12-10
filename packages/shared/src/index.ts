@@ -15,6 +15,7 @@ export type {
   StacLandingPage,
 } from "@shared/lib/stac-api/types";
 export { StacApiError } from "@shared/lib/stac-api/types";
+export { formatStacErrorDetail } from "@shared/lib/stac-api/error-detail";
 
 // Utilities
 export { cn } from "@shared/lib/utils";
@@ -71,6 +72,14 @@ export type {
 export { ErrorBoundary } from "@shared/components/shared/ErrorBoundary";
 export { ErrorState } from "@shared/components/shared/ErrorState";
 export { JsonViewer } from "@shared/components/shared/JsonViewer";
+export { Timestamp } from "@shared/components/shared/Timestamp";
+export {
+  formatUtc,
+  formatLocalTime,
+  exactTimeTitle,
+  parseInstant,
+  type TimePrecision,
+} from "@shared/lib/time-display";
 export {
   LineageStrip,
   healthDotClass,

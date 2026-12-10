@@ -21,6 +21,51 @@ Astro server route with its access rule. Per-area design docs are linked from
 | **tipg** | :8085 | OGC API Features/Tiles for vector tables in the shared PostGIS. |
 | **cube-server** (profile `cube`) | :8086 | Not started by plain `docker compose up -d`; bring it up with `docker compose --profile cube up -d` (also starts the two one-shots). XYZ tiles + OGC EDR for registered virtual Icechunk cubes (`infra/cube-server/`, Z-7; design in [`serving.md`](serving.md) "the cube-server"). Read-only: DB login `cube_server` (member of migration 033's `stac_higher_cube_reader`, created by the `cube-db-role` one-shot from `infra/cube-server/compose-db-role.sql`) and Silo user `cube-reader` (policy `cube-read`, created by the `cube-silo-user` one-shot, reads only `assets/*/_cube/*`). Env: `CUBE_DB_DSN`, `CUBE_S3_ENDPOINT`, `CUBE_S3_ACCESS_KEY_ID`, `CUBE_S3_SECRET_ACCESS_KEY` (both optional, set both or neither: unset = the default AWS credential chain), `CUBE_S3_REGION` (default `us-east-1`), `PLATFORM_ASSET_BUCKET`, `CUBE_POLL_SECONDS` (15), `CUBE_CORS_ORIGINS` (`*`); libpq's `PGSSLMODE` / `PGSSLROOTCERT` apply to `CUBE_DB_DSN`. |
 
+**Ports are loopback-only (#239).** Every published port is bound to
+`127.0.0.1`: the stack ships default credentials (Postgres `password`, Keycloak
+`admin`, Silo `minioadmin`) and an unauthenticated catalog write API, so it must
+not listen on shared Wi-Fi. Service-to-service traffic uses the compose network
+and is unaffected. When another machine really must reach the stack, layer the
+opt-in overlay (it restores all-interface binding; trusted networks only, and
+the browser-facing `localhost` URLs then need pointing at this host):
+
+    docker compose -f docker-compose.yml -f docker-compose.lan.yml up -d
+
+**Container logs are capped.** Every service, one-shot init jobs included, uses
+the `x-logging` block at the top of `docker-compose.yml` (json-file, 10 MB x 3
+files, so about 30 MB per container). Process-run containers are not compose
+services and are covered by #222. No `mem_limit`s are set: the repo has no
+per-service memory measurement to justify a number, and a guessed limit would
+OOM-kill Postgres or the pipeline under the load harness.
+
+**The runtime images are not built by `up`.** The images that run user code
+(`stac-higher-process-runtime`, `stac-higher-process-runtime-stactools`) and
+the image scanner sit behind the build-only profile `runtime-images`; a missing
+one shows up as a graph with no items. Build them once, and after changing
+`services/process-runtime/` or `services/image-scanner/`:
+
+    docker compose --profile runtime-images build
+
+Plain `docker compose up -d` neither builds nor starts them. (`docker buildx
+bake -f services/process-runtime/docker-bake.hcl` builds the same images and is
+what CI uses.)
+
+### Freeing disk space
+
+Logs are capped, but images, build cache and volumes are not. In order of how
+much they usually give back, safest first:
+
+- `docker system df` shows where the space is.
+- `docker builder prune` drops build cache; `docker image prune` drops dangling
+  images (re-run `docker compose build` costs time, loses no data).
+- Finished process-run containers: `docker container prune` removes stopped
+  containers, including old run containers the pipeline left for log reading.
+- Data volumes (`pgdata`, `minio-data`, `keycloak-data`) hold the catalog and
+  assets. Removing them (`docker compose down -v`) wipes the stack; afterwards
+  rebuild the demos (`uv run python -m pipeline.demo seed`, see the demo
+  README). Never prune volumes on a machine that also runs other stacks.
+- A long-running GOES loop fills `minio-data` fastest: pause it after demos.
+
 **In a cluster** the Helm chart runs stac-fastapi, the auth-proxy (enforced
 with `auth.mode: oidc`, pass-through with `bypass`), titiler, tipg and the
 cube-server, each with its own database role and public host, and creates the
@@ -106,7 +151,7 @@ and for the process-runtime images re-add the new `:latest` digest on
 | `CREDENTIALS_MASTER_KEY` | AES-256-GCM key for write-only connection credentials — dev key command in [`connections.md`](connections.md). |
 | `CATALOG_BFF_SHARED_SECRET` | Stamps `X-BFF-Auth` on BFF writes so the enforced proxy exempts app writes (ADR 0015). |
 | `SAFE_FETCH_ALLOW_HOSTS` | `safeFetch` blocks private/loopback targets; for dev against local pgstac it must be `localhost,127.0.0.1` (the `.env.example` value), exported into the dev server's shell like the master key (`set -a; source ../.env; set +a` before `npm run dev`); without it, creating a collection 403s. `SAFE_FETCH_LOG=0` silences its logs. |
-| `PROXY_AUTH_TOKEN` | Optional; makes `/api/proxy` require an `X-Proxy-Auth` header (on top of the login it always requires). `/api/proxy` always rejects `Sec-Fetch-Site: cross-site`. |
+| `PROXY_AUTH_TOKEN` | Optional; makes `/api/proxy` require an `X-Proxy-Auth` header (on top of the login it always requires). `/api/proxy` always rejects `Sec-Fetch-Site: cross-site`. Every `/api/proxy` response, refusals included, carries `Cache-Control: no-store`; the upstream's `Cache-Control`, `ETag` and `Last-Modified` are not passed on (#267). |
 | Auth (`AUTH_MODE`, OIDC issuer/client, claims mapping, `AUTH_BEARER_AUDIENCE_CLAIM`) | Full reference: [`auth.md`](auth.md). Dev-bypass is the default in dev — a static operator identity, so unit tests and e2e need no IdP. |
 | `STAGING_*` | Pipeline-side TTL sweep of abandoned `staging/` uploads. |
 | `CUBE_SNAPSHOT_RETENTION_SECONDS`, `CUBE_REPO_WARN_BYTES` | Pipeline-side cube maintenance (Z-6): snapshots older than the retention (default `3600`, at least `300`) are expired and garbage-collected on sinks with a window; a repository at or above the byte threshold (default 1 GiB) makes the sink's `last_maintenance.status` `attention`. Reference: [`monitoring.md`](monitoring.md) "Cube repositories". |
@@ -162,7 +207,9 @@ requests are rows the pipeline drains (ADR 0004).
 
 | Route | Method(s) | Purpose |
 |---|---|---|
-| `/api/proxy` | ALL | CORS proxy (`X-Proxy-Target` + `X-Proxy-Endpoint` headers); requires login (401 + `X-Proxy-Login-Required: 1` when anonymous) |
+| `/api/proxy` | ALL | CORS proxy (`X-Proxy-Target` header). Requires login (401 + `X-Proxy-Login-Required: 1` when anonymous). The target must lie inside a registered catalog (`/api/proxy-catalogs`): same scheme, host and effective port, and a path equal to or below the catalog's at a segment boundary, compared on the parsed URL; the parsed href is what gets fetched. Otherwise 403 `{ error, code: "proxy_target_not_registered" }`. The one built-in exception is the STAC Index list `https://stacindex.org/api/catalogs`, GET only. `X-Proxy-Endpoint` is no longer read (#265) |
+| `/api/proxy-catalogs` | GET, POST | List (any signed-in caller) / register (operator+, audited as `proxy_catalog` create) the external catalogs the proxy may reach. Global list (migration 035). The URL is normalized (lowercase host, default port and trailing slash dropped) and refused when it is not http(s), carries credentials, a query or a fragment, or is a literal private/loopback address (400 `invalid_url`). Idempotent: 201 new, 200 already registered. The proxy reads the list through a 15 s in-process cache, dropped on every register/delete in that process |
+| `/api/proxy-catalogs/[id]` | DELETE | Remove a registered catalog (operator+, audited) |
 | `/api/extensions` | GET, POST | List / create extensions |
 | `/api/extensions/[id]` | GET, PUT, DELETE | Get / update / delete an extension |
 | `/api/extensions/[id]/schema` | GET | Serve extension as JSON Schema |
@@ -187,11 +234,11 @@ requests are rows the pipeline drains (ADR 0004).
 | `/api/collections/[id]/cube-sink` | GET, PUT, PATCH, DELETE | Virtual cube sink on the cube collection `[id]` (ADR 0022, virtual cube spec §7). GET member+ (sink + ledger counts and the last 20 rows **by activity**, `updated_at`; `last_maintenance` is typed `CubeMaintenance`, its shape pinned by `cube-maintenance-summary.json`); PUT/PATCH/DELETE operator+ audited (`cube_sink`). Group rule = the cube collection's (outside your groups → 404). Source checks on PUT **and on enabling via PATCH**: the caller manages the source (a foreign source reads as `source_collection_not_found`), then 422 `code` `cube_collection_not_found`, `source_collection_not_found`, `no_reference_ingest`, `unsupported_source_protocol` (a reference ingest on a non-s3 connection), `signed_source_unsupported`. PATCH is optimistic like PUT: each attempt re-reads the row, re-checks it when enabling and writes only at that version, then 409 `cube_sink_conflict`. PUT and PATCH 409 `first_append_pending` while the sink has no snapshot yet and a ledger row is `pending` (any write bumps the version, making the pipeline redo the first append; a PUT that creates the sink is unaffected). PUT 409 `reserved_item_id` if the cube collection holds an item `_cube`; once the repository exists (`last_snapshot_id`), 409 `cube_layout_locked` for a changed source or layout. Before that, a source change resets the old source's prefixes, error and ledger. The PUT write is optimistic (#98): it applies only if the row's app `version` (returned on the sink) and repository existence are what it checked, re-checks once, then 409 `cube_sink_conflict` (retryable). DELETE only while no repository exists (else 409 `cube_repository_exists`: disable the sink, or delete the cube collection) — Z-2 |
 | `/api/associations/reference-sources` | GET | Cube sink source picker (Z-8 card): collections with an enabled reference-mode ingest association, one row each with title, associations (protocol, anonymous) and the 422 refusal code PUT `/cube-sink` would give (`null` = eligible). member+: collections you can manage (owned by your groups, or unowned); admin: all — Z-8a |
 | `/api/collections/[id]/connections` | GET, POST | List / create ingest associations for a built-in-catalog collection (member+ scoped list; operator+ create, group-owned — Phase 4) |
-| `/api/collections/[id]/connections/[assocId]` | GET, PUT, DELETE | Get / update (enabled, `config`, expectation) / delete an ingest association |
-| `/api/collections/[id]/connections/[assocId]/backfill` | POST | Request a backfill of existing items into a deliver association (operator+, audited; inserts a `delivery_backfills` row the pipeline drains — Slice C) |
+| `/api/collections/[id]/connections/[assocId]` | GET, PUT, DELETE | Get / update (enabled, `config`, expectation) / delete an association. PUT needs the right to use the link's connection (its group, or admin; else 403, #216) in both directions, except a bare `{ "enabled": false }`; DELETE needs only collection management |
+| `/api/collections/[id]/connections/[assocId]/backfill` | POST | Request a backfill of existing items into a deliver association (operator+ who may use the link's connection — its group or admin, else 403 (#216); audited; inserts a `delivery_backfills` row the pipeline drains — Slice C) |
 | `/api/collections/[id]/connections/[assocId]/backfills/[backfillId]` | GET | Poll a backfill request |
 | `/api/collections/[id]/connections/[assocId]/deliveries` | GET | Delivery status for a deliver association (member+): recent `delivery_log` rows + per-status counts — Slice D |
-| `/api/collections/[id]/connections/[assocId]/deliveries/[deliveryId]/redeliver` | POST | Dead-letter recovery (operator+, audited `redeliver`): flip a `dead` row back into the retry path; the pipeline's retry sweep requeues it — Slice D |
+| `/api/collections/[id]/connections/[assocId]/deliveries/[deliveryId]/redeliver` | POST | Dead-letter recovery (operator+ who may use the link's connection, else 403 (#216); audited `redeliver`): flip a `dead` row back into the retry path; the pipeline's retry sweep requeues it — Slice D |
 | `/api/collections/[id]/connections/[assocId]/ingest-files` | GET | An ingest association's failed (`?status=failed`, default) or dismissed (`?status=abandoned`) files: latest-version ledger rows, newest change first, `limit` 1..200 (50) and a keyset `cursor`; returns `{ files, total, next_cursor }`. Member+ with association visibility; ingest associations only (400) — #75 |
 | `/api/collections/[id]/connections/[assocId]/ingest-files/retry` | POST | Terminal-failure recovery (operator+, audited `retry`): body `{ file_ids: [...] }` or `{ all: true }`; latest-version `failed` rows go back to `settled` with `retries = 0` and no reason, so the next poll re-drives them. Returns `{ retried: n }`. Ingest only (400), enabled association only (409) — #75 |
 | `/api/collections/[id]/connections/[assocId]/ingest-files/dismiss` | POST | Give up on files that will never succeed (operator+, audited `dismiss`): same body; latest-version `failed` rows become `abandoned` (reason kept), which no sweep moves and no alert counts; a file returns only if its source bytes change. Returns `{ dismissed: n }`. Ingest only (400), enabled association only (409) — #75 |

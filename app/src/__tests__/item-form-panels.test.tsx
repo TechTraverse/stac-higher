@@ -150,6 +150,31 @@ describe("no-op save through the real form", () => {
   });
 });
 
+describe("login-proxy fields (#259)", () => {
+  const AUTH = "https://stac-extensions.github.io/authentication/v1.1.0/schema.json";
+  const OIDC = {
+    type: "openIdConnect",
+    openIdConnectUrl: "http://localhost:8180/realms/r/.well-known/openid-configuration",
+  };
+
+  it("an item shown decorated saves without the extension or auth:schemes", async () => {
+    const original = makeItem([VERSION], { version: "1", deprecated: true });
+    const shown = makeItem([VERSION, AUTH], {
+      version: "1",
+      deprecated: true,
+      "auth:schemes": { oidc: OIDC },
+    });
+    await open(shown);
+    stored = structuredClone(shown); // the re-read is decorated too
+    expect(JSON.stringify(await save())).toBe(JSON.stringify(original));
+  });
+
+  it("the form lists no auth property row for the proxy's scheme", async () => {
+    await open(makeItem([VERSION, AUTH], { version: "1", "auth:schemes": { oidc: OIDC } }));
+    expect(screen.queryByDisplayValue("auth:schemes")).toBeNull();
+  });
+});
+
 describe("timestamps: one editor per property", () => {
   const item = () => makeItem([TIMESTAMPS], { published: "2024-01-01T00:00:00Z" });
 

@@ -1,8 +1,11 @@
 import { useState } from "react";
 import { useStore } from "@nanostores/react";
 import { $catalogs, BUILT_IN_CATALOG_ID } from "@/stores/catalogStore";
+import { datetimeLocalToRfc3339 } from "@/lib/datetime-local";
+import { LocalTimeHint } from "@/components/shared/LocalTimeHint";
 import { itemHref } from "@/lib/browse/paths";
 import { useCollections } from "@/lib/query/collections";
+import { SignInAction } from "@/components/auth/SignInAction";
 import { loginHint } from "@/lib/stac-api/login-required";
 import { useStacSearch } from "@/lib/query/search";
 import type { StacSearchBody } from "@/lib/stac-api/types";
@@ -51,10 +54,15 @@ function SearchInner() {
   const [searchParams, setSearchParams] = useState<StacSearchBody | null>(null);
   const [selectedItemId, setSelectedItemId] = useState<string | undefined>();
 
-  const { data: searchData, isLoading, error, refetch } = useStacSearch(
-    endpointUrl,
-    searchParams,
-  );
+  const {
+    data: searchData,
+    isLoading,
+    error,
+    refetch,
+    hasNextPage,
+    isFetchingNextPage,
+    fetchNextPage,
+  } = useStacSearch(endpointUrl, searchParams);
 
   const handleSearch = () => {
     const params: StacSearchBody = { limit: 50 };
@@ -68,10 +76,9 @@ function SearchInner() {
     }
 
     if (datetimeStart || datetimeEnd) {
-      const start = datetimeStart
-        ? new Date(datetimeStart).toISOString()
-        : "..";
-      const end = datetimeEnd ? new Date(datetimeEnd).toISOString() : "..";
+      // The inputs hold UTC (same as the edit forms): exact RFC 3339, no zone shift.
+      const start = datetimeLocalToRfc3339(datetimeStart) ?? "..";
+      const end = datetimeLocalToRfc3339(datetimeEnd) ?? "..";
       params.datetime = `${start}/${end}`;
     }
 
@@ -101,7 +108,20 @@ function SearchInner() {
     );
   };
 
-  const items = searchData?.features ?? [];
+  const items = searchData?.pages.flatMap((p) => p.features ?? []) ?? [];
+  const firstPage = searchData?.pages[0];
+  const matched = firstPage?.numberMatched ?? firstPage?.context?.matched;
+
+  // A different catalog has different collection ids, so nothing the user
+  // picked or ran against the old one carries over: otherwise the old query
+  // re-runs against the new catalog.
+  const handleCatalogChange = (id: string) => {
+    if (id === catalogId) return;
+    setCatalogId(id);
+    setSelectedCollections([]);
+    setSearchParams(null);
+    setSelectedItemId(undefined);
+  };
 
   return (
     <>
@@ -110,7 +130,7 @@ function SearchInner() {
           {/* The CatalogSelector left the app shell in UI-2 — search is
               catalog-context, so the selector renders here, bound to this
               page's own selection (UI-10). */}
-          <CatalogSelector value={catalog?.id ?? ""} onChange={setCatalogId} />
+          <CatalogSelector value={catalog?.id ?? ""} onChange={handleCatalogChange} />
 
           <div className="flex items-center justify-between">
             <h2 className="text-lg font-semibold">Search</h2>
@@ -156,20 +176,28 @@ function SearchInner() {
             </CardHeader>
             <CardContent className="space-y-3">
               <div className="space-y-1">
-                <Label className="text-xs">Start</Label>
+                <Label htmlFor="search-datetime-start" className="text-xs">
+                  Start (UTC)
+                </Label>
                 <Input
+                  id="search-datetime-start"
                   type="datetime-local"
                   value={datetimeStart}
                   onChange={(e) => setDatetimeStart(e.target.value)}
                 />
+                <LocalTimeHint value={datetimeStart} />
               </div>
               <div className="space-y-1">
-                <Label className="text-xs">End</Label>
+                <Label htmlFor="search-datetime-end" className="text-xs">
+                  End (UTC)
+                </Label>
                 <Input
+                  id="search-datetime-end"
                   type="datetime-local"
                   value={datetimeEnd}
                   onChange={(e) => setDatetimeEnd(e.target.value)}
                 />
+                <LocalTimeHint value={datetimeEnd} />
               </div>
             </CardContent>
           </Card>
@@ -237,8 +265,8 @@ function SearchInner() {
               <div className="flex items-center justify-between">
                 <h3 className="text-sm font-medium">
                   Results
-                  {searchData?.context?.matched !== undefined &&
-                    ` (${searchData.context.matched} total)`}
+                  {matched !== undefined &&
+                    ` (${items.length} of ${matched} loaded)`}
                 </h3>
               </div>
 
@@ -248,7 +276,7 @@ function SearchInner() {
                     <Skeleton key={i} className="h-20" />
                   ))}
                 </div>
-              ) : error ? (
+              ) : error && items.length === 0 ? (
                 <ErrorState
                   message={
                     error instanceof Error
@@ -256,6 +284,7 @@ function SearchInner() {
                       : "Search failed"
                   }
                   hint={loginHint(error)}
+                  action={<SignInAction error={error} />}
                   onRetry={() => refetch()}
                 />
               ) : items.length === 0 ? (
@@ -281,6 +310,22 @@ function SearchInner() {
                       />
                     </div>
                   ))}
+                  {error && (
+                    <p role="alert" className="text-xs text-destructive">
+                      {error instanceof Error ? error.message : "Loading more results failed"}
+                    </p>
+                  )}
+                  {hasNextPage && (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="w-full"
+                      disabled={isFetchingNextPage}
+                      onClick={() => fetchNextPage()}
+                    >
+                      {isFetchingNextPage ? "Loading..." : "Load more"}
+                    </Button>
+                  )}
                 </div>
               )}
             </div>

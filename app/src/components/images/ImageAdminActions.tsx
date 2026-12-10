@@ -10,7 +10,7 @@ import { useState } from "react";
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { z } from "zod";
-import { Button, Input, Label, Textarea } from "@stac-higher/shared";
+import { Button, Input, Label, Textarea, formatUtc } from "@stac-higher/shared";
 import {
   Dialog,
   DialogContent,
@@ -102,7 +102,7 @@ function ExceptionDialog({ image, onClose }: { image: Image; onClose: () => void
             />
             <p className="text-xs text-muted-foreground">
               {Number.isFinite(days) && days >= 1
-                ? `Expires ${new Date(exceptionExpiry(days, new Date(), maxDays)).toLocaleDateString()}; `
+                ? `Expires ${formatUtc(exceptionExpiry(days, new Date(), maxDays), "date")}; `
                 : ""}
               at most {maxDays} days.
             </p>

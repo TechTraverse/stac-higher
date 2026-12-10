@@ -46,7 +46,7 @@ from typing import Any
 
 from pipeline.cubes.repo import REASON_NO_DATETIME, CubeRepo, CubeSinkRef, LedgerEntry
 from pipeline.delivery.matcher import DeliverAssociation, Match, match_item
-from pipeline.dispatcher.repo import DispatchRepo
+from pipeline.dispatcher.repo import DispatchRepo, ItemEvent
 from pipeline.metrics import DISPATCH_DROPPED_PARTS
 from pipeline.process.matcher import ProcessMatch, ProcessSource, match_process_sources
 from pipeline.storage.keys import InvalidKeySegment, is_staged_href, parse_staged_href
@@ -122,6 +122,18 @@ class DispatchResult:
 ABSENT_SCHEMA_SQLSTATES = frozenset({"42P01", "3F000"})
 LOSSY_SCHEMA_SQLSTATES = frozenset({"42703", "42704", "42501"})
 PERMANENT_SCHEMA_SQLSTATES = ABSENT_SCHEMA_SQLSTATES | LOSSY_SCHEMA_SQLSTATES
+
+
+@dataclass
+class _StagedEvent:
+    """One event's fully computed contributions, merged into the claim's
+    batches only after the cube step settles (#262), so an event deferred by
+    a failed cube step leaves no partial work behind."""
+
+    event: ItemEvent
+    process: list[ProcessMatch]
+    matches: list[Match]
+    cube: dict[tuple[str, str], LedgerEntry]
 
 
 def _sqlstate(exc: BaseException) -> str | None:
@@ -215,6 +227,8 @@ async def dispatch_once(
     cube_permanent: Exception | None = None
     cube_skip_events = 0
     cube_entries: dict[tuple[str, str], LedgerEntry] = {}
+    # Events that computed cleanly, in claim order; merged after the cube step.
+    staged_events: list[_StagedEvent] = []
     # Cube matching runs only with both hooks wired (tests may pass neither).
     cubes = cube_repo if enqueue_cube_appends is not None else None
 
@@ -356,20 +370,18 @@ async def dispatch_once(
             if enqueue_process_runs is not None:
                 try:
                     if event.collection_id not in source_cache:
-                        source_cache[event.collection_id] = (
-                            await repo.list_process_sources(event.collection_id)
+                        source_cache[event.collection_id] = await repo.list_process_sources(
+                            event.collection_id
                         )
-                    staged_process = match_process_sources(
-                        item, source_cache[event.collection_id]
-                    )
+                    staged_process = match_process_sources(item, source_cache[event.collection_id])
                     ran_parts.append("process runs")
                 except Exception as exc:
                     part_errors["process runs"] = exc
 
             try:
                 if event.collection_id not in assoc_cache:
-                    assoc_cache[event.collection_id] = (
-                        await repo.list_deliver_associations(event.collection_id)
+                    assoc_cache[event.collection_id] = await repo.list_deliver_associations(
+                        event.collection_id
                     )
                 item_matches = match_item(item, assoc_cache[event.collection_id])
                 ran_parts.append("deliveries")
@@ -393,8 +405,8 @@ async def dispatch_once(
                         # Known unusable for this claim: no query, no new log.
                         raise cube_permanent
                     if event.collection_id not in sink_cache:
-                        sink_cache[event.collection_id] = (
-                            await cubes.enabled_sinks_for_source(event.collection_id)
+                        sink_cache[event.collection_id] = await cubes.enabled_sinks_for_source(
+                            event.collection_id
                         )
                     sinks = sink_cache[event.collection_id]
                     if sinks:
@@ -468,44 +480,10 @@ async def dispatch_once(
                 # deferred handling). The one log per claim is after the loop.
                 cube_skip_events += 1
                 if _sqlstate(cube_skipped) in LOSSY_SCHEMA_SQLSTATES:
-                    DISPATCH_DROPPED_PARTS.labels(
-                        part="cube_appends", reason="permanent"
-                    ).inc()
-            # Commit point: nothing below can raise. Merge this event's
-            # successfully computed parts into the claim's batches.
-            for pm in staged_process:
-                batch = process_batches.setdefault(
-                    pm.source_id,
-                    {
-                        "source_id": pm.source_id,
-                        "process_id": pm.process_id,
-                        "items": [],
-                    },
-                )
-                # GOES spec §3: the run needs the collection (to look the
-                # document up) and the op (surfaced in the manifest).
-                batch["items"].append(
-                    {
-                        "item_id": pm.item_id,
-                        "collection_id": event.collection_id,
-                        "op": event.op,
-                    }
-                )
-            for m in item_matches:
-                batch = batches.setdefault(
-                    m.association_id,
-                    {"association_id": m.association_id, "items": []},
-                )
-                batch["items"].append(
-                    {
-                        "item_id": m.item_id,
-                        "asset_keys": list(m.asset_keys),
-                        "item_created_at": occurred,
-                    }
-                )
-            matches.extend(item_matches)
-            for key, entry in staged_cube.items():
-                cube_entries.setdefault(key, entry)
+                    DISPATCH_DROPPED_PARTS.labels(part="cube_appends", reason="permanent").inc()
+            # Commit point for the event: nothing below can raise. Its parts
+            # are merged into the claim's batches after the cube step.
+            staged_events.append(_StagedEvent(event, staged_process, item_matches, staged_cube))
         except BAD_DATA_ERRORS:
             # Retrying cannot fix the event's own data: drain it (nothing was
             # merged into the batches) and say so loudly.
@@ -569,23 +547,124 @@ async def dispatch_once(
                 extra=ident,
             )
 
-    # Enqueue-before-drain (both queues): a raise here leaves the whole claim
-    # unprocessed for a redrive — at-least-once, with finalize's ledger claim
-    # and delivery's delivery_log absorbing the duplicates.
-    #
     # Z-3: ledger rows, then one cube_append per sink with a pending row,
     # before the drain (spec §5.2). First among the post-loop writes: both are
-    # idempotent (ON CONFLICT DO NOTHING, queueing_lock), so a raise here has
-    # queued nothing for this claim yet, and the redrive repeats harmlessly.
+    # idempotent (ON CONFLICT DO NOTHING, queueing_lock), so a retry after a
+    # partial success records nothing twice.
+    #
+    # #262: this step is GUARDED. Its failure must never escape (that left the
+    # claim neither drained nor released, so the attempt count never rose and
+    # every collection's deliveries stalled). It is the cube part of the events
+    # that fed a cube, handled like any other cube part failure (#253): a
+    # permanent schema error skips the cube part at once; anything else defers
+    # those events whole under the shared retry cap, and at the cap they
+    # dispatch without their cube appends. Events that fed no cube are
+    # untouched.
+    for staged in staged_events:
+        for key, entry in staged.cube.items():
+            cube_entries.setdefault(key, entry)
     cube_sink_ids: list[str] = []
     if cube_entries and cubes is not None and enqueue_cube_appends is not None:
         entries = list(cube_entries.values())
-        await cubes.record_appends(entries)
-        cube_sink_ids = list(
-            dict.fromkeys(e.cube_sink_id for e in entries if e.status == "pending")
-        )
-        if cube_sink_ids:
-            await enqueue_cube_appends(cube_sink_ids)
+        try:
+            await cubes.record_appends(entries)
+            cube_sink_ids = list(
+                dict.fromkeys(e.cube_sink_id for e in entries if e.status == "pending")
+            )
+            if cube_sink_ids:
+                await enqueue_cube_appends(cube_sink_ids)
+        except Exception as exc:
+            cube_entries = {}
+            cube_sink_ids = []
+            feeders = [st for st in staged_events if st.cube]
+            ident = {
+                "sqlstate": _sqlstate(exc),
+                "affected_events": len(feeders),
+                "event_ids": [st.event.id for st in feeders],
+            }
+            if _is_permanent_schema_error(exc):
+                # Retrying cannot help: skip the cube part, dispatch the rest.
+                for st in feeders:
+                    st.cube = {}
+                    DISPATCH_DROPPED_PARTS.labels(part="cube_appends", reason="permanent").inc()
+                logger.error(
+                    "dispatch: recording cube appends failed permanently; the"
+                    " cube appends of these insert events were skipped and are"
+                    " not captured durably (#252); their other parts dispatched",
+                    exc_info=exc,
+                    extra=ident,
+                )
+            else:
+                final = [
+                    st for st in feeders if st.event.dispatch_attempts >= MAX_VISIBILITY_ATTEMPTS
+                ]
+                retry = [st for st in feeders if st not in final]
+                for st in final:
+                    st.cube = {}
+                    DISPATCH_DROPPED_PARTS.labels(
+                        part="cube_appends", reason="final_handling"
+                    ).inc()
+                if final:
+                    logger.error(
+                        "dispatch: recording cube appends failed at the final"
+                        " handling of these events, draining them; the cube"
+                        " appends are dropped, the other parts still dispatch",
+                        exc_info=exc,
+                        extra={
+                            **ident,
+                            "affected_events": len(final),
+                            "event_ids": [st.event.id for st in final],
+                        },
+                    )
+                if retry:
+                    logger.warning(
+                        "dispatch: recording cube appends failed, deferring these events for retry",
+                        exc_info=exc,
+                        extra={
+                            **ident,
+                            "affected_events": len(retry),
+                            "event_ids": [st.event.id for st in retry],
+                        },
+                    )
+                    retried = {st.event.id for st in retry}
+                    deferred |= retried
+                    staged_events = [st for st in staged_events if st.event.id not in retried]
+    # Merge the surviving events' parts into the claim's batches.
+    for staged in staged_events:
+        event = staged.event
+        occurred = event.occurred_at.isoformat() if event.occurred_at else None
+        for pm in staged.process:
+            batch = process_batches.setdefault(
+                pm.source_id,
+                {
+                    "source_id": pm.source_id,
+                    "process_id": pm.process_id,
+                    "items": [],
+                },
+            )
+            # GOES spec §3: the run needs the collection (to look the
+            # document up) and the op (surfaced in the manifest).
+            batch["items"].append(
+                {
+                    "item_id": pm.item_id,
+                    "collection_id": event.collection_id,
+                    "op": event.op,
+                }
+            )
+        for m in staged.matches:
+            batch = batches.setdefault(
+                m.association_id,
+                {"association_id": m.association_id, "items": []},
+            )
+            batch["items"].append(
+                {
+                    "item_id": m.item_id,
+                    "asset_keys": list(m.asset_keys),
+                    "item_created_at": occurred,
+                }
+            )
+        matches.extend(staged.matches)
+
     if finalizes:
         await enqueue_finalize(finalizes)
     if process_batches and enqueue_process_runs is not None:

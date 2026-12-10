@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { StacCollection } from "@/lib/stac-api/types";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 
 const { mutateMock, getCollectionMock, toastError } = vi.hoisted(() => ({
   mutateMock: vi.fn(),
@@ -29,6 +30,7 @@ vi.mock("@/lib/query/collections", () => ({
 vi.mock("@/lib/stac-api/collections", () => ({
   getCollection: (...a: unknown[]) => getCollectionMock(...a),
 }));
+vi.mock("@/lib/extensions/queries", () => ({ useExtensions: () => ({ data: [] }) }));
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: toastError } }));
 
 import { CollectionFormPage } from "@/components/collections/CollectionForm";
@@ -59,7 +61,11 @@ describe("CollectionForm edit submit (#102)", () => {
   it("re-reads the stored product and PUTs the merge, keeping fields the form doesn't own", async () => {
     const latest = { ...ORIGINAL, "cube:dimensions": { t: { type: "temporal", extent: ["a", "b"] } } };
     getCollectionMock.mockResolvedValue(latest);
-    render(<CollectionFormPage existingCollection={ORIGINAL} />);
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <CollectionFormPage existingCollection={ORIGINAL} />
+      </QueryClientProvider>,
+    );
 
     fireEvent.change(screen.getByLabelText("Title"), { target: { value: "Renamed" } });
     fireEvent.submit(screen.getByLabelText("Title").closest("form")!);
@@ -75,7 +81,11 @@ describe("CollectionForm edit submit (#102)", () => {
 
   it("does not PUT when the re-read fails", async () => {
     getCollectionMock.mockRejectedValue(new Error("502 Bad Gateway"));
-    render(<CollectionFormPage existingCollection={ORIGINAL} />);
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <CollectionFormPage existingCollection={ORIGINAL} />
+      </QueryClientProvider>,
+    );
 
     fireEvent.submit(screen.getByLabelText("Title").closest("form")!);
 

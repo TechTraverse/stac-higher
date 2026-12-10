@@ -1,3 +1,4 @@
+import { startSignIn } from "@/lib/auth/sign-in";
 import { useAuthMe } from "@/lib/query/auth";
 import { Badge, Button } from "@stac-higher/shared";
 import {
@@ -9,11 +10,6 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { FlaskConical, LogIn, LogOut, UserCircle } from "lucide-react";
-
-function signIn() {
-  const returnTo = window.location.pathname + window.location.search;
-  window.location.href = `/api/auth/login?returnTo=${encodeURIComponent(returnTo)}`;
-}
 
 function signOut() {
   window.location.href = "/api/auth/logout";
@@ -33,7 +29,7 @@ export function UserMenu() {
 
   if (!auth.authenticated) {
     return (
-      <Button variant="outline" size="sm" onClick={signIn}>
+      <Button variant="outline" size="sm" onClick={startSignIn}>
         <LogIn className="h-4 w-4 mr-1.5" />
         Sign in
       </Button>

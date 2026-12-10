@@ -4,6 +4,7 @@ import { useItem } from "@/lib/query/items";
 import { AppShell } from "@/components/layout/AppShell";
 import { ItemDetailView } from "@/components/items/ItemDetailView";
 import { ErrorState } from "@stac-higher/shared";
+import { SignInAction } from "@/components/auth/SignInAction";
 import { loginHint } from "@/lib/stac-api/login-required";
 import { Skeleton } from "@stac-higher/shared";
 import { Badge } from "@stac-higher/shared";
@@ -78,6 +79,7 @@ function BrowseItemInner({
         <ErrorState
           message={error instanceof Error ? error.message : "Item not found"}
           hint={loginHint(error)}
+          action={<SignInAction error={error} />}
           onRetry={() => refetch()}
         />
       ) : (

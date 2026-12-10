@@ -1,8 +1,15 @@
+import { formatStacErrorDetail } from "./error-detail";
+
 export interface StacLink {
   href: string;
   rel: string;
   type?: string;
   title?: string;
+  /** STAC API paging links: `POST` links carry the request in `body`. */
+  method?: string;
+  body?: Record<string, unknown>;
+  /** When true, `body` is merged over the original request's body. */
+  merge?: boolean;
 }
 
 export interface StacAsset {
@@ -122,12 +129,18 @@ export interface StacLandingPage {
 }
 
 export class StacApiError extends Error {
+  /**
+   * `detail` is the server's explanation, as sent: a string, a validation
+   * list, other JSON or absent. Its readable form is appended to `message`, so
+   * every toast and error panel that shows `err.message` includes it.
+   */
   constructor(
     message: string,
     public status: number,
-    public detail?: string,
+    public detail?: unknown,
   ) {
-    super(message);
+    const readable = formatStacErrorDetail(detail);
+    super(readable && !message.includes(readable) ? `${message}: ${readable}` : message);
     this.name = "StacApiError";
   }
 }

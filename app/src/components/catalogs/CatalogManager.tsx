@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { useStore } from "@nanostores/react";
 import {
   $catalogs,
@@ -7,11 +8,18 @@ import {
   removeCatalog,
   type StacCatalog,
 } from "@/stores/catalogStore";
-import { isLoginRequired, PROXY_SIGN_IN_MESSAGE } from "@/lib/stac-api/client";
+import {
+  isLoginRequired,
+  isProxyNotRegistered,
+  PROXY_NOT_REGISTERED_MESSAGE,
+  PROXY_SIGN_IN_MESSAGE,
+} from "@/lib/stac-api/client";
+import { toastSignInRequired } from "@/components/auth/signInToast";
 import { browseCollectionsPath } from "@/lib/browse/paths";
 import { AppShell } from "@/components/layout/AppShell";
 import { CatalogForm } from "./CatalogForm";
 import { StacIndexImportDialog } from "./StacIndexImportDialog";
+import { registerCatalogsForProxy } from "./proxyRegistration";
 import { Button } from "@stac-higher/shared";
 import {
   Card,
@@ -61,10 +69,7 @@ function CatalogCard({
       const fetchUrl = catalog.proxy ? "/api/proxy" : testUrl;
       const fetchOptions: RequestInit = catalog.proxy
         ? {
-            headers: {
-              "X-Proxy-Target": testUrl,
-              "X-Proxy-Endpoint": catalog.url,
-            },
+            headers: { "X-Proxy-Target": testUrl },
           }
         : {};
       const res = await fetch(fetchUrl, fetchOptions);
@@ -73,7 +78,10 @@ function CatalogCard({
         toast.success(`Connected to ${catalog.name}`);
       } else if (catalog.proxy && isLoginRequired(res)) {
         setStatus("error");
-        toast.error(PROXY_SIGN_IN_MESSAGE);
+        toastSignInRequired(PROXY_SIGN_IN_MESSAGE);
+      } else if (catalog.proxy && (await isProxyNotRegistered(res))) {
+        setStatus("error");
+        toast.error(PROXY_NOT_REGISTERED_MESSAGE);
       } else {
         setStatus("error");
         toast.error(`Failed: ${res.status} ${res.statusText}`);
@@ -144,6 +152,7 @@ function CatalogCard({
 
 function CatalogManagerInner() {
   const catalogs = useStore($catalogs);
+  const queryClient = useQueryClient();
   const [formOpen, setFormOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
   const [editing, setEditing] = useState<StacCatalog | undefined>();
@@ -152,12 +161,17 @@ function CatalogManagerInner() {
   const handleAdd = (data: { name: string; url: string; proxy: boolean }) => {
     addCatalog({ ...data, isDefault: catalogs.length === 0 });
     toast.success(`Added catalog: ${data.name}`);
+    if (data.proxy) void registerCatalogsForProxy(queryClient, [data]);
   };
 
   const handleEdit = (data: { name: string; url: string; proxy: boolean }) => {
     if (!editing) return;
     updateCatalog(editing.id, data);
     toast.success(`Updated catalog: ${data.name}`);
+    // Every save with the proxy on, not only a change: a catalog saved in the
+    // browser before #265 gets registered by an operator re-saving it. A
+    // catalog that is already registered costs one list read and no toast.
+    if (data.proxy) void registerCatalogsForProxy(queryClient, [data]);
     setEditing(undefined);
   };
 

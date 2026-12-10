@@ -353,24 +353,137 @@ async def test_deterministic_cube_error_defers_then_dispatches_the_rest_on_final
     assert rec.event_id == 1
 
 
-async def test_a_ledger_insert_failure_leaves_the_claim_for_a_redrive():
+def _deliver_to_plain(h, association_id="d2"):
+    """A delivery association on a collection with no cube sink."""
+    h.repo.associations["plain"] = [
+        DeliverAssociation(
+            id=association_id, collection_id="plain", config={"path_template": "{filename}"}
+        )
+    ]
+
+
+def _delivered_items(h):
+    return sorted(i["item_id"] for call in h.deliveries for b in call for i in b["items"])
+
+
+def _sqlstate_error(cls_name, message="boom"):
+    import psycopg.errors as pe
+
+    return getattr(pe, cls_name)(message)
+
+
+async def test_a_permanent_append_recording_error_does_not_stall_the_batch(caplog):
+    """#262: record_appends failing for good (permission denied on the ledger)
+    must not escape. It follows the #253 rule for cube lookups: the cube part
+    is skipped at once, every event's other parts dispatch and the batch is
+    marked done. Logged once per batch with data in extra, counted per event."""
+    child = _dropped_cube_counter()
+    before = child._value.get()
     h = Harness()
-    h.cubes.record_error_exc = RuntimeError("db down")
+    h.cubes.record_error_exc = _sqlstate_error("InsufficientPrivilege")
+    h.deliver_to("d1")
+    _deliver_to_plain(h)
+    h.add(_event(1, "a"), _item("a"))
+    h.add(_event(2, "b"), _item("b"))
+    h.add(_event(3, "x", collection="plain"), _item("x", collection="plain"))
+    with caplog.at_level("WARNING"):
+        result = await h.dispatch()
+    assert _delivered_items(h) == ["a", "b", "x"]
+    assert h.repo.processed == [1, 2, 3]
+    assert h.repo.released == []
+    assert h.cubes.ledger == {} and h.cube_jobs() == []
+    assert (result.cube_rows, result.cube_sinks) == (0, 0)
+    recs = [r for r in caplog.records if "cube append" in r.getMessage()]
+    assert [r.levelname for r in recs] == ["ERROR"]
+    assert recs[0].sqlstate == "42501" and recs[0].affected_events == 2
+    assert recs[0].exc_info is not None
+    assert child._value.get() - before == 2
+
+
+async def test_a_temporary_append_recording_error_defers_only_the_cube_events():
+    """A temporary failure defers the events that fed the cube (whole, so
+    their deliveries are not sent twice). Events of other collections are
+    unaffected and drain. The retry records and delivers exactly once."""
+    h = Harness()
+    h.cubes.record_error_exc = RuntimeError("pool timeout")
+    h.deliver_to("d1")
+    _deliver_to_plain(h)
+    h.add(_event(1, "a"), _item("a"))
+    h.add(_event(2, "x", collection="plain"), _item("x", collection="plain"))
+    await h.dispatch()
+    assert _delivered_items(h) == ["x"]
+    assert h.repo.processed == [2]
+    assert h.repo.released == [([1], 15)]
+    assert h.cubes.ledger == {} and h.cube_jobs() == []
+    h.cubes.record_error_exc = None
+    h.repo.make_due([1])
+    await h.dispatch()
+    assert _delivered_items(h) == ["a", "x"]
+    assert [r.item_id for r in h.cubes.rows("s1")] == ["a"]
+    assert h.cube_jobs() == ["s1"]
+    assert h.repo.processed == [2, 1]
+
+
+async def test_a_persistent_append_recording_error_gives_up_at_the_cap(caplog):
+    """Same cap as every other unexpected error (#253): 5 retries, then the
+    final handling dispatches the rest, drops the cube part and says so."""
+    from pipeline.dispatcher.loop import MAX_VISIBILITY_ATTEMPTS
+    from pipeline.metrics import DISPATCH_DROPPED_PARTS
+
+    child = DISPATCH_DROPPED_PARTS.labels(part="cube_appends", reason="final_handling")
+    before = child._value.get()
+    h = Harness()
+    h.cubes.record_error_exc = RuntimeError("pool timeout")
     h.deliver_to("d1")
     h.add(_event(1, "a"), _item("a"))
-    with pytest.raises(RuntimeError):
-        await h.dispatch()
-    assert h.repo.processed == []
-    # Decision 6: the cube step runs first. The association matches, so an
-    # empty list here means nothing else was queued yet.
-    assert h.deliveries == []
-    assert h.cube_jobs() == []
-    # The redrive (the next wake) delivers once the insert works.
-    h.cubes.record_error_exc = None
-    h.repo.claimed.clear()
     await h.dispatch()
-    assert [b["association_id"] for b in h.deliveries[0]] == ["d1"]
-    assert h.cube_jobs() == ["s1"]
+    for _ in range(MAX_VISIBILITY_ATTEMPTS - 1):
+        h.repo.make_due([1])
+        await h.dispatch()
+        assert h.deliveries == [] and h.repo.processed == []
+    h.repo.make_due([1])
+    with caplog.at_level("ERROR"):
+        await h.dispatch()
+    assert _delivered_items(h) == ["a"] and len(h.deliveries) == 1
+    assert h.repo.processed == [1]
+    assert h.cubes.ledger == {}
+    rec = next(r for r in caplog.records if r.levelname == "ERROR")
+    assert rec.event_ids == [1] and rec.affected_events == 1
+    assert rec.exc_info is not None
+    assert child._value.get() - before == 1
+
+
+async def test_a_failed_sink_wake_after_the_ledger_write_retries_idempotently():
+    """The wake (enqueue) failing is the same cube step: defer, then the redrive
+    re-offers the rows (ON CONFLICT DO NOTHING) and wakes the sink."""
+    h = Harness()
+    h.deliver_to("d1")
+    h.add(_event(1, "a"), _item("a"))
+    real = cube_append_enqueuer(h.queue)
+    calls = []
+
+    async def flaky(ids):
+        calls.append(ids)
+        if len(calls) == 1:
+            raise RuntimeError("queue down")
+        await real(ids)
+
+    async def run():
+        return await dispatch_once(
+            h.repo,
+            h._deliver,
+            enqueue_finalize=_noop,
+            mark_delete_gc=_noop,
+            cube_repo=h.cubes,
+            enqueue_cube_appends=flaky,
+        )
+
+    await run()
+    assert h.deliveries == [] and h.repo.released == [([1], 15)]
+    h.repo.make_due([1])
+    await run()
+    assert [r.item_id for r in h.cubes.rows("s1")] == ["a"]  # one row, not two
+    assert _delivered_items(h) == ["a"] and h.cube_jobs() == ["s1"]
     assert h.repo.processed == [1]
 
 
