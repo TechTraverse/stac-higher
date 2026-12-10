@@ -212,6 +212,13 @@ describe("runMigrations and the outbox trigger", () => {
     await runMigrations();
     expect(db.executed).toEqual([]);
 
+    // A skip touched nothing on the items table, so it does not grow the
+    // backoff: the next retry comes after the same wait as before.
+    db.executed = [];
+    vi.advanceTimersByTime(OUTBOX_TRIGGER_RETRY_MS);
+    await runMigrations();
+    expect(db.executed.some((s) => s.startsWith("SELECT pg_try_advisory_xact_lock"))).toBe(true);
+
     // Lock free on the next retry (the other pod created the trigger, or not):
     // runs the reconcile and latches once it succeeds.
     db.tryLockAcquired = true;
@@ -224,6 +231,38 @@ describe("runMigrations and the outbox trigger", () => {
     vi.advanceTimersByTime(60 * OUTBOX_TRIGGER_RETRY_MS);
     await runMigrations();
     expect(db.executed).toEqual([]);
+  });
+
+  it("a retry that fails for another reason does not fail the caller, and backs off (#287)", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const { runMigrations, OUTBOX_TRIGGER_RETRY_MS, RECONCILE_OUTBOX_TRIGGER_SQL } =
+      await freshModule();
+    db.reconcileError = lockTimeout();
+    await runMigrations(); // migrations committed; trigger skipped: attempt 1
+
+    // The retry hits a non-lock error. This process's migrations are already
+    // applied, so the request that happened to trigger the retry still succeeds.
+    db.reconcileError = Object.assign(new Error("connection terminated unexpectedly"), {
+      code: "57P01",
+    });
+    vi.advanceTimersByTime(OUTBOX_TRIGGER_RETRY_MS);
+    await expect(runMigrations()).resolves.toBeUndefined();
+    expect(db.executed).toContain("ROLLBACK");
+    expect(warn).toHaveBeenLastCalledWith(
+      expect.stringContaining("connection terminated unexpectedly"),
+    );
+
+    // It counts as a failed attempt: the next retry waits the doubled backoff.
+    db.reconcileError = null;
+    db.executed = [];
+    vi.advanceTimersByTime(2 * OUTBOX_TRIGGER_RETRY_MS - 1);
+    await runMigrations();
+    expect(db.executed).toEqual([]);
+    vi.advanceTimersByTime(1);
+    await runMigrations();
+    expect(db.executed).toContain(RECONCILE_OUTBOX_TRIGGER_SQL);
+    expect(db.executed.at(-1)).toBe("COMMIT");
   });
 
   it("any other error still fails the whole run", async () => {

@@ -144,8 +144,7 @@ function logConnectionError(err: unknown): void {
  *    transaction would otherwise emit with nobody listening.
  * An idle connection's error reaches both, so the per-connection listener
  * logs only while the connection is checked out, tracked from the pool's
- * `acquire` and `release` events (#287). The pool listener logs the rest,
- * including errors from a connection still being set up, before `connect`.
+ * `acquire` and `release` events (#287); the pool listener logs the rest.
  * Logging is all either listener does: pg-pool discards the broken connection
  * itself, and a query in flight still rejects to its caller.
  */

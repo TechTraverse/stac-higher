@@ -1868,7 +1868,7 @@ export const OUTBOX_TRIGGER_RETRY_MS = 60_000;
 /** The longest wait between retries (before jitter is clamped to it). */
 export const OUTBOX_TRIGGER_RETRY_MAX_MS = 600_000;
 
-/** The wait after `attempt` (1-based) consecutive skipped trigger attempts:
+/** The wait after `attempt` (1-based) consecutive failed trigger attempts:
  * exponential from OUTBOX_TRIGGER_RETRY_MS, capped at
  * OUTBOX_TRIGGER_RETRY_MAX_MS, times a random factor in [0.75, 1.25) so pods
  * that failed together (one lock holder, a bulk load) drift apart instead of
@@ -1927,8 +1927,9 @@ let migrated = false;
 // lock: until then, calls return at once; after it, the next call runs again
 // (applying nothing, re-trying the trigger).
 let triggerRetryAt = 0;
-// Consecutive retries that did not create the trigger; > 0 also means this
-// process's migrations have already committed (#287).
+// Consecutive attempts that failed to create the trigger (lock timeout or a
+// retry's error; not a skip for a busy lock); > 0 also means this process's
+// migrations have already committed (#287).
 let triggerAttempts = 0;
 // The run in progress, shared by every caller that arrives while it runs: a
 // cold pod's concurrent first requests would otherwise each start their own
@@ -1978,8 +1979,12 @@ async function migrateOnce(): Promise<void> {
     )
   `);
 
+  // A retry after the trigger was skipped (#287): this process's migrations
+  // already committed, so the request that set it off needs nothing from it.
+  const retrying = triggerAttempts > 0;
   const client = await getClient();
-  let triggerReady = true;
+  // "skipped": another pod held the lock, so no CREATE TRIGGER was attempted.
+  let outcome: "ready" | "failed" | "skipped" = "ready";
   try {
     await client.query("BEGIN");
     // The pool's DATABASE_STATEMENT_TIMEOUT_MS (#219) is for request queries.
@@ -1991,7 +1996,7 @@ async function migrateOnce(): Promise<void> {
     // `SET LOCAL lock_timeout` (029). Issued BEFORE the advisory lock.
     await client.query("SET LOCAL statement_timeout = 0");
     let locked = true;
-    if (triggerAttempts > 0) {
+    if (retrying) {
       // A trigger retry (#287): this process's migrations already committed,
       // so there is nothing to wait for. If another pod holds the lock it is
       // migrating or making the same attempt; queueing behind it would only
@@ -2007,25 +2012,33 @@ async function migrateOnce(): Promise<void> {
     }
 
     if (locked) {
-      triggerReady = await applyMigrationsAndReconcile(client);
+      outcome = (await applyMigrationsAndReconcile(client)) ? "ready" : "failed";
       await client.query("COMMIT");
     } else {
-      triggerReady = false;
+      outcome = "skipped";
       await client.query("ROLLBACK");
     }
   } catch (err) {
     await client.query("ROLLBACK").catch(() => {});
-    throw err;
+    // A first run's error fails its callers, and the next call runs again at
+    // once. A retry's error (connection dropped, COMMIT failed) is logged and
+    // backed off like a lock timeout: it must not fail an unrelated request,
+    // nor send every following request straight into another attempt.
+    if (!retrying) throw err;
+    const msg = err instanceof Error ? err.message : String(err);
+    console.warn(`[migrate] retrying item_events_capture_trg failed: ${msg}`);
+    outcome = "failed";
   } finally {
     client.release();
   }
 
-  if (triggerReady) {
+  if (outcome === "ready") {
     migrated = true;
-  } else {
-    triggerAttempts += 1;
-    triggerRetryAt = Date.now() + outboxTriggerRetryDelay(triggerAttempts);
+    return;
   }
+  // A skip leaves the backoff where it was: it put nothing on the items table.
+  if (outcome === "failed") triggerAttempts += 1;
+  triggerRetryAt = Date.now() + outboxTriggerRetryDelay(triggerAttempts);
 }
 
 /** The body of a run, inside its transaction and under the advisory lock.
