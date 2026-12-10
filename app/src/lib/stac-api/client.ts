@@ -119,12 +119,21 @@ export async function stacFetch<T>(
     if (fetchUrl === "/api/proxy" && isLoginRequired(response)) {
       throw createLoginRequiredError();
     }
-    let detail: string | undefined;
-    try {
-      const errorBody = await response.json();
-      detail = errorBody.detail ?? errorBody.message ?? JSON.stringify(errorBody);
-    } catch {
-      detail = await response.text().catch(() => undefined);
+    // Read the body once as text, then try JSON: json() would consume the
+    // stream and lose a non-JSON body. `detail` stays as sent (string, list,
+    // object); StacApiError formats it into the message.
+    let detail: unknown;
+    const raw = await response.text().catch(() => undefined);
+    if (raw) {
+      try {
+        const errorBody = JSON.parse(raw);
+        detail =
+          errorBody?.detail ?? errorBody?.message ?? JSON.stringify(errorBody);
+      } catch {
+        // A gateway's HTML error page is not an explanation; keep it out of
+        // the message.
+        if (!/^\s*</.test(raw)) detail = raw;
+      }
     }
     throw new StacApiError(
       `STAC API error: ${response.status} ${response.statusText}`,
