@@ -192,7 +192,8 @@ interface CollectionFormInnerProps {
  */
 const noun = { singular: "product", plural: "Products" };
 
-function CollectionFormInner({ existingCollection: shownCollection }: CollectionFormInnerProps) {
+/** The form without the shell: an edit page mounts it inside its own. */
+export function CollectionFormInner({ existingCollection: shownCollection }: CollectionFormInnerProps) {
   // What the login proxy added on read is not the collection's (#259).
   const existingCollection = useMemo(
     () => (shownCollection ? stripProxyDecoration(shownCollection) : undefined),
