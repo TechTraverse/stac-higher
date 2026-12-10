@@ -36,10 +36,11 @@ export function mergeCollectionEdit({
   const base = loaded as unknown as Record<string, unknown>;
 
   for (const key of Object.keys(mine)) {
-    if (key === "extent" || key === "assets" || key === "stac_extensions") continue;
+    if (key === "extent" || key === "assets" || key === "stac_extensions" || key === "summaries") continue;
     if (!sameJson(mine[key], base[key])) setOrDelete(out, key, mine[key]);
   }
 
+  setOrDelete(out, "summaries", mergeSummaries(loaded.summaries, edited.summaries, latest.summaries));
   out.extent = mergeExtent(loaded.extent, edited.extent, latest.extent);
   setOrDelete(out, "assets", mergeAssets(loaded.assets, edited.assets, latest.assets));
   setOrDelete(
@@ -48,6 +49,25 @@ export function mergeCollectionEdit({
     mergeExtensions(loaded.stac_extensions, edited.stac_extensions, latest.stac_extensions),
   );
   return out as unknown as StacCollection;
+}
+
+/**
+ * Per summary key (#258): the form only builds the summaries an extension
+ * panel owns, so a key it never showed (`platform`, another extension's
+ * fields) must stay as stored when a panel field is edited. A changed key
+ * takes the form's value, a key the user removed is removed.
+ */
+function mergeSummaries(
+  loaded: StacCollection["summaries"],
+  edited: StacCollection["summaries"],
+  latest: StacCollection["summaries"],
+): StacCollection["summaries"] {
+  if (sameJson(edited, loaded)) return latest;
+  const out: Record<string, unknown> = { ...latest };
+  for (const key of new Set([...Object.keys(loaded ?? {}), ...Object.keys(edited ?? {})])) {
+    if (!sameJson(edited?.[key], loaded?.[key])) setOrDelete(out, key, edited?.[key]);
+  }
+  return Object.keys(out).length ? out : undefined;
 }
 
 function mergeExtent(

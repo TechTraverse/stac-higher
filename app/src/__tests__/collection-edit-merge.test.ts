@@ -222,3 +222,54 @@ describe("mergeCollectionEdit", () => {
     expect("title" in saved).toBe(false);
   });
 });
+
+describe("mergeCollectionEdit — summaries per key (#258)", () => {
+  const col = (summaries?: Record<string, unknown>) =>
+    ({
+      type: "Collection",
+      stac_version: "1.0.0",
+      id: "c",
+      description: "d",
+      license: "x",
+      extent: { spatial: { bbox: [[0, 0, 1, 1]] }, temporal: { interval: [[null, null]] } },
+      links: [],
+      ...(summaries ? { summaries } : {}),
+    }) as unknown as StacCollection;
+  const stored = {
+    "eo:cloud_cover": { minimum: 0, maximum: 50 },
+    "eo:bands": [{ name: "B1" }],
+    platform: ["a"],
+  };
+
+  it("keeps summaries the form never built when one is edited", () => {
+    const saved = mergeCollectionEdit({
+      loaded: col({ "eo:bands": stored["eo:bands"] }),
+      edited: col({ "eo:bands": [{ name: "B2" }] }),
+      latest: col(stored),
+    });
+    expect(saved.summaries).toEqual({ ...stored, "eo:bands": [{ name: "B2" }] });
+  });
+
+  it("removes a key the user cleared and leaves the others", () => {
+    const saved = mergeCollectionEdit({
+      loaded: col(stored),
+      edited: col({ platform: ["a"] }),
+      latest: col(stored),
+    });
+    expect(saved.summaries).toEqual({ platform: ["a"] });
+  });
+
+  it("an untouched form keeps the latest summaries, even ones the form lacks", () => {
+    const saved = mergeCollectionEdit({ loaded: col(), edited: col(), latest: col(stored) });
+    expect(saved.summaries).toEqual(stored);
+  });
+
+  it("drops summaries when every key is removed", () => {
+    const saved = mergeCollectionEdit({
+      loaded: col({ platform: ["a"] }),
+      edited: col(),
+      latest: col({ platform: ["a"] }),
+    });
+    expect("summaries" in saved).toBe(false);
+  });
+});
