@@ -505,3 +505,113 @@ describe("proxy API route: registered-catalog gate (#265)", () => {
     expect(res.headers.get("X-Proxy-Login-Required")).toBe("1");
   });
 });
+
+// #267. Every proxied request is the same URL (/api/proxy) with the catalog in
+// the X-Proxy-Target request header, and the answer depends on the caller's
+// session. HTTP caches key on the URL, so a stored response could be reused for
+// another catalog, or shown after sign-out instead of the 401. `no-store`
+// (RFC 9111 5.2.2.5) forbids storing the response at all, so there is nothing to
+// reuse: no dependency on Vary handling and no stale-while-fresh window. It must
+// be the only cache directive, and no validators (etag / last-modified) may be
+// passed through, since revalidation is not forwarded upstream.
+describe("proxy API route: never cacheable (#267)", () => {
+  const go = (
+    target: string,
+    opts: { method?: string; body?: string } = {},
+    auth: unknown = SIGNED_IN,
+  ) =>
+    ALL(makeContext(makeRequest({ "X-Proxy-Target": target }, opts), auth));
+
+  function expectUncacheable(res: Response) {
+    expect(res.headers.get("Cache-Control")).toBe("no-store");
+    expect(res.headers.has("ETag")).toBe(false);
+    expect(res.headers.has("Last-Modified")).toBe(false);
+    expect(res.headers.has("Expires")).toBe(false);
+  }
+
+  it("overrides an upstream public, max-age cache policy and drops its validators", async () => {
+    mockFetch.mockResolvedValue(
+      new Response("{}", {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json",
+          "Cache-Control": "public, max-age=3600",
+          ETag: '"abc"',
+          "Last-Modified": "Wed, 01 Jan 2025 00:00:00 GMT",
+        },
+      }),
+    );
+    const res = await go("http://example.com/collections");
+    expect(res.status).toBe(200);
+    expect(res.headers.get("Content-Type")).toBe("application/json");
+    expectUncacheable(res);
+  });
+
+  it("marks an upstream error uncacheable", async () => {
+    mockFetch.mockResolvedValue(
+      new Response("{}", {
+        status: 500,
+        headers: { "Cache-Control": "max-age=600", ETag: '"e"' },
+      }),
+    );
+    const res = await go("http://example.com/collections");
+    expect(res.status).toBe(500);
+    expectUncacheable(res);
+  });
+
+  it("marks a POST response uncacheable", async () => {
+    mockFetch.mockResolvedValue(
+      new Response("{}", { status: 200, headers: { "Cache-Control": "max-age=60" } }),
+    );
+    const res = await go("http://example.com/search", { method: "POST", body: "{}" });
+    expectUncacheable(res);
+  });
+
+  it("marks a refused redirect uncacheable", async () => {
+    vi.stubEnv("SAFE_FETCH_ALLOW_HOSTS", "example.com,other.example");
+    mockFetch.mockResolvedValue(
+      new Response(null, { status: 302, headers: { location: "http://other.example/x" } }),
+    );
+    const res = await go("http://example.com/collections");
+    expect(res.status).toBe(403);
+    expectUncacheable(res);
+  });
+
+  it("marks an upstream failure (502) uncacheable", async () => {
+    mockFetch.mockRejectedValue(new Error("boom"));
+    const res = await go("http://example.com/collections");
+    expect(res.status).toBe(502);
+    expectUncacheable(res);
+  });
+
+  it("marks the route's own refusals uncacheable", async () => {
+    const anonymous = await go("http://example.com/c", {}, ANONYMOUS);
+    expect(anonymous.status).toBe(401);
+    expectUncacheable(anonymous);
+
+    const missing = await ALL(makeContext(makeRequest({})));
+    expect(missing.status).toBe(400);
+    expectUncacheable(missing);
+
+    const invalid = await go("not a url");
+    expect(invalid.status).toBe(400);
+    expectUncacheable(invalid);
+
+    const unregistered = await go("http://unregistered.example/c");
+    expect(unregistered.status).toBe(403);
+    expectUncacheable(unregistered);
+
+    registry.fail = true;
+    const broken = await go("http://example.com/c");
+    expect(broken.status).toBe(500);
+    expectUncacheable(broken);
+
+    const crossSite = await ALL(
+      makeContext(
+        makeRequest({ "X-Proxy-Target": "http://example.com/c", "Sec-Fetch-Site": "cross-site" }),
+      ),
+    );
+    expect(crossSite.status).toBe(403);
+    expectUncacheable(crossSite);
+  });
+});
