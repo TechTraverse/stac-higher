@@ -1,6 +1,6 @@
 # ADR 0002 — stac-auth-proxy enforcement scope for Phase 1
 
-Status: accepted (Phase 1); amended 2026-12-03 by #266 and 2026-12-10 by PR-215 (see end) · Date: 2026-07-14
+Status: accepted (Phase 1); amended 2026-12-03 by #266 and 2026-12-10 by #314 (see end) · Date: 2026-07-14
 
 ## Context
 

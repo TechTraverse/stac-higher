@@ -5,7 +5,7 @@
   overlay, integration legs; proposed 2026-08-29 by the Phase 7 design spec
   `docs/superpowers/specs/2026-08-29-phase7-push-ingest-design.md` §5.
   The one-line live confirm on the pinned images remains P7-Z's;
-  amended 2026-12-10 by PR-215: direct collection writes are refused, see
+  amended 2026-12-10 by #314: direct collection writes are refused, see
   the end)
 - **Owners:** proxy policy (`services/proxy-policy/`, new) + auth-enforced
   overlay (`infra/compose.auth-enforced.yml`) + BFF route (app)
