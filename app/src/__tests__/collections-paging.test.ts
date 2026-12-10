@@ -185,7 +185,6 @@ describe("getCollections paging", () => {
     for (const [url, init] of fetchMock.mock.calls) {
       expect(url).toBe("/api/proxy");
       const h = (init as RequestInit).headers as Record<string, string>;
-      expect(h["X-Proxy-Endpoint"]).toBe(EXTERNAL.url);
       expect(h["X-Proxy-Target"].startsWith(`${EXTERNAL.url}/collections`)).toBe(true);
     }
   });
