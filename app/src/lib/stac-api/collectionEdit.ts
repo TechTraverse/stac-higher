@@ -1,3 +1,4 @@
+import { stripProxyDecoration } from "./proxyDecoration";
 import type { StacAsset, StacCollection } from "./types";
 
 /**
@@ -22,15 +23,14 @@ export const PIPELINE_ASSET_MARKER = "stac_higher:cube_sink_id";
  * per part (spatial, temporal), `assets` per asset key, and `stac_extensions`
  * keeps any URL another writer added since the form opened.
  */
-export function mergeCollectionEdit({
-  loaded,
-  edited,
-  latest,
-}: {
+export function mergeCollectionEdit(args: {
   loaded: StacCollection;
   edited: StacCollection;
   latest: StacCollection;
 }): StacCollection {
+  // The re-read came through the login proxy, which decorates it (#259).
+  const { loaded, edited } = args;
+  const latest = stripProxyDecoration(args.latest);
   const out: Record<string, unknown> = { ...latest };
   const mine = edited as unknown as Record<string, unknown>;
   const base = loaded as unknown as Record<string, unknown>;
