@@ -29,6 +29,11 @@ ADR 0004 targets a ~10s test-connection turnaround, but Procrastinate's periodic
 Form resolvers use an `as any` cast due to a Zod v4 / `@hookform/resolvers` type-inference mismatch. Known pattern, not a bug — don't "fix."
 - Tracked in: the `project-conventions` skill (forms).
 
+### I-201 · A collection edit can overwrite a publish that lands between its re-read and its `PUT` 🟡
+Saving **Edit product** re-reads the stored collection and three-way merges the user's changes into it (#102, #124), then sends a full-document `PUT`. A pipeline publish (the cube sink's collection writer, Z-5) that lands in the milliseconds between the re-read and the `PUT` is overwritten: `assets.cube`, `extent.temporal` and `cube:dimensions` go back one publish. Closing the window needs a conditional write (ETag / `If-Match`) through the BFF, and stac-fastapi-pgstac offers neither on collections today. Accepted, not scoped: the window is milliseconds and needs a user save to coincide with a publish, and the damage is a one-publish rollback that repairs itself.
+- Mitigated by: the next commit's publish, and the hourly maintenance republish (Z-6), which always rewrite the pipeline-owned keys of an enabled cube sink's collection.
+- Tracked in: `app/src/lib/stac-api/collectionEdit.ts` (`mergeCollectionEdit`); `CollectionForm.tsx` (`onSubmit`).
+
 ---
 
 ## Test & infra gaps
