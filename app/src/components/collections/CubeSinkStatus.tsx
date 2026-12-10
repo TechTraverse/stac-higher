@@ -15,7 +15,8 @@ import {
   cubeSinkHealth,
 } from "@/lib/cubes/status";
 import type { CubeSinkView } from "@/lib/cubes/queries";
-import { formatBytes, timeAgo } from "@/components/monitoring/shared";
+import { formatBytes } from "@/components/monitoring/shared";
+import { TimeAgo } from "@/components/shared/TimeAgo";
 
 const HEALTH_REASON_LABEL: Record<string, string> = {
   ...CUBE_MAINTENANCE_ATTENTION_LABEL,
@@ -98,7 +99,7 @@ export function CubeSinkStatus({ view }: { view: CubeSinkView }) {
         {sink.last_snapshot_id ? (
           <>
             <code>{sink.last_snapshot_id.slice(0, 12)}</code>,{" "}
-            {timeAgo(sink.last_appended_at)}
+            <TimeAgo value={sink.last_appended_at} />
           </>
         ) : (
           <span className="text-muted-foreground">none yet</span>
@@ -108,7 +109,7 @@ export function CubeSinkStatus({ view }: { view: CubeSinkView }) {
       {m && (
         <p data-testid="cube-sink-maintenance">
           Last maintenance: {lookup(CUBE_MAINTENANCE_STATUS_LABEL, m.status)},{" "}
-          {timeAgo(m.finished_at ?? m.started_at)}
+          <TimeAgo value={m.finished_at ?? m.started_at} />
           {m.publish_outcome
             ? `, ${lookup(CUBE_PUBLISH_OUTCOME_LABEL, m.publish_outcome)}`
             : ""}
@@ -135,7 +136,7 @@ export function CubeSinkStatus({ view }: { view: CubeSinkView }) {
                   <span className="text-muted-foreground">{reason}</span>
                 )}
                 <span className="text-muted-foreground">
-                  {timeAgo(r.updated_at)}
+                  <TimeAgo value={r.updated_at} />
                 </span>
               </li>
             );

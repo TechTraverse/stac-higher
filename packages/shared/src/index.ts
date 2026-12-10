@@ -72,6 +72,14 @@ export type {
 export { ErrorBoundary } from "@shared/components/shared/ErrorBoundary";
 export { ErrorState } from "@shared/components/shared/ErrorState";
 export { JsonViewer } from "@shared/components/shared/JsonViewer";
+export { Timestamp } from "@shared/components/shared/Timestamp";
+export {
+  formatUtc,
+  formatLocalTime,
+  exactTimeTitle,
+  parseInstant,
+  type TimePrecision,
+} from "@shared/lib/time-display";
 export {
   LineageStrip,
   healthDotClass,

@@ -4,6 +4,8 @@
  * coordinate and animates; this follows the cursor and must never intercept
  * the mouse events the map is listening for.
  */
+import { Timestamp } from "@stac-higher/shared";
+
 interface MapTooltipProps {
   id: string;
   datetime: string;
@@ -20,7 +22,11 @@ export function MapTooltip({ id, datetime, x, y }: MapTooltipProps) {
       style={{ left: x + 12, top: y + 12 }}
     >
       <div className="tech truncate font-medium">{id}</div>
-      {datetime && <div className="text-muted-foreground">{datetime}</div>}
+      {datetime && (
+        <div className="text-muted-foreground">
+          <Timestamp value={datetime} />
+        </div>
+      )}
     </div>
   );
 }
