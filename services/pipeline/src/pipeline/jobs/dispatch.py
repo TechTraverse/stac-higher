@@ -21,7 +21,8 @@ clients are not concurrency-safe — those run serial regardless of the cap).
 ``delivery_retry_sweep`` first recovers rows stranded in
 ``pending``/``delivering`` past the stall window, then re-drives ``failed``
 rows whose ``next_attempt_at`` has passed; ``deliver_item`` dead-letters at
-``retry.max_attempts``.
+``retry.max_attempts``. An item that is gone (or has no matching files) settles
+as ``failed`` with a ``skipped: ...`` error and no retry (#225).
 """
 
 from __future__ import annotations
@@ -68,6 +69,12 @@ DELIVER_RETRY = RetrySpec(max_attempts=4, wait_seconds=60)
 #: the same reason the app's BFF item delete writes; the open-key unique index
 #: makes the two idempotent against each other).
 REASON_ITEM_DELETE = "item_delete"
+#: ``delivery_log.error`` prefixes for a delivery settled without an attempt at
+#: the destination (#225). The row ends ``failed`` with no ``next_attempt_at``:
+#: neither sweep re-drives it, no ``delivery_dead`` alert counts it, and a new
+#: event for the item still restarts it (``upsert_pending``).
+SKIP_ITEM_GONE = "skipped: item_not_found"
+SKIP_NO_FILES = "skipped: no_matching_files"
 
 
 def _entry_asset_keys(
@@ -238,14 +245,52 @@ def register(queue: QueueBackend, settings: Settings) -> None:
             (target.connection.config or {}).get("endpoint"),
             settings.staging_s3_endpoint,
         )
+        pre_by_item = {record.item_id: record for record in pre}
+
+        async def _settle_skipped(entry: dict[str, Any], reason: str, detail: str) -> None:
+            """Nothing to deliver for this item: take the pre-recorded row to a
+            final state after this one attempt, instead of leaving it
+            ``pending`` for the stall sweep to recycle forever (#225). Only a
+            row still ``pending`` is touched — a settled row is history, and a
+            ``delivering`` one belongs to another worker."""
+            record = pre_by_item.get(entry["item_id"])
+            if record is None:
+                return
+            current = await repo.get_row(target.id, entry["item_id"])
+            if current is None or current.status != "pending":
+                return
+            attempts = await repo.mark_delivering(record.id)
+            await repo.mark_failed(
+                record.id,
+                f"{reason}; {detail}",
+                delivered_assets=current.delivered_assets,
+                next_attempt_at=None,
+                dead=False,
+            )
+            logger.info(
+                "delivery skipped; nothing to deliver",
+                extra={
+                    "association_id": target.id,
+                    "item_id": entry["item_id"],
+                    "skip_reason": reason,
+                    "attempts": attempts,
+                },
+            )
+
         async def _deliver_entry(entry: dict[str, Any]) -> None:
             item = await repo.get_item(target.collection_id, entry["item_id"])
             if item is None:
+                await _settle_skipped(
+                    entry, SKIP_ITEM_GONE, "the item no longer exists in the catalog"
+                )
                 return
             asset_keys = _entry_asset_keys(
                 entry.get("asset_keys"), item, config.asset_keys
             )
             if not asset_keys:
+                await _settle_skipped(
+                    entry, SKIP_NO_FILES, "the item has no assets matching this delivery"
+                )
                 return
             await deliver_item(
                 repo,

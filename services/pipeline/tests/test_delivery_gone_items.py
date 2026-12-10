@@ -17,10 +17,12 @@ from pipeline.config import Settings
 from pipeline.connections.repo import ConnectionRow
 from pipeline.delivery.repo import DeliverTarget
 from pipeline.jobs import dispatch
-from pipeline.jobs.dispatch import JOB_DELIVER, JOB_RETRY_SWEEP
-
-SKIP_ITEM_GONE = "skipped: item_not_found"
-SKIP_NO_FILES = "skipped: no_matching_files"
+from pipeline.jobs.dispatch import (
+    JOB_DELIVER,
+    JOB_RETRY_SWEEP,
+    SKIP_ITEM_GONE,
+    SKIP_NO_FILES,
+)
 from pipeline.queue.memory import InMemoryQueue
 
 pytestmark = pytest.mark.asyncio
