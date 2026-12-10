@@ -272,9 +272,11 @@ function CollectionFormInner({ existingCollection }: CollectionFormInnerProps) {
   );
 
   const watchAll = watch();
+  // Same filter as the submit, so the preview shows no stray panel fields.
   const previewCollection = formToStacCollection(
     watchAll,
     existingCollection?.stac_version,
+    summaryOpts(),
   );
 
   const onSubmit = async (data: CollectionFormData) => {
