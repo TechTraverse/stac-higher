@@ -165,12 +165,12 @@ function CatalogManagerInner() {
 
   const handleEdit = (data: { name: string; url: string; proxy: boolean }) => {
     if (!editing) return;
-    const wasProxied = editing.proxy && editing.url === data.url;
     updateCatalog(editing.id, data);
     toast.success(`Updated catalog: ${data.name}`);
-    if (data.proxy && !wasProxied) {
-      void registerCatalogsForProxy(queryClient, [data]);
-    }
+    // Every save with the proxy on, not only a change: a catalog saved in the
+    // browser before #265 gets registered by an operator re-saving it. A
+    // catalog that is already registered costs one list read and no toast.
+    if (data.proxy) void registerCatalogsForProxy(queryClient, [data]);
     setEditing(undefined);
   };
 

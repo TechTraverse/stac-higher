@@ -878,12 +878,12 @@ STAC Index list (GET, exact URL). The target is compared as a parsed URL
 (scheme, host, effective port, path at a segment boundary; userinfo and dot
 segments refused) and the parsed href is fetched; `X-Proxy-Endpoint` is no
 longer read. Residual risk, accepted for now:
-- **Redirects:** `safeFetch` follows up to 5 redirects and re-checks only that
-  each hop is a public host, so a registered catalog that redirects to another
-  public host is followed there (only a safelist of headers crosses an origin
-  change; no credential is forwarded). The registrant is trusted to register
-  catalogs they trust; pinning redirects to the registered origin would need a
-  `safeFetch` option and is not done.
+- **Redirects:** every redirect hop must also be inside a registered catalog
+  (`safeFetch`'s opt-in `allowRedirect`, used only by `/api/proxy`), so a
+  registered catalog cannot bounce the proxy to an unregistered host. The
+  cost: a catalog registered as `http://…` that redirects to `https://…`, or
+  one that redirects to a different host, is refused until that URL is
+  registered too.
 - **Method and path:** a registered catalog is reachable with any method on
   any path under it (see the paragraph above); registration is role-gated and
   audited, but one registration lets every signed-in user send POST/PUT/DELETE

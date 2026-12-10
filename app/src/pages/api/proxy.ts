@@ -139,5 +139,8 @@ export const ALL: APIRoute = async ({ request, locals }) => {
     parsed.href,
     { method: request.method, headers, body },
     FORWARDED_RESPONSE_HEADERS,
+    // Every redirect hop must stay inside the registered set too, or one
+    // registered catalog with an open redirect would reopen the relay.
+    isProxyTargetAllowed,
   );
 };

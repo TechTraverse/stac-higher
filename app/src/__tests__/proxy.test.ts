@@ -456,6 +456,40 @@ describe("proxy API route: registered-catalog gate (#265)", () => {
     });
   });
 
+  describe("redirects", () => {
+    const redirectTo = (location: string) =>
+      mockFetch.mockImplementation(async (url: string) =>
+        url === "http://example.com/collections"
+          ? new Response(null, { status: 302, headers: { location } })
+          : new Response("{}", { status: 200 }),
+      );
+
+    it("refuses a redirect that leaves the registered catalogs", async () => {
+      vi.stubEnv("SAFE_FETCH_ALLOW_HOSTS", "example.com,other.example");
+      registry.urls = ["http://example.com"];
+      redirectTo("http://other.example/steal");
+      const res = await go("http://example.com/collections");
+      expect(res.status).toBe(403);
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+    });
+
+    it("follows a redirect that stays inside a registered catalog", async () => {
+      registry.urls = ["http://example.com"];
+      redirectTo("/collections/");
+      const res = await go("http://example.com/collections");
+      expect(res.status).toBe(200);
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+    });
+
+    it("follows a redirect into another registered catalog", async () => {
+      vi.stubEnv("SAFE_FETCH_ALLOW_HOSTS", "example.com,other.example");
+      registry.urls = ["http://example.com", "http://other.example/api"];
+      redirectTo("http://other.example/api/collections");
+      const res = await go("http://example.com/collections");
+      expect(res.status).toBe(200);
+    });
+  });
+
   it("answers 500 (and fetches nothing) when the registry cannot be read", async () => {
     registry.fail = true;
     const res = await go("http://example.com/collections");
