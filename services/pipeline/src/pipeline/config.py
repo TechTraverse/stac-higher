@@ -161,6 +161,20 @@ DEFAULT_HISTORY_RETENTION_DAYS = 365
 # Retention & GC (M2-F, ADR 0011). Batch size bounds one sweep tick's work;
 # large backlogs drain across the five-minute ticks.
 DEFAULT_GC_BATCH_ITEMS = 500
+# M3-F: the collect leg at rate (spec §3, S-B). Marks per round, concurrent
+# listings per round, and how long one tick keeps draining rounds (the cron is
+# */5, so 240 s leaves the tick room to finish). 2.6M marks/day / 288 ticks =
+# 9 028 marks a tick, so ONE round of 10 000 covers the envelope. One round
+# holds <= GC_COLLECT_MARKS x ~1.5 keys x ~120 B ~= 2 MB: a fixed term of the
+# memory envelope, not a multiple of the backlog.
+DEFAULT_GC_COLLECT_MARKS = 10000
+DEFAULT_GC_COLLECT_LIST_CONCURRENCY = 8
+DEFAULT_GC_COLLECT_TICK_BUDGET_SECONDS = 240
+# M3-F: the asset_gc_backlog alert fires per collection when at least
+# GC_BACKLOG_ALERT_MARKS open marks have been due for over
+# GC_BACKLOG_ALERT_SECONDS.
+DEFAULT_GC_BACKLOG_ALERT_MARKS = 1000
+DEFAULT_GC_BACKLOG_ALERT_SECONDS = 3600
 #: A due item-scoped asset_gc mark whose catalog item still exists is only
 #: superseded once it is this far overdue (seconds). Younger than that, the
 #: retention sweep may be between its mark and its delete (grace 0 makes the
@@ -733,6 +747,13 @@ class Settings:
     push_alert_lookback_seconds: int = DEFAULT_PUSH_ALERT_LOOKBACK_SECONDS
     #: Retention & GC sweep batch size (M2-F).
     gc_batch_items: int = DEFAULT_GC_BATCH_ITEMS
+    #: M3-F collect leg: marks per round / concurrent listings / tick budget.
+    gc_collect_marks: int = DEFAULT_GC_COLLECT_MARKS
+    gc_collect_list_concurrency: int = DEFAULT_GC_COLLECT_LIST_CONCURRENCY
+    gc_collect_tick_budget_seconds: int = DEFAULT_GC_COLLECT_TICK_BUDGET_SECONDS
+    #: M3-F asset_gc_backlog alert threshold (per collection) and age.
+    gc_backlog_alert_marks: int = DEFAULT_GC_BACKLOG_ALERT_MARKS
+    gc_backlog_alert_seconds: int = DEFAULT_GC_BACKLOG_ALERT_SECONDS
     #: pgstac query-queue drain (M3-A) — see the DEFAULT_PGSTAC_QUEUE_* constants.
     pgstac_queue_drainer: str = DEFAULT_PGSTAC_QUEUE_DRAINER
     pgstac_queue_stale_seconds: int = DEFAULT_PGSTAC_QUEUE_STALE_SECONDS
@@ -893,6 +914,24 @@ class Settings:
                 )
             ),
             gc_batch_items=int(env.get("GC_BATCH_ITEMS", str(DEFAULT_GC_BATCH_ITEMS))),
+            gc_collect_marks=int(env.get("GC_COLLECT_MARKS", str(DEFAULT_GC_COLLECT_MARKS))),
+            gc_collect_list_concurrency=int(
+                env.get(
+                    "GC_COLLECT_LIST_CONCURRENCY", str(DEFAULT_GC_COLLECT_LIST_CONCURRENCY)
+                )
+            ),
+            gc_collect_tick_budget_seconds=int(
+                env.get(
+                    "GC_COLLECT_TICK_BUDGET_SECONDS",
+                    str(DEFAULT_GC_COLLECT_TICK_BUDGET_SECONDS),
+                )
+            ),
+            gc_backlog_alert_marks=int(
+                env.get("GC_BACKLOG_ALERT_MARKS", str(DEFAULT_GC_BACKLOG_ALERT_MARKS))
+            ),
+            gc_backlog_alert_seconds=int(
+                env.get("GC_BACKLOG_ALERT_SECONDS", str(DEFAULT_GC_BACKLOG_ALERT_SECONDS))
+            ),
             pgstac_queue_drainer=_parse_pgstac_queue_drainer(env.get("PGSTAC_QUEUE_DRAINER")),
             pgstac_queue_stale_seconds=int(
                 env.get("PGSTAC_QUEUE_STALE_SECONDS", str(DEFAULT_PGSTAC_QUEUE_STALE_SECONDS))

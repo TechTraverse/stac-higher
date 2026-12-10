@@ -367,6 +367,35 @@ def delete_keys(client: S3Like, bucket: str, keys: Sequence[str]) -> int:
     return len(pending)
 
 
+@dataclass(frozen=True)
+class DeleteOutcome:
+    deleted: tuple[str, ...]
+    #: key -> "Code: Message" from the response's ``Errors``
+    failed: dict[str, str]
+
+
+def delete_key_batch(client: S3Like, bucket: str, keys: Sequence[str]) -> DeleteOutcome:
+    """ONE ``DeleteObjects`` call for up to 1000 keys (M3-F, the collector's
+    bulk primitive). Unlike :func:`delete_keys` it checks the response: Quiet
+    mode lists only failures, mapped back per key so the caller keeps exactly
+    those marks open. A key that no longer exists is a success (S3
+    semantics). Synchronous boto3 -- wrap in ``asyncio.to_thread``."""
+    if len(keys) > 1000:
+        raise ValueError(f"DeleteObjects takes at most 1000 keys, got {len(keys)}")
+    if not keys:
+        return DeleteOutcome(deleted=(), failed={})
+    response = client.delete_objects(
+        Bucket=bucket,
+        Delete={"Objects": [{"Key": k} for k in keys], "Quiet": True},
+    )
+    failed = {
+        str(e["Key"]): f"{e.get('Code', 'Error')}: {e.get('Message', '')}"
+        for e in (response or {}).get("Errors", [])
+        if e.get("Key")
+    }
+    return DeleteOutcome(deleted=tuple(k for k in keys if k not in failed), failed=failed)
+
+
 def cleanup_expired(
     client: S3Like,
     bucket: str,

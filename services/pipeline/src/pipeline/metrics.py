@@ -38,6 +38,9 @@ from prometheus_client import (
 
 __all__ = [
     "ALERTS",
+    "ASSET_GC_DUE_MARKS",
+    "ASSET_GC_MARKS_COLLECTED",
+    "ASSET_GC_OBJECTS_DELETED",
     "DELIVERIES",
     "DELIVERY_BYTES",
     "DELIVERY_SECONDS",
@@ -224,6 +227,24 @@ GC_MARKS_SUPERSEDED = Counter(
     "Due asset_gc marks closed WITHOUT deleting bytes because their catalog "
     "item exists again (a re-created id, a failed catalog delete). Expected "
     "and benign; not a failure (#223)",
+    registry=REGISTRY,
+)
+
+# --- M3-F asset collector at rate ---------------------------------------------
+ASSET_GC_OBJECTS_DELETED = Counter(
+    "pipeline_asset_gc_objects_deleted_total",
+    "Objects deleted by the asset collector (M3-F)",
+    registry=REGISTRY,
+)
+ASSET_GC_MARKS_COLLECTED = Counter(
+    "pipeline_asset_gc_marks_collected_total",
+    "asset_gc marks stamped collected by the asset collector (M3-F)",
+    registry=REGISTRY,
+)
+ASSET_GC_DUE_MARKS = Gauge(
+    "pipeline_asset_gc_due_marks",
+    "Open asset_gc marks past collect_after, set at the start and end of every "
+    "collect tick (M3-F backlog)",
     registry=REGISTRY,
 )
 

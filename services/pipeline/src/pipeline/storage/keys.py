@@ -56,6 +56,26 @@ def canonical_asset_key(collection: str, item_id: str, filename: str) -> str:
     return f"{CANONICAL_PREFIX}/{collection}/{item_id}/{filename}"
 
 
+def item_asset_prefix(collection: str, item_id: str) -> str:
+    """The §5.3 canonical prefix holding ALL of one item's asset objects --
+    what an ``asset_gc`` mark names (ADR 0011). Built here, beside
+    `canonical_asset_key`, so the mark and the key can never disagree.
+
+    Deliberately NOT run through `_safe_segment`: ids come from pgstac rows
+    the retention sweep already holds, and a refusal here would stall the
+    sweep rather than protect anything (the collector's own guard is
+    :func:`key_within_collection`)."""
+    return f"{CANONICAL_PREFIX}/{collection}/{item_id}/"
+
+
+def key_within_collection(key: str, collection: str) -> bool:
+    """The bulk-delete guard (M3-F, spec §3): a key the collector may delete
+    on behalf of ``collection`` must sit under that collection's canonical
+    prefix. A mangled mark or a listing that strayed fails this and is
+    recorded as an error, never deleted."""
+    return bool(key) and bool(collection) and key.startswith(f"{CANONICAL_PREFIX}/{collection}/")
+
+
 def asset_href(
     collection: str, item_id: str, filename: str, *, base: str = "/api/assets"
 ) -> str:

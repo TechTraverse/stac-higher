@@ -9,7 +9,7 @@ import pytest
 
 from pipeline.gc.repo import DueMark, GcRepo, RetentionCollection
 from pipeline.gc.sweep import SUPERSEDED_NOTE, collect_tick, item_prefix, retention_tick
-from pipeline.storage.platform import delete_prefix
+from pipeline.storage.platform import DeleteOutcome, delete_prefix
 
 
 @dataclass
@@ -92,8 +92,26 @@ class FakeGcRepo(GcRepo):
             self.after_item_exists()
         return answer
 
+    async def existing_items(self, pairs):
+        if self.item_exists_raises:
+            raise RuntimeError("connection refused")
+        answer = {p for p in pairs if p in self.catalog}
+        if self.after_item_exists is not None:
+            self.after_item_exists()
+        return answer
+
     async def list_due_marks(self, limit: int) -> list[DueMark]:
         return list(self.due)[:limit]
+
+    async def record_collected_many(self, mark_ids):
+        self.collected.extend(mark_ids)
+        self.due = [m for m in self.due if m.id not in set(mark_ids)]
+
+    async def record_collect_errors(self, errors):
+        self.errors.extend(errors)
+
+    async def count_due_marks(self) -> int:
+        return len(self.due)
 
     async def supersede_mark(
         self, mark_id: str, note: str, collection_id: str, item_id: str
@@ -171,46 +189,159 @@ class TestRetentionTick:
         assert result.marks_created == 0
 
 
+def _lister(prefix: str) -> list[str]:
+    return [prefix + "a.tif"]
+
+
+async def _collect(repo, swept=None, *, batch_limit=10, lister=_lister, deleter=None):
+    """collect_tick with a one-object-per-prefix lister and a recording deleter."""
+
+    def record(keys):
+        if swept is not None:
+            swept.extend(keys)
+        return DeleteOutcome(deleted=tuple(keys), failed={})
+
+    return await collect_tick(
+        repo,
+        list_keys_under=lister,
+        delete_keys=deleter or record,
+        batch_limit=batch_limit,
+        list_concurrency=2,
+    )
+
+
 class TestCollectTick:
-    async def test_deletes_prefix_and_stamps_collected(self):
-        repo = FakeGcRepo(due=[DueMark("m1", "assets/sentinel-2/item-1/")])
-        swept: list[str] = []
+    def _repo(self, *marks):
+        return FakeGcRepo(due=[DueMark(f"m{i}", f"assets/{c}/i{i}/", c) for i, c in marks])
 
-        def deleter(prefix: str) -> int:
-            swept.append(prefix)
-            return 3
+    def _table(self, table):
+        def list_keys_under(prefix: str) -> list[str]:
+            if isinstance(table.get(prefix), Exception):
+                raise table[prefix]
+            return list(table.get(prefix, []))
 
-        result = await collect_tick(repo, deleter, batch_limit=10)
-        assert swept == ["assets/sentinel-2/item-1/"]
-        assert result.deleted_objects == 3
+        return list_keys_under
+
+    async def test_deletes_in_per_collection_batches_and_stamps_collected(self):
+        repo = self._repo((1, "c1"), (2, "c2"), (3, "c1"))
+        listing = {
+            "assets/c1/i1/": ["assets/c1/i1/a.tif", "assets/c1/i1/b.tif"],
+            "assets/c2/i2/": ["assets/c2/i2/a.tif"],
+            "assets/c1/i3/": ["assets/c1/i3/a.tif"],
+        }
+        calls: list[list[str]] = []
+
+        def deleter(keys):
+            calls.append(list(keys))
+            return DeleteOutcome(deleted=tuple(keys), failed={})
+
+        result = await _collect(repo, lister=self._table(listing), deleter=deleter)
+        assert result.marks_seen == 3 and result.collected_marks == 3
+        assert result.deleted_objects == 4 and result.errors == 0
+        # two calls, one per collection, each within its own prefix
+        assert len(calls) == 2
+        for batch in calls:
+            assert len({k.split("/")[1] for k in batch}) == 1
+        assert sorted(repo.collected) == ["m1", "m2", "m3"]
+
+    async def test_a_partial_delete_failure_keeps_only_the_affected_mark_open(self):
+        repo = self._repo((1, "c1"), (2, "c1"))
+        listing = {
+            "assets/c1/i1/": ["assets/c1/i1/a.tif"],
+            "assets/c1/i2/": ["assets/c1/i2/a.tif"],
+        }
+
+        def deleter(keys):
+            return DeleteOutcome(
+                deleted=tuple(k for k in keys if "i1" in k),
+                failed={k: "AccessDenied: nope" for k in keys if "i2" in k},
+            )
+
+        result = await _collect(repo, lister=self._table(listing), deleter=deleter)
+        assert result.collected_marks == 1 and result.errors == 1 and result.deleted_objects == 1
         assert repo.collected == ["m1"]
+        assert repo.errors[0][0] == "m2" and "AccessDenied" in repo.errors[0][1]
+
+    async def test_a_listing_error_keeps_that_mark_open_and_the_rest_proceed(self):
+        repo = self._repo((1, "c1"), (2, "c1"))
+        listing = {"assets/c1/i1/": RuntimeError("minio down"), "assets/c1/i2/": ["assets/c1/i2/a.tif"]}
+        result = await _collect(repo, lister=self._table(listing))
+        assert result.errors == 1 and result.collected_marks == 1
+        assert repo.errors[0][0] == "m1" and "minio down" in repo.errors[0][1]
+        assert repo.collected == ["m2"]
+
+    async def test_a_raising_delete_call_keeps_the_whole_batch_open(self):
+        repo = self._repo((1, "c1"), (2, "c1"))
+
+        def deleter(keys):
+            raise RuntimeError("bucket gone")
+
+        result = await _collect(repo, deleter=deleter)
+        assert result.collected_marks == 0 and result.errors == 2
+        assert {e[0] for e in repo.errors} == {"m1", "m2"}
 
     async def test_empty_prefix_is_a_normal_zero(self):
         # Reference-mode items store no canonical bytes.
-        repo = FakeGcRepo(due=[DueMark("m1", "assets/ref-coll/item-1/")])
-        result = await collect_tick(repo, lambda prefix: 0, batch_limit=10)
-        assert result.collected_marks == 1
-        assert result.deleted_objects == 0
+        repo = self._repo((1, "ref-coll"))
+        result = await _collect(repo, lister=lambda prefix: [])
+        assert result.collected_marks == 1 and result.deleted_objects == 0
 
-    async def test_storage_error_keeps_the_mark_open(self):
+    async def test_a_key_listed_by_two_marks_is_sent_once_and_fails_both(self):
+        # An item mark nested under a whole-collection mark lists the same key.
+        repo = FakeGcRepo(
+            due=[DueMark("whole", "assets/c/", "c"), DueMark("item", "assets/c/i1/", "c")]
+        )
+        sent: list[str] = []
+
+        def deleter(keys):
+            sent.extend(keys)
+            return DeleteOutcome(deleted=(), failed={k: "InternalError: x" for k in keys})
+
+        result = await _collect(
+            repo, lister=lambda prefix: ["assets/c/i1/a.tif"], deleter=deleter
+        )
+        assert sent == ["assets/c/i1/a.tif"]
+        assert result.errors == 2 and {e[0] for e in repo.errors} == {"whole", "item"}
+
+    async def test_a_mark_outside_its_collection_is_refused_before_any_listing(self):
+        listed: list[str] = []
+
+        def lister(prefix):
+            listed.append(prefix)
+            return []
+
         repo = FakeGcRepo(
             due=[
-                DueMark("m1", "assets/c/i1/"),
-                DueMark("m2", "assets/c/i2/"),
+                DueMark("bad1", "assets/other/i1/", "c"),  # prefix under another collection
+                DueMark("bad2", "/", "c"),  # unscoped
+                DueMark("bad3", "assets/c/i3/"),  # no collection at all
+                DueMark("ok", "assets/c/i4/", "c"),
             ]
         )
+        result = await _collect(repo, lister=lister)
+        assert listed == ["assets/c/i4/"]
+        assert result.errors == 3 and result.collected_marks == 1
+        assert {e[0] for e in repo.errors} == {"bad1", "bad2", "bad3"}
+        assert repo.collected == ["ok"]
 
-        def deleter(prefix: str) -> int:
-            if prefix.endswith("i1/"):
-                raise RuntimeError("minio down")
-            return 1
+    async def test_a_stray_listing_is_an_error_and_deletes_nothing(self):
+        repo = self._repo((1, "c1"))
+        sent: list[str] = []
+        result = await _collect(
+            repo, sent, lister=lambda prefix: ["assets/c2/i9/z.tif"]
+        )
+        assert sent == [] and result.errors == 1 and repo.collected == []
 
-        result = await collect_tick(repo, deleter, batch_limit=10)
-        assert result.errors == 1
-        assert result.collected_marks == 1
-        assert repo.errors[0][0] == "m1"
-        assert "minio down" in repo.errors[0][1]
-        assert repo.collected == ["m2"]
+    async def test_a_failing_error_recorder_cannot_escape_the_round(self):
+        repo = self._repo((1, "c1"), (2, "c1"))
+
+        async def boom(errors):
+            raise RuntimeError("db gone")
+
+        repo.record_collect_errors = boom  # type: ignore[method-assign]
+        listing = {"assets/c1/i1/": RuntimeError("x"), "assets/c1/i2/": ["assets/c1/i2/a.tif"]}
+        result = await _collect(repo, lister=self._table(listing))
+        assert result.errors == 1 and repo.collected == ["m2"]
 
 
 class TestDeletePrefixPrimitive:
@@ -222,6 +353,11 @@ class TestDeletePrefixPrimitive:
 
     def test_item_prefix_shape(self):
         assert item_prefix("sentinel-2", "item-1") == "assets/sentinel-2/item-1/"
+
+    def test_item_prefix_delegates_to_storage_keys(self):
+        from pipeline.storage.keys import item_asset_prefix
+
+        assert item_prefix("c", "i") == item_asset_prefix("c", "i")
 
 
 # --- count cap (W-2) ------------------------------------------------------- #
@@ -390,12 +526,7 @@ class TestFailuresAreVisible:
         assert len(repo.marks) == 1
         repo.due = [DueMark("m1", repo.marks[0]["prefix"], "c", "i1", overdue_seconds=3600)]
         swept: list[str] = []
-
-        def deleter(prefix: str) -> int:
-            swept.append(prefix)
-            return 1
-
-        result = await collect_tick(repo, deleter, batch_limit=10)
+        result = await _collect(repo, swept)
         assert swept == []
         assert repo.collected == []
         assert result.superseded == 1
@@ -410,7 +541,7 @@ class TestFailuresAreVisible:
         )
         await retention_tick(repo, batch_limit=100)  # mark #1, delete fails
         repo.due = [DueMark("m1", repo.marks[0]["prefix"], "c", "i1", overdue_seconds=3600)]
-        await collect_tick(repo, lambda p: 1, batch_limit=10)  # supersedes mark #1
+        await _collect(repo)  # supersedes mark #1
         repo.delete_raises.clear()
         result = await retention_tick(repo, batch_limit=100)  # re-mark, delete ok
         assert result.marks_created == 1
@@ -428,11 +559,11 @@ class TestFailuresAreVisible:
         )
         repo.after_item_exists = lambda: repo.catalog.discard(("c", "i1"))
         swept: list[str] = []
-        first = await collect_tick(repo, lambda p: swept.append(p) or 1, batch_limit=10)
+        first = await _collect(repo, swept)
         assert first.superseded == 0 and repo.superseded == []
         assert swept == [] and [m.id for m in repo.due] == ["m1"]  # still open
-        second = await collect_tick(repo, lambda p: swept.append(p) or 1, batch_limit=10)
-        assert swept == ["assets/c/i1/"] and second.collected_marks == 1
+        second = await _collect(repo, swept)
+        assert swept == ["assets/c/i1/a.tif"] and second.collected_marks == 1
 
     async def test_retention_re_marks_after_a_delete_closed_the_mark_under_it(self):
         # A superseded (closed) mark during the sweep's own delete window must
@@ -463,7 +594,7 @@ class TestFailuresAreVisible:
             catalog={("c", "i1")},
         )
         swept: list[str] = []
-        result = await collect_tick(repo, lambda p: swept.append(p) or 1, batch_limit=10)
+        result = await _collect(repo, swept)
         assert swept == [] and repo.superseded == [] and repo.collected == []
         assert result.superseded == 0
 
@@ -475,14 +606,14 @@ class TestFailuresAreVisible:
         good = [DueMark("g1", "assets/c/g1/", "c", "g1")]
         repo = FakeGcRepo(due=old + good, catalog={("c", f"h{i}") for i in range(3)})
         swept: list[str] = []
-        await collect_tick(repo, lambda p: swept.append(p) or 1, batch_limit=3)
+        await _collect(repo, swept, batch_limit=3)
         assert len(repo.superseded) == 3 and swept == []
-        await collect_tick(repo, lambda p: swept.append(p) or 1, batch_limit=3)
-        assert swept == ["assets/c/g1/"]
+        await _collect(repo, swept, batch_limit=3)
+        assert swept == ["assets/c/g1/a.tif"]
 
     async def test_collects_once_the_item_is_really_gone(self):
         repo = FakeGcRepo(due=[DueMark("m1", "assets/c/i1/", "c", "i1")])  # not in catalog
-        result = await collect_tick(repo, lambda p: 2, batch_limit=10)
+        result = await _collect(repo)
         assert result.collected_marks == 1
         assert result.superseded == 0
 
@@ -492,31 +623,26 @@ class TestFailuresAreVisible:
             item_exists_raises=True,
         )
         swept: list[str] = []
-        result = await collect_tick(repo, lambda p: swept.append(p) or 1, batch_limit=10)
+        result = await _collect(repo, swept)
         assert swept == []
         assert result.errors == 1
         assert repo.collected == [] and repo.superseded == []
 
-    async def test_a_failing_error_recorder_cannot_escape_the_tick(self):
+    async def test_a_catalog_check_failure_does_not_hold_up_collection_scoped_marks(self):
         repo = FakeGcRepo(
             due=[
                 DueMark("m1", "assets/c/i1/", "c", "i1", overdue_seconds=3600),
-                DueMark("m2", "assets/c/i2/"),
+                DueMark("m2", "assets/c/i2/", "c"),
             ],
             item_exists_raises=True,
         )
-
-        async def boom(mark_id: str, error: str) -> None:
-            raise RuntimeError("db gone")
-
-        repo.record_collect_error = boom  # type: ignore[method-assign]
-        result = await collect_tick(repo, lambda p: 1, batch_limit=10)
-        assert result.errors == 1
-        assert repo.collected == ["m2"]
+        result = await _collect(repo)
+        assert result.errors == 1 and result.collected_marks == 1
+        assert repo.collected == ["m2"] and repo.errors[0][0] == "m1"
 
     async def test_collection_scoped_marks_skip_the_item_check(self):
         repo = FakeGcRepo(due=[DueMark("m1", "assets/c/", "c", None)], item_exists_raises=True)
-        result = await collect_tick(repo, lambda p: 1, batch_limit=10)
+        result = await _collect(repo)
         assert result.collected_marks == 1
 
 
@@ -554,6 +680,12 @@ class TestCollectJob:
 
         monkeypatch.setattr(gc_job, "PgGcRepo", lambda url: repo)
         monkeypatch.setattr(gc_job, "build_platform_client", lambda s: object())
+        monkeypatch.setattr(gc_job, "list_keys", lambda client, bucket, prefix: [prefix + "a.tif"])
+        monkeypatch.setattr(
+            gc_job,
+            "delete_key_batch",
+            lambda client, bucket, keys: DeleteOutcome(deleted=tuple(keys), failed={}),
+        )
         found: dict = {}
 
         class Q:
@@ -578,3 +710,80 @@ class TestCollectJob:
         )
         with pytest.raises(RuntimeError, match="1 error"):
             await self._register(monkeypatch, repo)(0)
+
+
+class TestPlanDeleteBatches:
+    def _mark(self, i, coll="c1"):
+        return DueMark(f"m{i}", f"assets/{coll}/i{i}/", coll)
+
+    def test_groups_by_collection_and_never_spans_two(self):
+        from pipeline.gc.sweep import plan_delete_batches
+
+        listed = [
+            (self._mark(1, "c1"), ["assets/c1/i1/a.tif", "assets/c1/i1/b.tif"]),
+            (self._mark(2, "c2"), ["assets/c2/i2/a.tif"]),
+            (self._mark(3, "c1"), ["assets/c1/i3/a.tif"]),
+        ]
+        batches, errors = plan_delete_batches(listed)
+        assert errors == []
+        assert {b.collection_id for b in batches} == {"c1", "c2"}
+        for b in batches:
+            assert all(k.startswith(f"assets/{b.collection_id}/") for k in b.keys)
+        c1 = next(b for b in batches if b.collection_id == "c1")
+        assert set(c1.mark_ids) == {"m1", "m3"}
+        assert len(c1.keys) == 3
+
+    def test_a_batch_never_spans_two_collections_even_when_batches_overflow(self):
+        from pipeline.gc.sweep import MAX_DELETE_KEYS, plan_delete_batches
+
+        listed = [
+            (self._mark(1, "c1"), [f"assets/c1/i1/{n}.tif" for n in range(MAX_DELETE_KEYS - 1)]),
+            (self._mark(2, "c2"), [f"assets/c2/i2/{n}.tif" for n in range(10)]),
+            (self._mark(3, "c1"), [f"assets/c1/i3/{n}.tif" for n in range(10)]),
+        ]
+        batches, _ = plan_delete_batches(listed)
+        for b in batches:
+            assert len(b.keys) <= MAX_DELETE_KEYS
+            assert {k.split("/")[1] for k in b.keys} == {b.collection_id}
+        assert sum(len(b.keys) for b in batches) == MAX_DELETE_KEYS - 1 + 10 + 10
+
+    def test_splits_at_the_delete_objects_limit(self):
+        from pipeline.gc.sweep import MAX_DELETE_KEYS, plan_delete_batches
+
+        keys = [f"assets/c1/i1/{n}.tif" for n in range(MAX_DELETE_KEYS + 5)]
+        batches, _ = plan_delete_batches([(self._mark(1), keys)])
+        assert [len(b.keys) for b in batches] == [MAX_DELETE_KEYS, 5]
+        assert all(b.mark_ids == ("m1",) for b in batches)
+
+    def test_a_key_outside_the_marks_collection_is_an_error_not_a_delete(self):
+        from pipeline.gc.sweep import plan_delete_batches
+
+        listed = [(self._mark(1, "c1"), ["assets/c1/i1/a.tif", "assets/c2/i9/z.tif"])]
+        batches, errors = plan_delete_batches(listed)
+        assert batches == []
+        assert errors[0][0] == "m1"
+        assert "assets/c2/i9/z.tif" in errors[0][1]
+
+    def test_a_collection_prefix_lookalike_is_a_stray(self):
+        from pipeline.gc.sweep import plan_delete_batches
+
+        listed = [(self._mark(1, "c1"), ["assets/c10/i1/a.tif"])]
+        batches, errors = plan_delete_batches(listed)
+        assert batches == [] and len(errors) == 1
+
+    def test_a_mark_with_no_keys_is_collectable_without_a_batch(self):
+        from pipeline.gc.sweep import plan_delete_batches
+
+        batches, errors = plan_delete_batches([(self._mark(1), [])])
+        assert batches == [] and errors == []
+
+    def test_a_duplicate_key_is_planned_once(self):
+        from pipeline.gc.sweep import plan_delete_batches
+
+        listed = [
+            (DueMark("whole", "assets/c1/", "c1"), ["assets/c1/i1/a.tif"]),
+            (self._mark(1), ["assets/c1/i1/a.tif"]),
+        ]
+        batches, _ = plan_delete_batches(listed)
+        assert len(batches) == 1 and batches[0].keys == ("assets/c1/i1/a.tif",)
+        assert set(batches[0].mark_ids) == {"whole", "m1"}

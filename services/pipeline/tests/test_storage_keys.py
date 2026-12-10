@@ -65,3 +65,21 @@ def test_asset_href_is_root_relative_and_encoded():
 
 def test_asset_href_respects_custom_base():
     assert asset_href("c", "i", "f.tif", base="/assets") == "/assets/c/i/f.tif"
+
+
+def test_item_asset_prefix_is_the_canonical_item_prefix():
+    from pipeline.storage.keys import item_asset_prefix
+
+    assert item_asset_prefix("sentinel-2", "item-1") == "assets/sentinel-2/item-1/"
+
+
+def test_key_within_collection_guards_the_bulk_delete():
+    from pipeline.storage.keys import key_within_collection
+
+    assert key_within_collection("assets/sentinel-2/item-1/B02.tif", "sentinel-2")
+    assert key_within_collection("assets/sentinel-2/", "sentinel-2")
+    assert not key_within_collection("assets/sentinel-2x/item-1/B02.tif", "sentinel-2")
+    assert not key_within_collection("assets/other/item-1/B02.tif", "sentinel-2")
+    assert not key_within_collection("staging/sentinel-2/item-1/B02.tif", "sentinel-2")
+    assert not key_within_collection("", "sentinel-2")
+    assert not key_within_collection("assets//item-1/B02.tif", "")
