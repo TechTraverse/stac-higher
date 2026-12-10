@@ -33,7 +33,7 @@ from pipeline.images.status import LAUNCH_STATUSES
 from pipeline.process.config import NETWORK_LEVELS, USER_IMAGE_KINDS, EnvEntry, ProcessRuntime
 from pipeline.process.credentials import RunCredentials, mint_run_credentials
 from pipeline.process.docker_executor import CODE_ENV_VAR, encode_code
-from pipeline.process.executor import Executor, RegistryAuth, RunHandle, RunSpec
+from pipeline.process.executor import Executor, RegistryAuth, RunHandle, RunRejected, RunSpec
 from pipeline.process.hardware import (
     HardwareProfile,
     HardwareProfileError,
@@ -48,6 +48,14 @@ from pipeline.process.runner_source import (
 )
 
 logger = logging.getLogger(__name__)
+
+#: #228: the most inline code a run can carry, in UTF-8 bytes. The code
+#: travels base64-encoded (x4/3 = 120,000) in one environment string, which
+#: Linux caps at 131,072 bytes; the rest is headroom for the name and
+#: padding. The app refuses a larger revision at deploy
+#: (tests/contract-fixtures/process-code-limit.json); this catches revisions
+#: stored before the cap existed.
+MAX_CODE_BYTES = 90_000
 
 
 class SecretResolutionError(Exception):
@@ -302,6 +310,12 @@ def build_run_spec(
     ``image`` is what ``resolve_run_image`` returned; without it only a
     platform alias can resolve (kinds 2-3 raise).
     """
+    if code is not None and len(code.encode("utf-8")) > MAX_CODE_BYTES:
+        raise RunRejected(
+            f"the process code is {len(code.encode('utf-8')):,} bytes; the maximum is "
+            f"{MAX_CODE_BYTES:,}. Move the bulk (data, vendored libraries) into your image or "
+            "the object store and deploy a smaller revision"
+        )
     resolved = image or ResolvedImage(image=resolve_runtime_image(runtime, settings))
     run_env = dict(env)
     if resolved.user_image:

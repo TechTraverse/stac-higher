@@ -49,7 +49,9 @@ from pipeline.process.executor import (
     ExitStatus,
     ImageMissing,
     RunHandle,
+    RunRejected,
     RunSpec,
+    RunStartFailed,
 )
 from pipeline.process.inputs import input_env
 from pipeline.process.launch import (
@@ -244,21 +246,115 @@ def test_a_user_image_missing_on_create_carries_no_build_hint():
     assert "buildx" not in str(err.value)
 
 
+def _http(status: int, detail: str = "") -> EngineHTTPError:
+    return EngineHTTPError(f"docker POST failed: {status} {detail}", status=status, detail=detail)
+
+
+OCI_NOT_FOUND = (
+    '{"message":"failed to create task for container: OCI runtime create failed: runc '
+    "create failed: unable to start container process: exec: \\\"nope\\\": executable file "
+    'not found in $PATH: unknown"}'
+)
+OCI_OTHER = '{"message":"OCI runtime create failed: cannot allocate memory: unknown"}'
+
+
 @pytest.mark.parametrize(
     "error",
     [
-        # A missing network is a deployment fault the operator fixes in the
-        # compose stack; the run did nothing wrong, so it stays a requeue.
-        _create_404('{"message":"network stac-higher-runs not found"}'),
-        EngineHTTPError("docker POST failed: 500", status=500, detail="No such image: x"),
         ExecutorUnavailable("docker POST /containers/create unreachable"),
+        _http(502, "bad gateway"),
+        _http(503, "unavailable"),
+        _http(504, "timeout"),
     ],
 )
-def test_every_other_create_failure_stays_an_outage(error):
+def test_only_connection_level_and_gateway_failures_on_create_stay_an_outage(error):
     api = FakeApi({"create": error})
     with pytest.raises(ExecutorUnavailable) as err:
         executor_with(api).submit(_platform_spec())
-    assert not isinstance(err.value, ImageMissing)
+    assert not isinstance(err.value, (ImageMissing, RunStartFailed, RunRejected))
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        # Bad parameter: the same config gets the same answer.
+        (_http(400, '{"message":"invalid reference format"}'), RunRejected),
+        # The proxy's policy denied the call: not the run's fault, not going away.
+        (_http(403, "denied by policy"), RunStartFailed),
+        (_http(404, '{"message":"network stac-higher-runs not found"}'), RunStartFailed),
+        (_http(409, "Conflict. The container name is already in use"), RunStartFailed),
+        (_http(500, "No such image: x"), RunStartFailed),
+        (_http(500, "boom"), RunStartFailed),
+    ],
+)
+def test_a_create_refusal_is_a_per_run_outcome_not_an_outage(error, expected):
+    api = FakeApi({"create": error})
+    with pytest.raises(expected) as err:
+        executor_with(api).submit(_platform_spec())
+    assert not isinstance(err.value, ExecutorUnavailable)
+    assert not any("/start" in p for _m, p, _b in api.calls)
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (_http(400, "bad hostconfig"), RunRejected),
+        (_http(500, OCI_NOT_FOUND), RunRejected),
+        (_http(500, "OCI runtime create failed: exec: \"x\": permission denied: unknown"),
+         RunRejected),
+        (_http(500, "fork/exec /bin/x: argument list too long"), RunRejected),
+        (_http(500, "exec format error"), RunRejected),
+        (_http(500, OCI_OTHER), RunStartFailed),
+        (_http(500, "containerd died"), RunStartFailed),
+        # The same words about the host, not the command: may pass, so it
+        # spends an attempt instead of ending the run at once.
+        (_http(500, "error while creating mount source path '/x': no such file or directory"),
+         RunStartFailed),
+        (_http(500, "error gathering device information: permission denied"), RunStartFailed),
+        (_http(403, "denied by policy"), RunStartFailed),
+        (_http(404, "No such container"), RunStartFailed),
+        (_http(409, "already started"), RunStartFailed),
+    ],
+)
+def test_a_start_refusal_is_classified_and_the_container_is_removed(error, expected):
+    api = FakeApi({"create": {"Id": "c1"}, "/start": error})
+    with pytest.raises(expected) as err:
+        executor_with(api).submit(_platform_spec())
+    assert not isinstance(err.value, ExecutorUnavailable)
+    assert ("DELETE", "/containers/c1?force=1&v=1", None) in api.calls
+
+
+@pytest.mark.parametrize("status", [502, 503, 504])
+def test_a_gateway_failure_on_start_is_an_outage_and_still_reaps(status):
+    api = FakeApi({"create": {"Id": "c1"}, "/start": _http(status, "gateway")})
+    with pytest.raises(ExecutorUnavailable):
+        executor_with(api).submit(_platform_spec())
+    assert ("DELETE", "/containers/c1?force=1&v=1", None) in api.calls
+
+
+def test_a_missing_command_message_names_the_problem_without_runtime_internals():
+    api = FakeApi({"create": {"Id": "c1"}, "/start": _http(500, OCI_NOT_FOUND)})
+    with pytest.raises(RunRejected) as err:
+        executor_with(api).submit(_platform_spec())
+    message = str(err.value)
+    assert "executable file not found" in message
+    assert "runc" not in message and "containerd" not in message
+
+
+def test_an_ambiguous_create_failure_removes_a_container_it_may_have_left():
+    """A create that timed out or answered 5xx may have made the container;
+    its name is the run's alone, so the next attempt would otherwise 409."""
+    api = FakeApi({"create": ExecutorUnavailable("timed out")})
+    with pytest.raises(ExecutorUnavailable):
+        executor_with(api).submit(_platform_spec())
+    assert any(m == "DELETE" and "stac-run-" in p for m, p, _b in api.calls)
+
+
+def test_an_environment_string_over_the_os_limit_is_rejected_before_any_daemon_call():
+    api = FakeApi({"create": {"Id": "c1"}})
+    with pytest.raises(RunRejected):
+        executor_with(api).submit(_platform_spec(env={"BIG": "x" * 131_072}))
+    assert api.calls == []
 
 
 def test_a_daemon_no_such_image_body_reaches_the_match_through_the_http_layer(monkeypatch):
@@ -1552,3 +1648,42 @@ def test_the_spec_carries_the_revisions_network_level_and_hosts():
         code="print(1)", env={}, credentials=creds,
     )
     assert (plain.network_level, plain.network_hosts) == ("isolated", ())
+
+
+# What Docker Engine really answers at start (captured 2026-12-10): HTTP 400,
+# not 500, with runc's chain in front of the reason.
+_REAL = (
+    "failed to create task for container: failed to create shim task: OCI runtime create "
+    "failed: runc create failed: unable to start container process: error during container "
+    "init: exec: "
+)
+
+
+@pytest.mark.parametrize(
+    ("tail", "reason"),
+    [
+        ('"/nonexistent": stat /nonexistent: no such file or directory',
+         'exec: "/nonexistent": stat /nonexistent: no such file or directory'),
+        ('"nope": executable file not found in $PATH',
+         'exec: "nope": executable file not found in $PATH'),
+        ('"/etc/hostname": permission denied', 'exec: "/etc/hostname": permission denied'),
+    ],
+)
+def test_the_real_engine_answer_for_an_unrunnable_command_names_the_command(tail, reason):
+    from pipeline.process.docker_executor import EngineHTTPError, classify_refusal
+
+    err = EngineHTTPError("start", status=400, detail=json.dumps({"message": _REAL + tail}))
+    classified = classify_refusal(err, phase="start")
+    assert isinstance(classified, RunRejected)
+    assert str(classified) == f"the run's command could not be started: {reason}"
+
+
+def test_a_plain_400_at_start_is_still_a_rejected_configuration():
+    from pipeline.process.docker_executor import EngineHTTPError, classify_refusal
+
+    err = EngineHTTPError(
+        "create", status=400, detail=json.dumps({"message": "Minimum memory limit allowed is 6MB"})
+    )
+    classified = classify_refusal(err, phase="create")
+    assert isinstance(classified, RunRejected)
+    assert "rejected this run's configuration: Minimum memory limit" in str(classified)

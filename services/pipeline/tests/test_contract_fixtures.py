@@ -789,3 +789,34 @@ def test_ingest_file_status_vocabulary_matches_golden():
     moves = fixture["operator_moves"]
     assert moves["retry"] == {"from": repo.STATUS_FAILED, "to": repo.STATUS_SETTLED}
     assert moves["dismiss"] == {"from": repo.STATUS_FAILED, "to": repo.STATUS_ABANDONED}
+
+
+CODE_LIMIT = _load("process-code-limit.json")
+
+
+@pytest.mark.parametrize("case", CODE_LIMIT["cases"], ids=lambda c: c["name"])
+def test_process_code_limit_matches_the_app(case):
+    """#228: one limit, measured in UTF-8 bytes, enforced at save (Zod) and at
+    run time (here) -- the second covers revisions stored before the cap."""
+    from pipeline.process.config import ProcessRuntime
+    from pipeline.process.credentials import RunCredentials
+    from pipeline.process.executor import RunRejected
+    from pipeline.process.launch import MAX_CODE_BYTES, build_run_spec
+
+    assert CODE_LIMIT["max_code_bytes"] == MAX_CODE_BYTES
+    code = case["unit"] * case["repeat"]
+
+    def build():
+        return build_run_spec(
+            Settings.from_env({"STAGING_BUCKET": "b"}),
+            run_id="r", process_id="p",
+            runtime=ProcessRuntime(kind="inline_python"),
+            code=code, env={},
+            credentials=RunCredentials("A", "S", "T", "b", "p/", None, "r"),
+        )
+
+    if case["accepted"]:
+        build()
+    else:
+        with pytest.raises(RunRejected):
+            build()

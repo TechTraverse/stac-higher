@@ -132,6 +132,16 @@ class RunRejected(HardwareUnavailable):
     (the claim path's :class:`HardwareUnavailable` branch)."""
 
 
+class RunStartFailed(ExecutorError):
+    """The backend refused to create or start the run for a reason that is
+    not an outage and not known to be permanent (#228): a policy denial, a
+    name conflict, an unexplained 4xx, a 5xx the daemon will not explain.
+    Like :class:`ImageMissing` the caller spends an attempt, so the run dies
+    on budget and raises the ``process_failed`` alert instead of requeuing
+    forever. Deliberately NOT an :class:`ExecutorUnavailable`. Where the
+    refusal is certain to repeat, :class:`RunRejected` fails the run at once."""
+
+
 class ImagePullFailed(ExecutorError):
     """The daemon refused or could not pull a user image by digest (C-2,
     spec §8.4). A per-run OUTCOME, not an outage: the registry may have

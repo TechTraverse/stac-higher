@@ -58,6 +58,7 @@ from pipeline.process.executor import (
     RUN_KIND_LABEL,
     RUN_UID,
     Executor,
+    ExecutorError,
     ExecutorUnavailable,
     ExitStatus,
     HardwareUnavailable,
@@ -67,7 +68,9 @@ from pipeline.process.executor import (
     RegistryAuth,
     RunEvent,
     RunHandle,
+    RunRejected,
     RunSpec,
+    RunStartFailed,
     RunState,
     oom_error,
 )
@@ -168,6 +171,104 @@ class EngineHTTPError(ExecutorUnavailable):
         self.detail = detail
 
 
+#: Linux caps ONE environment string (``NAME=value`` plus its NUL) at
+#: ``MAX_ARG_STRLEN``; the exec of the container's process fails past it.
+MAX_ENV_STRING_BYTES = 131_072
+
+#: Engine answers that mean "the daemon or its proxy is not there right now":
+#: the only HTTP statuses that requeue without spending an attempt.
+_GATEWAY_STATUSES = (502, 503, 504)
+
+#: What the runtime says when the run's OWN command cannot be executed. The
+#: image is pinned and the command is the run's, so asking again cannot help.
+_OCI_COMMAND_FAILURES = (
+    "executable file not found",
+    "no such file or directory",
+    "permission denied",
+    "exec format error",
+    "argument list too long",
+    "not a directory",
+    "is a directory",
+)
+
+#: Where the runtime reports a failure to execute the command, as opposed to
+#: one setting the container up.
+_OCI_EXEC_CONTEXT = (
+    "unable to start container process",
+    "exec:",
+    "fork/exec",
+    "exec format error",
+)
+
+_REASON_LIMIT = 300
+
+
+def _engine_message(detail: str) -> str:
+    """The daemon's ``{"message": ...}`` body as plain text, bounded."""
+    text = detail
+    try:
+        doc = json.loads(detail)
+    except ValueError:
+        doc = None
+    if isinstance(doc, dict) and isinstance(doc.get("message"), str):
+        text = doc["message"]
+    return text.strip()[:_REASON_LIMIT]
+
+
+def _oci_reason(detail: str) -> str:
+    """The part of an OCI runtime error the run's author can act on: what the
+    runtime could not do, without its wrapper (runc/containerd) prefixes."""
+    text = _engine_message(detail)
+    marker = "unable to start container process: "
+    if marker in text:
+        text = text.split(marker, 1)[1]
+    text = text.removeprefix("error during container init: ")
+    if text.endswith(": unknown"):
+        text = text[: -len(": unknown")]
+    return text
+
+
+def classify_refusal(err: EngineHTTPError, *, phase: str) -> ExecutorError | None:
+    """#228: what a create/start answer means for the RUN.
+
+    ``None`` is an outage (re-raise ``err``; the run requeues without
+    spending an attempt): only a gateway failure. Everything else is a
+    per-run outcome, so a run cannot be requeued for free forever.
+
+    * 400 -- the daemon validated the config and refused it; the same config
+      gets the same answer: :class:`RunRejected`, dead at once.
+    * start 500 whose runtime error says the command cannot be executed:
+      :class:`RunRejected` (deterministic for a pinned image and a command).
+    * any other 4xx (403 policy denial, 404, 409 name conflict, 422) and any
+      other 5xx (the Engine uses 500 for the run's own faults AND for daemon
+      faults, and the text cannot tell which): :class:`RunStartFailed`, an
+      attempt spent, dead on budget. Cannot-decide picks the branch that ends.
+    """
+    if err.status in _GATEWAY_STATUSES:
+        return None
+    # Checked before the plain 400: a current Engine answers 400 (older ones
+    # 500) when the command cannot be executed, with the same runtime text.
+    if phase == "start" and (err.status == 400 or err.status >= 500):
+        lowered = err.detail.lower()
+        # Only an error from executing the command itself. The same words
+        # ("no such file or directory", "permission denied") also appear in
+        # host-side failures (a mount source, a device), which may pass.
+        about_exec = any(marker in lowered for marker in _OCI_EXEC_CONTEXT)
+        if about_exec and any(marker in lowered for marker in _OCI_COMMAND_FAILURES):
+            return RunRejected(
+                f"the run's command could not be started: {_oci_reason(err.detail)}"
+            )
+    if err.status == 400:
+        return RunRejected(
+            "the container runtime rejected this run's configuration: "
+            + _engine_message(err.detail)
+        )
+    return RunStartFailed(
+        f"the container runtime refused to {phase} this run (HTTP {err.status}); "
+        "the pipeline log has the runtime's answer"
+    )
+
+
 def encode_registry_auth(auth: RegistryAuth) -> str:
     """The Engine API's ``X-Registry-Auth`` value: base64url JSON."""
     doc = {"username": auth.username, "password": auth.password, "serveraddress": auth.server}
@@ -208,6 +309,19 @@ def _pinned(image: str) -> tuple[str, str]:
     if not sep or not is_image_reference(reference) or not is_image_digest(digest):
         raise ImagePullFailed(f"refusing to launch a user image not pinned by digest: {image!r}")
     return reference, digest
+
+
+def _check_env_sizes(spec: RunSpec) -> None:
+    """#228: one env string over the OS limit fails the container's exec at
+    start; say so up front, as the run's own error."""
+    for key, value in spec.env.items():
+        if len(f"{key}={value}".encode()) >= MAX_ENV_STRING_BYTES:
+            if key == CODE_ENV_VAR:
+                raise RunRejected("the process code is larger than the platform can pass to a run")
+            raise RunRejected(
+                f"environment variable {key} is larger than the operating system allows "
+                "for one variable (about 128 KB)"
+            )
 
 
 def assert_safe_docker_host(docker_host: str) -> None:
@@ -442,6 +556,7 @@ class DockerExecutor(Executor):
         # container, naming the profile. No GPU asked, no probe.
         if spec.user_image:
             _pinned(spec.image)  # an unpinned image is refused before any daemon call
+        _check_env_sizes(spec)
         cpu_capped = spec.kind == "process" and not spec.cpu_exempt
         if cpu_capped:
             self._check_cpus(spec)
@@ -539,6 +654,18 @@ class DockerExecutor(Executor):
             refusal = self._hardware_refusal(spec, err)
             if refusal is not None:
                 raise refusal from err
+            self._remove_possible_leftover(name, err)
+            classified = classify_refusal(err, phase="create")
+            if classified is not None:
+                logger.warning(
+                    "docker refused a run's create",
+                    extra={"run_id": spec.run_id, "status": err.status, "detail": err.detail,
+                           "classified": type(classified).__name__},
+                )
+                raise classified from err
+            raise
+        except ExecutorUnavailable as err:
+            self._remove_possible_leftover(name, err)
             raise
         container_id = created.get("Id") if isinstance(created, dict) else None
         if not container_id:
@@ -546,20 +673,37 @@ class DockerExecutor(Executor):
 
         try:
             self._request("POST", f"/containers/{container_id}/start")
-        except ExecutorUnavailable as err:
+        except ExecutorError as err:
             # A created-but-unstarted container is exactly the orphan `reap`
             # exists for; leaving it behind would leak a container per failed
-            # start.
+            # start -- whatever the class of the failure (#228).
             self.reap(RunHandle(id=container_id, backend=self.name))
+            if not isinstance(err, EngineHTTPError):
+                raise
             # Some daemons accept DeviceRequests on create and refuse the
             # driver on start (K-3).
-            refusal = (
-                self._hardware_refusal(spec, err) if isinstance(err, EngineHTTPError) else None
-            )
+            refusal = self._hardware_refusal(spec, err)
             if refusal is not None:
                 raise refusal from err
+            classified = classify_refusal(err, phase="start")
+            if classified is not None:
+                logger.warning(
+                    "docker refused a run's start",
+                    extra={"run_id": spec.run_id, "status": err.status, "detail": err.detail,
+                           "classified": type(classified).__name__},
+                )
+                raise classified from err
             raise
         return RunHandle(id=container_id, backend=self.name)
+
+    def _remove_possible_leftover(self, name: str, err: ExecutorUnavailable) -> None:
+        """A create that timed out or answered 5xx may have made the
+        container before the answer was lost. Its name is the run's alone, so
+        remove it best-effort; otherwise the next attempt meets a 409."""
+        if isinstance(err, EngineHTTPError) and err.status < 500:
+            return  # a definite refusal: nothing was created
+        with contextlib.suppress(ExecutorUnavailable):
+            self._request("DELETE", f"/containers/{urllib.parse.quote(name)}?force=1&v=1")
 
     def status(self, handle: RunHandle) -> RunState:
         """K-4: one inspect. A 404 is ``lost`` (the daemon affirms it is
