@@ -17,13 +17,15 @@ from urllib.parse import urlparse
 
 import icechunk as ic
 import obstore as obs
+import pathlib
 import xarray as xr
 from obstore.store import S3Store
 from virtualizarr import open_virtual_dataset
 from virtualizarr.parsers import HDFParser
 from virtualizarr.registry import ObjectStoreRegistry
 
-MAIN = "/Users/caesterlein/Projects/TechTraverse/stac-higher/services/pipeline/src/pipeline/connections"
+# Repo root is three levels up from docs/research/<spike>/.
+MAIN = str(pathlib.Path(__file__).resolve().parents[3] / "services/pipeline/src/pipeline/connections")
 spec = importlib.util.spec_from_file_location("egress", f"{MAIN}/egress.py")
 egress = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(egress)

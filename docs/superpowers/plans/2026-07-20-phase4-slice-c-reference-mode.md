@@ -923,7 +923,7 @@ Expected: PASS + "All checks passed!". Fix any ruff findings (line length, impor
 
 - [ ] **Step 6: Update ADR 0005 "Revisit".** Note that `storage_mode: reference` shipped as a durably-reachable-source-only branch in `resolveAssetTarget` (no app decryption), with private-source reference deferred.
 
-- [ ] **Step 7: Update the auto-memory.** In `/Users/caesterlein/.claude/projects/-Users-caesterlein-Projects-ogc-maps-stac-higher/memory/phase-progress.md`, record Slice C done + the durably-reachable-only decision and its follow-ups.
+- [ ] **Step 7: Update the auto-memory.** In the agent's per-project progress notes (`phase-progress.md`), record Slice C done + the durably-reachable-only decision and its follow-ups.
 
 - [ ] **Step 8: Commit.**
 

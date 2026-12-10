@@ -54,7 +54,7 @@
 - [ ] **Step 1: Create the worktree**
 
 ```bash
-cd /Users/caesterlein/Projects/TechTraverse/stac-higher
+cd <repo root>
 git worktree add .claude/worktrees/m3-b-pool -b ai/m3-b-pool ai/main
 cd .claude/worktrees/m3-b-pool/services/pipeline
 uv sync --extra dev
@@ -852,7 +852,7 @@ the `[float(v) for v in row[0]]` return are unchanged.
 - [ ] **Step 6: Prove no SQL moved**
 
 ```bash
-cd /Users/caesterlein/Projects/TechTraverse/stac-higher/.claude/worktrees/m3-b-pool
+cd .claude/worktrees/m3-b-pool
 git diff -U0 -- services/pipeline/src/pipeline | grep '^[-+]' | grep -iE "SELECT|INSERT|UPDATE|DELETE|CALL |FOR UPDATE|ON CONFLICT"
 ```
 Expected: **no output**. Any hit means a statement moved in a slice whose whole
@@ -1272,7 +1272,7 @@ This slice touches neither: no new job, no new metric.
 - [ ] **Step 1: Confirm `docs/backend.md` is out of scope**
 
 ```bash
-cd /Users/caesterlein/Projects/TechTraverse/stac-higher/.claude/worktrees/m3-b-pool
+cd .claude/worktrees/m3-b-pool
 grep -nE "PROCESS_RUNTIME_IMAGE|EGRESS_ALLOW_HOSTS|STAGING_BUCKET|GC_BATCH_ITEMS" docs/backend.md
 ```
 Expected: **no output** — `docs/backend.md`'s env table is app-scoped (its
@@ -1370,7 +1370,7 @@ immediately after `- HEALTH_PORT=8083` (line 261):
 - [ ] **Step 5: Verify compose still parses**
 
 ```bash
-cd /Users/caesterlein/Projects/TechTraverse/stac-higher/.claude/worktrees/m3-b-pool
+cd .claude/worktrees/m3-b-pool
 docker compose config --quiet
 ```
 Expected: no output, exit 0. (If Docker is unavailable in this environment,
@@ -1400,7 +1400,7 @@ and the load harness. A teammate agent must stop after Task 6 and report.
 - [ ] **Step 1: Full gates on the branch**
 
 ```bash
-cd /Users/caesterlein/Projects/TechTraverse/stac-higher/.claude/worktrees/m3-b-pool
+cd .claude/worktrees/m3-b-pool
 npm run verify
 cd services/pipeline && uv run pytest -q && uv run ruff check .
 ```
@@ -1415,7 +1415,7 @@ M3-A's 7–10× pgstac win on top of it. Both runs therefore have `use_queue` on
 and the drainer ticking; only the pooling differs.
 
 ```bash
-cd /Users/caesterlein/Projects/TechTraverse/stac-higher
+cd <repo root>
 git checkout ai/main                      # M3-A merged, M3-B not yet
 docker compose up -d --build --wait
 set -a; . .env; set +a                    # CREDENTIALS_MASTER_KEY for the harness
@@ -1450,7 +1450,7 @@ uv run python -m pipeline.loadgen --label m3b teardown
 - [ ] **Step 3: Repeat on the pooled build**
 
 ```bash
-cd /Users/caesterlein/Projects/TechTraverse/stac-higher
+cd <repo root>
 git checkout ai/m3-b-pool
 docker compose up -d --build --wait
 cd services/pipeline
@@ -1517,12 +1517,12 @@ git commit -m "docs: M3-B done — connection pool, measured session-delta evide
 - [ ] **Step 5: Merge**
 
 ```bash
-cd /Users/caesterlein/Projects/TechTraverse/stac-higher
+cd <repo root>
 git checkout ai/main
 git merge ai/m3-b-pool --no-ff -m "Merge ai/m3-b-pool: M3-B connection pool across the pipeline repos"
 npm run verify
 cd services/pipeline && uv run pytest -q && uv run ruff check .
-cd /Users/caesterlein/Projects/TechTraverse/stac-higher
+cd <repo root>
 git worktree remove .claude/worktrees/m3-b-pool
 git branch -d ai/m3-b-pool
 ```
