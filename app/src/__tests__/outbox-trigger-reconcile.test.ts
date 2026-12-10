@@ -16,13 +16,22 @@ const db = vi.hoisted(() => ({
   reconcileError: null as unknown,
   /** What pg_try_advisory_xact_lock answers (#287: retries only). */
   tryLockAcquired: true,
+  /** Thrown by getClient(); null = hands out a client. */
+  getClientError: null as unknown,
+  /** Thrown by a plain ROLLBACK; null = succeeds. */
+  rollbackError: null as unknown,
+  /** What each client's release() was called with, in order. */
+  releases: [] as unknown[][],
 }));
 
 vi.mock("@/lib/db/connection", () => ({
   query: vi.fn(async () => ({ rows: [] })),
-  getClient: vi.fn(async () => ({
+  getClient: vi.fn(async () => {
+    if (db.getClientError) throw db.getClientError;
+    return {
     query: vi.fn(async (sql: string) => {
       db.executed.push(sql);
+      if (sql === "ROLLBACK" && db.rollbackError) throw db.rollbackError;
       if (sql.includes("item_events_capture_trg") && db.reconcileError) {
         throw db.reconcileError;
       }
@@ -31,8 +40,11 @@ vi.mock("@/lib/db/connection", () => ({
       }
       return { rows: [] };
     }),
-    release: vi.fn(),
-  })),
+    release: vi.fn((...args: unknown[]) => {
+      db.releases.push(args);
+    }),
+    };
+  }),
 }));
 
 type MigrateModule = typeof import("@/lib/db/migrate");
@@ -55,6 +67,9 @@ beforeEach(() => {
   db.executed = [];
   db.reconcileError = null;
   db.tryLockAcquired = true;
+  db.getClientError = null;
+  db.rollbackError = null;
+  db.releases = [];
   // No jitter unless a test asks for it: a factor of exactly 1.
   vi.spyOn(Math, "random").mockReturnValue(0.5);
 });
@@ -263,6 +278,55 @@ describe("runMigrations and the outbox trigger", () => {
     await runMigrations();
     expect(db.executed).toContain(RECONCILE_OUTBOX_TRIGGER_SQL);
     expect(db.executed.at(-1)).toBe("COMMIT");
+  });
+
+  it("a retry that cannot even get a connection does not fail the caller, and backs off (#287)", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const { runMigrations, OUTBOX_TRIGGER_RETRY_MS, RECONCILE_OUTBOX_TRIGGER_SQL } =
+      await freshModule();
+    db.reconcileError = lockTimeout();
+    await runMigrations();
+
+    // The pool is saturated (bulk load): getClient() times out.
+    db.getClientError = new Error("timeout exceeded when trying to connect");
+    vi.advanceTimersByTime(OUTBOX_TRIGGER_RETRY_MS);
+    await expect(runMigrations()).resolves.toBeUndefined();
+    expect(warn).toHaveBeenLastCalledWith(
+      expect.stringContaining("timeout exceeded when trying to connect"),
+    );
+
+    // Backed off (doubled), not retried by the very next request.
+    db.getClientError = null;
+    db.reconcileError = null;
+    db.executed = [];
+    vi.advanceTimersByTime(2 * OUTBOX_TRIGGER_RETRY_MS - 1);
+    await runMigrations();
+    expect(db.executed).toEqual([]);
+    vi.advanceTimersByTime(1);
+    await runMigrations();
+    expect(db.executed).toContain(RECONCILE_OUTBOX_TRIGGER_SQL);
+  });
+
+  it("a first run that cannot get a connection still fails its caller", async () => {
+    const { runMigrations } = await freshModule();
+    db.getClientError = new Error("timeout exceeded when trying to connect");
+    await expect(runMigrations()).rejects.toThrow("timeout exceeded");
+  });
+
+  it("releases the client as broken when ROLLBACK itself fails", async () => {
+    const { runMigrations } = await freshModule();
+    db.reconcileError = Object.assign(new Error("permission denied"), { code: "42501" });
+    const rollbackFailure = new Error("rollback failed");
+    db.rollbackError = rollbackFailure;
+    await expect(runMigrations()).rejects.toThrow("permission denied");
+    expect(db.releases).toEqual([[rollbackFailure]]);
+  });
+
+  it("releases the client normally after a clean run", async () => {
+    const { runMigrations } = await freshModule();
+    await runMigrations();
+    expect(db.releases).toEqual([[undefined]]);
   });
 
   it("any other error still fails the whole run", async () => {

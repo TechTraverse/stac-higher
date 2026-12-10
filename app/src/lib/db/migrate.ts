@@ -1923,13 +1923,14 @@ const RECONCILE_PARTITIONS_SQL = `
 `;
 
 let migrated = false;
-// Set when the migrations committed but the outbox trigger was skipped for its
-// lock: until then, calls return at once; after it, the next call runs again
-// (applying nothing, re-trying the trigger).
+// Set when the migrations committed but the outbox trigger was not created
+// (lock timeout, or a retry that failed or found the lock busy): until then,
+// calls return at once; after it, the next call runs again (applying
+// nothing, re-trying the trigger).
 let triggerRetryAt = 0;
 // Consecutive attempts that failed to create the trigger (lock timeout or a
-// retry's error; not a skip for a busy lock); > 0 also means this process's
-// migrations have already committed (#287).
+// retry's error; not a retry that found the lock busy); > 0 also means this
+// process's migrations have already committed (#287).
 let triggerAttempts = 0;
 // The run in progress, shared by every caller that arrives while it runs: a
 // cold pod's concurrent first requests would otherwise each start their own
@@ -1938,7 +1939,8 @@ let inFlight: Promise<void> | null = null;
 
 /** Run the outbox-trigger reconcile under a savepoint. Returns false when it
  * gave up waiting for its lock (rolled back to the savepoint, warned); any
- * other error propagates and fails the whole run as before. */
+ * other error propagates: it fails a first run, and a retry backs off
+ * (migrateOnce). */
 async function reconcileOutboxTrigger(client: PoolClient): Promise<boolean> {
   await client.query("SAVEPOINT reconcile_outbox_trigger");
   try {
@@ -1970,7 +1972,43 @@ export async function runMigrations(): Promise<void> {
   return inFlight;
 }
 
+type RunOutcome =
+  | "ready" // the outbox trigger is in place: latch
+  | "failed" // the trigger could not be created (lock timeout, a retry's error)
+  | "busy"; // a retry found another pod holding the lock: nothing attempted
+
 async function migrateOnce(): Promise<void> {
+  // A retry of the outbox trigger (#287): this process's migrations already
+  // committed, so the request that set it off depends on nothing in it.
+  const retrying = triggerAttempts > 0;
+  let outcome: RunOutcome;
+  try {
+    outcome = await runOnce(retrying);
+  } catch (err) {
+    // A first run's error fails its callers, and the next call runs again at
+    // once. A retry's error, wherever it arises (no pool connection during a
+    // bulk load, a dropped connection, COMMIT failing), is logged and backed
+    // off like a lock timeout: it must not fail an unrelated request, nor send
+    // every following request straight into another attempt.
+    if (!retrying) throw err;
+    const msg = err instanceof Error ? err.message : String(err);
+    console.warn(
+      `[migrate] retrying item_events_capture_trg on pgstac.items failed: ${msg}; ` +
+        `item changes are not captured until it is created. Retrying with backoff.`,
+    );
+    outcome = "failed";
+  }
+
+  if (outcome === "ready") {
+    migrated = true;
+    return;
+  }
+  // "busy" leaves the backoff where it was: it put nothing on the items table.
+  if (outcome === "failed") triggerAttempts += 1;
+  triggerRetryAt = Date.now() + outboxTriggerRetryDelay(triggerAttempts);
+}
+
+async function runOnce(retrying: boolean): Promise<RunOutcome> {
   await query(`CREATE SCHEMA IF NOT EXISTS stac_higher`);
   await query(`
     CREATE TABLE IF NOT EXISTS stac_higher.migrations (
@@ -1979,12 +2017,11 @@ async function migrateOnce(): Promise<void> {
     )
   `);
 
-  // A retry after the trigger was skipped (#287): this process's migrations
-  // already committed, so the request that set it off needs nothing from it.
-  const retrying = triggerAttempts > 0;
   const client = await getClient();
-  // "skipped": another pod held the lock, so no CREATE TRIGGER was attempted.
-  let outcome: "ready" | "failed" | "skipped" = "ready";
+  // Set when ROLLBACK itself fails: the client is handed back as broken so
+  // pg-pool discards it instead of pooling a connection still in a
+  // transaction, holding the advisory lock.
+  let broken: Error | undefined;
   try {
     await client.query("BEGIN");
     // The pool's DATABASE_STATEMENT_TIMEOUT_MS (#219) is for request queries.
@@ -1995,50 +2032,34 @@ async function migrateOnce(): Promise<void> {
     // pool. Lock waits on hot tables stay bounded by each entry's own
     // `SET LOCAL lock_timeout` (029). Issued BEFORE the advisory lock.
     await client.query("SET LOCAL statement_timeout = 0");
-    let locked = true;
     if (retrying) {
-      // A trigger retry (#287): this process's migrations already committed,
-      // so there is nothing to wait for. If another pod holds the lock it is
-      // migrating or making the same attempt; queueing behind it would only
-      // put a second CREATE TRIGGER on the items table straight after the
-      // first. Skip, and try again after the next backoff.
+      // There is nothing to wait for (#287). If another pod holds the lock it
+      // is migrating or making the same attempt; queueing behind it would
+      // only put a second CREATE TRIGGER on the items table straight after
+      // the first. Step aside, and try again after the next backoff.
       const lock = await client.query<{ locked: boolean }>(
         "SELECT pg_try_advisory_xact_lock($1) AS locked",
         [ADVISORY_KEY],
       );
-      locked = lock.rows[0]?.locked === true;
+      if (lock.rows[0]?.locked !== true) {
+        await client.query("ROLLBACK");
+        return "busy";
+      }
     } else {
       await client.query("SELECT pg_advisory_xact_lock($1)", [ADVISORY_KEY]);
     }
 
-    if (locked) {
-      outcome = (await applyMigrationsAndReconcile(client)) ? "ready" : "failed";
-      await client.query("COMMIT");
-    } else {
-      outcome = "skipped";
-      await client.query("ROLLBACK");
-    }
+    const ready = await applyMigrationsAndReconcile(client);
+    await client.query("COMMIT");
+    return ready ? "ready" : "failed";
   } catch (err) {
-    await client.query("ROLLBACK").catch(() => {});
-    // A first run's error fails its callers, and the next call runs again at
-    // once. A retry's error (connection dropped, COMMIT failed) is logged and
-    // backed off like a lock timeout: it must not fail an unrelated request,
-    // nor send every following request straight into another attempt.
-    if (!retrying) throw err;
-    const msg = err instanceof Error ? err.message : String(err);
-    console.warn(`[migrate] retrying item_events_capture_trg failed: ${msg}`);
-    outcome = "failed";
+    await client.query("ROLLBACK").catch((rollbackErr: unknown) => {
+      broken = rollbackErr instanceof Error ? rollbackErr : new Error(String(rollbackErr));
+    });
+    throw err;
   } finally {
-    client.release();
+    client.release(broken);
   }
-
-  if (outcome === "ready") {
-    migrated = true;
-    return;
-  }
-  // A skip leaves the backoff where it was: it put nothing on the items table.
-  if (outcome === "failed") triggerAttempts += 1;
-  triggerRetryAt = Date.now() + outboxTriggerRetryDelay(triggerAttempts);
 }
 
 /** The body of a run, inside its transaction and under the advisory lock.
