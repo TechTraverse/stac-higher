@@ -49,7 +49,7 @@ from pipeline.process.executor import (
     RunState,
 )
 from pipeline.process.hardware import DEFAULT_HARDWARE_PROFILE
-from pipeline.process.launch import collect_run_log
+from pipeline.process.launch import read_run_log, store_collected_log
 from pipeline.process.ledger import (
     DEFAULT_MAX_ATTEMPTS_ON_UNREADABLE_RUNTIME,
     DEFAULT_TIMEOUT_ON_UNREADABLE_RUNTIME,
@@ -231,10 +231,11 @@ class Reconciler:
         ):
             error = f"the run had already exited {before.exit.exit_code}"
         now = self.clock()
+        payload = await self._read_log(handle)
         async with self.repo.collecting(run.id, handle=run.handle) as collecting:
             if collecting is None:
                 return "skipped"
-            log_ref = await self._log(run, handle)
+            log_ref = await self._store_log(run, payload)
             written = await collecting.finish(
                 status="cancelled", error=error, log_ref=log_ref, next_attempt_at=None, at=now
             )
@@ -242,9 +243,15 @@ class Reconciler:
         return written
 
     async def _collect_exit(self, run: SubmittedRun, handle: RunHandle, exit: ExitStatus) -> str:
-        """Row 4: logs -> verdict under the row lock; reap and publish after."""
+        """Row 4: logs -> verdict under the row lock; reap and publish after.
+        The log is READ first (#222): the container has exited, so its bytes
+        are final, and a long read must not hold the row lock and a
+        connection. Only the object-store write is under the lock, so a
+        stale reader that lost the row never overwrites a later attempt's
+        log (the key is per run)."""
         max_attempts, _timeout = self._budget(run)
         now = self.clock()
+        payload = await self._read_log(handle)
         async with self.repo.collecting(run.id, handle=run.handle) as collecting:
             if collecting is None:
                 return "skipped"
@@ -258,7 +265,7 @@ class Reconciler:
                 retry_wait_seconds=INFRA_RETRY_SECONDS,
                 error=exit.error,
             )
-            log_ref = await self._log(run, handle)
+            log_ref = await self._store_log(run, payload)
             written = await collecting.finish(
                 status=transition.status, error=transition.error, log_ref=log_ref,
                 next_attempt_at=transition.next_attempt_at, at=now,
@@ -375,10 +382,15 @@ class Reconciler:
             self.storage_client = self.storage_client()
         return self.storage_client
 
-    async def _log(self, run: SubmittedRun, handle: RunHandle) -> str | None:
+    async def _read_log(self, handle: RunHandle) -> bytes:
         return await asyncio.to_thread(
-            collect_run_log, self.executor, self.settings, self._storage(),
-            handle=handle, process_id=run.process_id, run_id=run.id,
+            read_run_log, self.executor, self.settings, handle=handle
+        )
+
+    async def _store_log(self, run: SubmittedRun, payload: bytes) -> str | None:
+        return await asyncio.to_thread(
+            store_collected_log, self.settings, self._storage(), payload,
+            process_id=run.process_id, run_id=run.id,
         )
 
     async def _wake_waiters(self, run: SubmittedRun) -> None:
