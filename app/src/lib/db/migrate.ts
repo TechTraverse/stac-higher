@@ -1857,11 +1857,32 @@ export const RECONCILE_OUTBOX_TRIGGER_SQL = `
 const LOCK_NOT_AVAILABLE = "55P03";
 
 /** After the outbox trigger could not be created for its lock, how long
- * runMigrations() returns at once before it tries again. Bounded so a
- * missing trigger (item changes not captured) does not stay missing for the
- * life of the process, but not every call either: each attempt can hold the
- * advisory lock, and its caller, for up to OUTBOX_TRIGGER_LOCK_TIMEOUT. */
+ * runMigrations() returns at once before it tries again: the first wait,
+ * doubled after each further failed attempt up to OUTBOX_TRIGGER_RETRY_MAX_MS
+ * (outboxTriggerRetryDelay). Bounded so a missing trigger (item changes not
+ * captured) does not stay missing for the life of the process, but not every
+ * call either: while CREATE TRIGGER queues for its lock it blocks every
+ * insert and update on pgstac.items behind it, for up to
+ * OUTBOX_TRIGGER_LOCK_TIMEOUT per attempt, and every app pod retries (#287). */
 export const OUTBOX_TRIGGER_RETRY_MS = 60_000;
+/** The longest wait between retries (before jitter is clamped to it). */
+export const OUTBOX_TRIGGER_RETRY_MAX_MS = 600_000;
+
+/** The wait after `attempt` (1-based) consecutive failed trigger attempts:
+ * exponential from OUTBOX_TRIGGER_RETRY_MS, capped at
+ * OUTBOX_TRIGGER_RETRY_MAX_MS, times a random factor in [0.75, 1.25) so pods
+ * that failed together (one lock holder, a bulk load) drift apart instead of
+ * queueing on the items table in step; the result never exceeds the cap. */
+export function outboxTriggerRetryDelay(
+  attempt: number,
+  random: () => number = Math.random,
+): number {
+  const backoff = Math.min(
+    OUTBOX_TRIGGER_RETRY_MS * 2 ** Math.max(0, attempt - 1),
+    OUTBOX_TRIGGER_RETRY_MAX_MS,
+  );
+  return Math.min(backoff * (0.75 + 0.5 * random()), OUTBOX_TRIGGER_RETRY_MAX_MS);
+}
 
 // Idempotent reconcile (M2-G, ADR 0012): keep monthly partitions provisioned
 // for item_events and audit_log — next month and the one after, on EVERY
@@ -1902,10 +1923,15 @@ const RECONCILE_PARTITIONS_SQL = `
 `;
 
 let migrated = false;
-// Set when the migrations committed but the outbox trigger was skipped for its
-// lock: until then, calls return at once; after it, the next call runs again
-// (applying nothing, re-trying the trigger).
+// Set when the migrations committed but the outbox trigger was not created
+// (lock timeout, or a retry that failed or found the lock busy): until then,
+// calls return at once; after it, the next call runs again (applying
+// nothing, re-trying the trigger).
 let triggerRetryAt = 0;
+// Consecutive attempts that failed to create the trigger (lock timeout or a
+// retry's error; not a retry that found the lock busy); > 0 also means this
+// process's migrations have already committed (#287).
+let triggerAttempts = 0;
 // The run in progress, shared by every caller that arrives while it runs: a
 // cold pod's concurrent first requests would otherwise each start their own
 // run, each holding a pool client while it queues on the advisory lock (#219).
@@ -1913,7 +1939,8 @@ let inFlight: Promise<void> | null = null;
 
 /** Run the outbox-trigger reconcile under a savepoint. Returns false when it
  * gave up waiting for its lock (rolled back to the savepoint, warned); any
- * other error propagates and fails the whole run as before. */
+ * other error propagates: it fails a first run, and a retry backs off
+ * (migrateOnce). */
 async function reconcileOutboxTrigger(client: PoolClient): Promise<boolean> {
   await client.query("SAVEPOINT reconcile_outbox_trigger");
   try {
@@ -1924,8 +1951,9 @@ async function reconcileOutboxTrigger(client: PoolClient): Promise<boolean> {
     console.warn(
       `[migrate] item_events_capture_trg is missing on pgstac.items and could not ` +
         `get its lock within ${OUTBOX_TRIGGER_LOCK_TIMEOUT}; item changes are not ` +
-        `captured until it is created. A running app retries after ` +
-        `${OUTBOX_TRIGGER_RETRY_MS / 1000} s; otherwise the next start does.`,
+        `captured until it is created. A running app retries with backoff, ` +
+        `from about ${OUTBOX_TRIGGER_RETRY_MS / 1000} s up to ` +
+        `${OUTBOX_TRIGGER_RETRY_MAX_MS / 1000} s; otherwise the next start does.`,
     );
     return false;
   }
@@ -1944,7 +1972,43 @@ export async function runMigrations(): Promise<void> {
   return inFlight;
 }
 
+type RunOutcome =
+  | "ready" // the outbox trigger is in place: latch
+  | "failed" // the trigger could not be created (lock timeout, a retry's error)
+  | "busy"; // a retry found another pod holding the lock: nothing attempted
+
 async function migrateOnce(): Promise<void> {
+  // A retry of the outbox trigger (#287): this process's migrations already
+  // committed, so the request that set it off depends on nothing in it.
+  const retrying = triggerAttempts > 0;
+  let outcome: RunOutcome;
+  try {
+    outcome = await runOnce(retrying);
+  } catch (err) {
+    // A first run's error fails its callers, and the next call runs again at
+    // once. A retry's error, wherever it arises (no pool connection during a
+    // bulk load, a dropped connection, COMMIT failing), is logged and backed
+    // off like a lock timeout: it must not fail an unrelated request, nor send
+    // every following request straight into another attempt.
+    if (!retrying) throw err;
+    const msg = err instanceof Error ? err.message : String(err);
+    console.warn(
+      `[migrate] retrying item_events_capture_trg on pgstac.items failed: ${msg}; ` +
+        `item changes are not captured until it is created. Retrying with backoff.`,
+    );
+    outcome = "failed";
+  }
+
+  if (outcome === "ready") {
+    migrated = true;
+    return;
+  }
+  // "busy" leaves the backoff where it was: it put nothing on the items table.
+  if (outcome === "failed") triggerAttempts += 1;
+  triggerRetryAt = Date.now() + outboxTriggerRetryDelay(triggerAttempts);
+}
+
+async function runOnce(retrying: boolean): Promise<RunOutcome> {
   await query(`CREATE SCHEMA IF NOT EXISTS stac_higher`);
   await query(`
     CREATE TABLE IF NOT EXISTS stac_higher.migrations (
@@ -1954,7 +2018,10 @@ async function migrateOnce(): Promise<void> {
   `);
 
   const client = await getClient();
-  let triggerReady = true;
+  // Set when ROLLBACK itself fails: the client is handed back as broken so
+  // pg-pool discards it instead of pooling a connection still in a
+  // transaction, holding the advisory lock.
+  let broken: Error | undefined;
   try {
     await client.query("BEGIN");
     // The pool's DATABASE_STATEMENT_TIMEOUT_MS (#219) is for request queries.
@@ -1965,46 +2032,64 @@ async function migrateOnce(): Promise<void> {
     // pool. Lock waits on hot tables stay bounded by each entry's own
     // `SET LOCAL lock_timeout` (029). Issued BEFORE the advisory lock.
     await client.query("SET LOCAL statement_timeout = 0");
-    await client.query("SELECT pg_advisory_xact_lock($1)", [ADVISORY_KEY]);
-
-    // One round-trip for the whole applied set rather than one per migration:
-    // runMigrations() blocks the first API request while holding the advisory
-    // lock, and that per-migration SELECT grew with every migration added.
-    // The lock makes reading the set once equivalent to re-reading it.
-    const applied = await client.query<{ name: string }>(
-      `SELECT name FROM stac_higher.migrations`,
-    );
-    const done = new Set(applied.rows.map((row) => row.name));
-
-    for (const migration of MIGRATIONS) {
-      if (done.has(migration.name)) continue;
-      await client.query(migration.sql);
-      await client.query(
-        `INSERT INTO stac_higher.migrations (name) VALUES ($1)`,
-        [migration.name],
+    if (retrying) {
+      // There is nothing to wait for (#287). If another pod holds the lock it
+      // is migrating or making the same attempt; queueing behind it would
+      // only put a second CREATE TRIGGER on the items table straight after
+      // the first. Step aside, and try again after the next backoff.
+      const lock = await client.query<{ locked: boolean }>(
+        "SELECT pg_try_advisory_xact_lock($1) AS locked",
+        [ADVISORY_KEY],
       );
+      if (lock.rows[0]?.locked !== true) {
+        await client.query("ROLLBACK");
+        return "busy";
+      }
+    } else {
+      await client.query("SELECT pg_advisory_xact_lock($1)", [ADVISORY_KEY]);
     }
 
-    // Runs every call (not tracked): attaches the outbox trigger once
-    // pgstac.items exists, even if migration 007 was recorded before it did.
-    // Under a savepoint, so a lock timeout there (#219) leaves the migrations
-    // above and the partitions below to commit.
-    triggerReady = await reconcileOutboxTrigger(client);
-    // Runs every call (not tracked): provision upcoming monthly partitions
-    // for the migration-018 partitioned tables (M2-G, ADR 0012).
-    await client.query(RECONCILE_PARTITIONS_SQL);
-
+    const ready = await applyMigrationsAndReconcile(client);
     await client.query("COMMIT");
+    return ready ? "ready" : "failed";
   } catch (err) {
-    await client.query("ROLLBACK").catch(() => {});
+    await client.query("ROLLBACK").catch((rollbackErr: unknown) => {
+      broken = rollbackErr instanceof Error ? rollbackErr : new Error(String(rollbackErr));
+    });
     throw err;
   } finally {
-    client.release();
+    client.release(broken);
+  }
+}
+
+/** The body of a run, inside its transaction and under the advisory lock.
+ * Returns whether the outbox trigger is in place. */
+async function applyMigrationsAndReconcile(client: PoolClient): Promise<boolean> {
+  // One round-trip for the whole applied set rather than one per migration:
+  // runMigrations() blocks the first API request while holding the advisory
+  // lock, and that per-migration SELECT grew with every migration added.
+  // The lock makes reading the set once equivalent to re-reading it.
+  const applied = await client.query<{ name: string }>(
+    `SELECT name FROM stac_higher.migrations`,
+  );
+  const done = new Set(applied.rows.map((row) => row.name));
+
+  for (const migration of MIGRATIONS) {
+    if (done.has(migration.name)) continue;
+    await client.query(migration.sql);
+    await client.query(
+      `INSERT INTO stac_higher.migrations (name) VALUES ($1)`,
+      [migration.name],
+    );
   }
 
-  if (triggerReady) {
-    migrated = true;
-  } else {
-    triggerRetryAt = Date.now() + OUTBOX_TRIGGER_RETRY_MS;
-  }
+  // Runs every call (not tracked): attaches the outbox trigger once
+  // pgstac.items exists, even if migration 007 was recorded before it did.
+  // Under a savepoint, so a lock timeout there (#219) leaves the migrations
+  // above and the partitions below to commit.
+  const triggerReady = await reconcileOutboxTrigger(client);
+  // Runs every call (not tracked): provision upcoming monthly partitions
+  // for the migration-018 partitioned tables (M2-G, ADR 0012).
+  await client.query(RECONCILE_PARTITIONS_SQL);
+  return triggerReady;
 }

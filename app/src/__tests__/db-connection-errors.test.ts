@@ -33,12 +33,53 @@ describe("createPool connection errors", () => {
     const log = vi.spyOn(console, "error").mockImplementation(() => {});
     const pool = createPool({ connectionString: "postgresql://u:p@db.invalid:5432/x" });
     // Stands in for a pg.Client: pg-pool emits `connect` once per new
-    // connection, and removes its own error listener when one is checked out.
+    // connection and `acquire` at each checkout, when it also removes its own
+    // error listener.
     const client = new EventEmitter();
     pool.emit("connect", client);
+    pool.emit("acquire", client);
 
     expect(() => client.emit("error", new Error(DROPPED))).not.toThrow();
     expect(log).toHaveBeenCalledWith(`[db] connection error: ${DROPPED}`);
+
+    await pool.end();
+  });
+
+  // #287: pg-pool keeps its own error listener on an idle connection and
+  // forwards to the pool, so the connection's own listener fires too. Each
+  // error must be logged once.
+  it("logs an error on an idle connection once, not once per listener", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const pool = createPool({ connectionString: "postgresql://u:p@db.invalid:5432/x" });
+    const client = new EventEmitter();
+    pool.emit("connect", client);
+    // What pg-pool's idle listener does: forward the client's error to the pool.
+    client.on("error", (err) => pool.emit("error", err, client));
+
+    client.emit("error", new Error(DROPPED));
+    expect(log).toHaveBeenCalledTimes(1);
+    expect(log).toHaveBeenCalledWith(`[db] connection error: ${DROPPED}`);
+
+    await pool.end();
+  });
+
+  it("logs a checked-out connection's error once, and again once after it is released", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const pool = createPool({ connectionString: "postgresql://u:p@db.invalid:5432/x" });
+    const client = new EventEmitter();
+    const forward = (err: Error) => pool.emit("error", err, client);
+    pool.emit("connect", client);
+
+    // Checked out: pg-pool has removed its forwarding listener.
+    pool.emit("acquire", client);
+    client.emit("error", new Error(DROPPED));
+    expect(log).toHaveBeenCalledTimes(1);
+
+    // Released: pg-pool puts the forwarding listener back, then emits release.
+    client.on("error", forward);
+    pool.emit("release", undefined, client);
+    client.emit("error", new Error(DROPPED));
+    expect(log).toHaveBeenCalledTimes(2);
 
     await pool.end();
   });
