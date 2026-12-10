@@ -10,14 +10,9 @@
 import { query } from "@/lib/db/connection";
 import { runMigrations } from "@/lib/db/migrate";
 import { iso } from "@/lib/associations/storage";
+import type { ProxyCatalog } from "./types";
 
-export interface ProxyCatalog {
-  id: string;
-  url: string;
-  name: string | null;
-  created_by: string;
-  created_at: string;
-}
+export type { ProxyCatalog };
 
 interface Row {
   id: string;

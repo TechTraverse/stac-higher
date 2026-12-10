@@ -1,11 +1,17 @@
 import { $builtInCatalog, $catalogs } from "@/stores/catalogStore";
 import type { StacCatalog } from "@/stores/catalogStore";
 import { LOGIN_REQUIRED_HEADER } from "@/lib/http/login-required";
-import { createLoginRequiredError } from "./login-required";
+import { PROXY_TARGET_NOT_REGISTERED } from "@/lib/proxy/constants";
+import {
+  createLoginRequiredError,
+  createProxyNotRegisteredError,
+} from "./login-required";
 import { StacApiError } from "./types";
 
 export {
   createLoginRequiredError,
+  createProxyNotRegisteredError,
+  PROXY_NOT_REGISTERED_MESSAGE,
   PROXY_SIGN_IN_MESSAGE,
   STACINDEX_SIGN_IN_MESSAGE,
 } from "./login-required";
@@ -42,6 +48,19 @@ export function isLoginRequired(response: Response): boolean {
     response.status === 401 &&
     response.headers.get(LOGIN_REQUIRED_HEADER) === "1"
   );
+}
+
+/** True for the proxy's own refusal of an unregistered catalog (#265): a 403
+ * whose body carries the proxy's `code`. Reads a clone, so the caller can
+ * still consume the body. */
+export async function isProxyNotRegistered(response: Response): Promise<boolean> {
+  if (response.status !== 403) return false;
+  try {
+    const body = (await response.clone().json()) as { code?: unknown };
+    return body.code === PROXY_TARGET_NOT_REGISTERED;
+  } catch {
+    return false;
+  }
 }
 
 export async function stacFetch<T>(
@@ -102,7 +121,6 @@ export async function stacFetch<T>(
   } else if (catalog?.proxy === true) {
     fetchUrl = "/api/proxy";
     headers["X-Proxy-Target"] = targetUrl;
-    headers["X-Proxy-Endpoint"] = catalog.url;
   } else {
     fetchUrl = targetUrl;
   }
@@ -118,6 +136,9 @@ export async function stacFetch<T>(
     // The proxy requires a login (#212); say so instead of a bare 401.
     if (fetchUrl === "/api/proxy" && isLoginRequired(response)) {
       throw createLoginRequiredError();
+    }
+    if (fetchUrl === "/api/proxy" && (await isProxyNotRegistered(response))) {
+      throw createProxyNotRegisteredError();
     }
     let detail: string | undefined;
     try {
