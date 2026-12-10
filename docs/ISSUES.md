@@ -2084,6 +2084,9 @@ published ports to `127.0.0.1` is not a reliable fix on Docker Desktop
 (containers reach the host through `host.docker.internal`; untested). Treat a dev
 stack's Postgres credentials as disposable: never reuse them anywhere real,
 and do not scan images you would not run on that machine.
+Since #239 the published ports are bound to `127.0.0.1` by default (LAN
+binding is the opt-in `docker-compose.lan.yml`); that keeps other machines on the
+network out but does not change the scanner-on-the-bridge exposure above.
 
 **Production posture:** no deployment beyond a developer's machine may run
 the scanner on this network. The fix is an egress proxy that allows only
