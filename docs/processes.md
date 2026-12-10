@@ -854,14 +854,32 @@ shows as a "rate limited" badge on the run.
 
 ## Failure and retry
 
+**Code size.** A revision's inline `code` may be at most **90,000 bytes**
+(UTF-8; counted in bytes, not characters). The code reaches the run as one
+base64 environment string, and Linux caps a single environment string at
+about 128 KB. Deploying a larger revision answers 400 with that message, and a
+revision stored before the cap that is still larger dies at run time with the
+same explanation, without spending attempts. Large data and libraries belong
+in your image or the object store.
+
 A failed run retries on its revision's `retry.max_attempts` budget, then goes
 `dead`. A run whose inputs could not be staged (a remote file unreachable)
 fails the same way — the ledger `error` names the item and asset — and no
 container ever started. A platform runtime image missing from the Docker
 daemon (create answers `404 No such image`) fails the same way, and the error
-names the image and the `docker buildx bake` command that builds it; an
-unreachable daemon or any other executor fault (a missing network, say)
-requeues the run without spending an attempt. A revision whose
+names the image and the `docker buildx bake` command that builds it. What
+the Docker backend says when it cannot create or start a run decides what
+happens next:
+
+| The backend says | The run |
+| --- | --- |
+| it cannot be reached, or answers 502/503/504 | requeued, no attempt spent |
+| the run's configuration is invalid (400), or its command cannot be executed ("executable file not found", "permission denied", "exec format error") | dies at once; the error says what the runtime could not do |
+| a policy denial (403), a name conflict (409), any other 4xx, or a 5xx it will not explain | spends an attempt, retries on the budget, then dies with a generic "the container runtime refused to create/start this run" |
+
+A container that was created but did not start is removed. Only an outage
+requeues for free, so a run that can never start ends `dead` and raises
+`process_failed` rather than queuing forever. A revision whose
 `network.level` exceeds the deployment cap dies immediately: that is configuration, not a fault. A dead run can be re-run from the UI — which re-executes **the same
 revision that failed**, not whatever is current. If you deployed a fix, trigger
 a new run; re-running an old row will run the old code. **Extractor** runs are

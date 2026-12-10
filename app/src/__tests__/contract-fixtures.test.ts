@@ -25,6 +25,7 @@ import {
   getMaxCredentialSeconds,
 } from "@/lib/processes/credential-budget";
 import type { ZodType } from "zod";
+import { MAX_CODE_BYTES, processRevisionCreateSchema } from "@/lib/processes/schemas";
 import {
   deliveryConfigSchema,
   deliveryExpectationSchema,
@@ -852,5 +853,26 @@ describe("ingest-file-status.json (#75)", () => {
   it("migration 034's CHECK lists exactly the fixture's statuses", () => {
     const list = fx.statuses.map((s) => `'${s}'`).join(", ");
     expect(migrationEntry("034_ingest_abandoned")).toContain(`CHECK (status IN (${list}))`);
+  });
+});
+
+describe("process code limit contract (tests/contract-fixtures/process-code-limit.json)", () => {
+  const fx = loadFixture("process-code-limit.json") as unknown as {
+    max_code_bytes: number;
+    cases: { name: string; unit: string; repeat: number; accepted: boolean }[];
+  };
+  it("pins the limit", () => {
+    expect(fx.max_code_bytes).toBe(MAX_CODE_BYTES);
+  });
+  it.each(fx.cases)("$name", (c) => {
+    const parsed = processRevisionCreateSchema.safeParse({
+      runtime: { kind: "inline_python" },
+      code: c.unit.repeat(c.repeat),
+    });
+    expect(parsed.success).toBe(c.accepted);
+    if (!parsed.success) {
+      expect(parsed.error.issues[0].path).toEqual(["code"]);
+      expect(parsed.error.issues[0].message).toContain("90,000");
+    }
   });
 });

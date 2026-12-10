@@ -842,6 +842,49 @@ async def test_image_missing_from_any_executor_takes_the_outcome_branch():
     assert "is not on the daemon" in repo.finished[0]["error"]
 
 
+@pytest.mark.asyncio
+async def test_a_start_the_run_caused_spends_attempts_and_ends_dead():
+    """#228: a run whose own command cannot start is not an outage. Driven
+    through every attempt it ends dead; it is never put back for free."""
+    from pipeline.process.executor import RunStartFailed
+
+    executor = MemoryExecutor(submit_error=RunStartFailed("the runtime refused to start the run"))
+    statuses = []
+    for attempts in (1, 2, 3):
+        repo = FakeProcessRepo()
+        result = await _run(
+            queued(runtime={"kind": "inline_python", "retry": {"max_attempts": 3}},
+                   attempts=attempts),
+            executor,
+            repo,
+        )
+        statuses.append(result.status)
+        assert "refused to start" in repo.finished[0]["error"]
+    assert statuses == ["failed", "failed", "dead"]
+
+
+@pytest.mark.asyncio
+async def test_a_rejected_run_dies_at_once_with_the_reason():
+    from pipeline.process.executor import RunRejected
+
+    repo = FakeProcessRepo()
+    executor = MemoryExecutor(submit_error=RunRejected("the command was not found in the image"))
+    result = await _run(queued(attempts=1), executor, repo)
+    assert result.status == "dead"
+    assert "not found in the image" in repo.finished[0]["error"]
+
+
+@pytest.mark.asyncio
+async def test_a_run_whose_code_is_over_the_cap_dies_naming_the_limit():
+    """#228: stored revisions predating the app's cap fail clearly at run time."""
+    from pipeline.process.launch import MAX_CODE_BYTES
+
+    repo = FakeProcessRepo()
+    result = await _run(queued(code="x" * (MAX_CODE_BYTES + 1)), MemoryExecutor(), repo)
+    assert result.status == "dead"
+    assert f"{MAX_CODE_BYTES:,}" in repo.finished[0]["error"]
+
+
 # ---------------------------------------------------------------------------
 # inputs are planned, staged and granted BEFORE launch (GOES spec §3)
 # ---------------------------------------------------------------------------

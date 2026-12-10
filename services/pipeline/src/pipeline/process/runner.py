@@ -34,6 +34,7 @@ from pipeline.process.executor import (
     ImageMissing,
     ImagePullFailed,
     RunHandle,
+    RunStartFailed,
 )
 from pipeline.process.hardware import (
     HardwareProfileError,
@@ -319,7 +320,7 @@ async def run_one(
             cpu_exempt=capacity_exempt(is_extract=is_extract, profile=profile.id),
             now=at,
         )
-    except (ImagePullFailed, ImageMissing) as err:
+    except (ImagePullFailed, ImageMissing, RunStartFailed) as err:
         # Spec §8.4: the registry refused the digest. A per-run outcome that
         # spends an attempt, then dies on budget -- never an endless requeue.
         # #108: so is an image the daemon does not have (never built); dying

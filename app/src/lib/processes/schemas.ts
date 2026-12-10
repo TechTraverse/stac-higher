@@ -412,6 +412,17 @@ export const processUpdateSchema = z
 export type ProcessUpdate = z.infer<typeof processUpdateSchema>;
 
 /**
+ * The most inline code a revision can carry, in UTF-8 bytes (#228). The code
+ * reaches the run as ONE base64 environment string (x4/3 = 120,000 bytes at
+ * the cap) and Linux caps a single environment string at 131,072 bytes, so
+ * the cap leaves ~11 KB of headroom. Pinned against the pipeline by
+ * tests/contract-fixtures/process-code-limit.json. Only a deploy carries
+ * code, and revisions are immutable, so editing a process never re-checks an
+ * older oversized revision: the pipeline fails such a run at run time.
+ */
+export const MAX_CODE_BYTES = 90_000;
+
+/**
  * A deploy: an immutable revision snapshot, which the route then makes
  * current. `code` is required for `inline_python` and
  * `inline_python_on_image` and refused for `container`, where the image is
@@ -430,6 +441,19 @@ export const processRevisionCreateSchema = z
     const carriesCode = kind !== "container";
     if (carriesCode && (revision.code === null || revision.code.trim().length === 0)) {
       ctx.addIssue({ code: "custom", path: ["code"], message: `${kind} revisions need code` });
+    }
+    if (revision.code !== null) {
+      const bytes = new TextEncoder().encode(revision.code).length;
+      if (bytes > MAX_CODE_BYTES) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["code"],
+          message:
+            `code is ${bytes.toLocaleString("en-US")} bytes; the maximum is ` +
+            `${MAX_CODE_BYTES.toLocaleString("en-US")}. Keep large data and libraries ` +
+            "in your image or the object store.",
+        });
+      }
     }
     if (!carriesCode && revision.code !== null) {
       ctx.addIssue({

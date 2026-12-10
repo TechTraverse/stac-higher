@@ -1,0 +1,10 @@
+{
+  "$comment": "#228: inline code travels in ONE environment string, base64 (x4/3) as STAC_HIGHER_PROCESS_CODE_B64. Linux caps a single env string at 131072 bytes (MAX_ARG_STRLEN), so the code is capped at 90000 UTF-8 BYTES (120000 encoded). The app refuses a larger revision at deploy; the pipeline fails a stored larger one at run time. Cases build the code as unit x repeat; '€' is 3 bytes.",
+  "max_code_bytes": 90000,
+  "cases": [
+    { "name": "ascii at the cap", "unit": "a", "repeat": 90000, "accepted": true },
+    { "name": "ascii one over", "unit": "a", "repeat": 90001, "accepted": false },
+    { "name": "multibyte at the cap", "unit": "€", "repeat": 30000, "accepted": true },
+    { "name": "multibyte under in characters but over in bytes", "unit": "€", "repeat": 30001, "accepted": false }
+  ]
+}

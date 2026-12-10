@@ -49,7 +49,9 @@ from pipeline.process.executor import (
     ExitStatus,
     ImageMissing,
     RunHandle,
+    RunRejected,
     RunSpec,
+    RunStartFailed,
 )
 from pipeline.process.inputs import input_env
 from pipeline.process.launch import (
@@ -244,21 +246,110 @@ def test_a_user_image_missing_on_create_carries_no_build_hint():
     assert "buildx" not in str(err.value)
 
 
+def _http(status: int, detail: str = "") -> EngineHTTPError:
+    return EngineHTTPError(f"docker POST failed: {status} {detail}", status=status, detail=detail)
+
+
+OCI_NOT_FOUND = (
+    '{"message":"failed to create task for container: OCI runtime create failed: runc '
+    "create failed: unable to start container process: exec: \\\"nope\\\": executable file "
+    'not found in $PATH: unknown"}'
+)
+OCI_OTHER = '{"message":"OCI runtime create failed: cannot allocate memory: unknown"}'
+
+
 @pytest.mark.parametrize(
     "error",
     [
-        # A missing network is a deployment fault the operator fixes in the
-        # compose stack; the run did nothing wrong, so it stays a requeue.
-        _create_404('{"message":"network stac-higher-runs not found"}'),
-        EngineHTTPError("docker POST failed: 500", status=500, detail="No such image: x"),
         ExecutorUnavailable("docker POST /containers/create unreachable"),
+        _http(502, "bad gateway"),
+        _http(503, "unavailable"),
+        _http(504, "timeout"),
     ],
 )
-def test_every_other_create_failure_stays_an_outage(error):
+def test_only_connection_level_and_gateway_failures_on_create_stay_an_outage(error):
     api = FakeApi({"create": error})
     with pytest.raises(ExecutorUnavailable) as err:
         executor_with(api).submit(_platform_spec())
-    assert not isinstance(err.value, ImageMissing)
+    assert not isinstance(err.value, (ImageMissing, RunStartFailed, RunRejected))
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        # Bad parameter: the same config gets the same answer.
+        (_http(400, '{"message":"invalid reference format"}'), RunRejected),
+        # The proxy's policy denied the call: not the run's fault, not going away.
+        (_http(403, "denied by policy"), RunStartFailed),
+        (_http(404, '{"message":"network stac-higher-runs not found"}'), RunStartFailed),
+        (_http(409, "Conflict. The container name is already in use"), RunStartFailed),
+        (_http(500, "No such image: x"), RunStartFailed),
+        (_http(500, "boom"), RunStartFailed),
+    ],
+)
+def test_a_create_refusal_is_a_per_run_outcome_not_an_outage(error, expected):
+    api = FakeApi({"create": error})
+    with pytest.raises(expected) as err:
+        executor_with(api).submit(_platform_spec())
+    assert not isinstance(err.value, ExecutorUnavailable)
+    assert not any("/start" in p for _m, p, _b in api.calls)
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (_http(400, "bad hostconfig"), RunRejected),
+        (_http(500, OCI_NOT_FOUND), RunRejected),
+        (_http(500, "OCI runtime create failed: exec: \"x\": permission denied: unknown"),
+         RunRejected),
+        (_http(500, "fork/exec /bin/x: argument list too long"), RunRejected),
+        (_http(500, "exec format error"), RunRejected),
+        (_http(500, OCI_OTHER), RunStartFailed),
+        (_http(500, "containerd died"), RunStartFailed),
+        (_http(403, "denied by policy"), RunStartFailed),
+        (_http(404, "No such container"), RunStartFailed),
+        (_http(409, "already started"), RunStartFailed),
+    ],
+)
+def test_a_start_refusal_is_classified_and_the_container_is_removed(error, expected):
+    api = FakeApi({"create": {"Id": "c1"}, "/start": error})
+    with pytest.raises(expected) as err:
+        executor_with(api).submit(_platform_spec())
+    assert not isinstance(err.value, ExecutorUnavailable)
+    assert ("DELETE", "/containers/c1?force=1&v=1", None) in api.calls
+
+
+@pytest.mark.parametrize("status", [502, 503, 504])
+def test_a_gateway_failure_on_start_is_an_outage_and_still_reaps(status):
+    api = FakeApi({"create": {"Id": "c1"}, "/start": _http(status, "gateway")})
+    with pytest.raises(ExecutorUnavailable):
+        executor_with(api).submit(_platform_spec())
+    assert ("DELETE", "/containers/c1?force=1&v=1", None) in api.calls
+
+
+def test_a_missing_command_message_names_the_problem_without_runtime_internals():
+    api = FakeApi({"create": {"Id": "c1"}, "/start": _http(500, OCI_NOT_FOUND)})
+    with pytest.raises(RunRejected) as err:
+        executor_with(api).submit(_platform_spec())
+    message = str(err.value)
+    assert "executable file not found" in message
+    assert "runc" not in message and "containerd" not in message
+
+
+def test_an_ambiguous_create_failure_removes_a_container_it_may_have_left():
+    """A create that timed out or answered 5xx may have made the container;
+    its name is the run's alone, so the next attempt would otherwise 409."""
+    api = FakeApi({"create": ExecutorUnavailable("timed out")})
+    with pytest.raises(ExecutorUnavailable):
+        executor_with(api).submit(_platform_spec())
+    assert any(m == "DELETE" and "stac-run-" in p for m, p, _b in api.calls)
+
+
+def test_an_environment_string_over_the_os_limit_is_rejected_before_any_daemon_call():
+    api = FakeApi({"create": {"Id": "c1"}})
+    with pytest.raises(RunRejected):
+        executor_with(api).submit(_platform_spec(env={"BIG": "x" * 131_072}))
+    assert api.calls == []
 
 
 def test_a_daemon_no_such_image_body_reaches_the_match_through_the_http_layer(monkeypatch):
