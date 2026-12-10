@@ -30,6 +30,8 @@ def register(queue: QueueBackend, settings: Settings) -> None:
             repo,
             ingest_max_retries=settings.ingest_max_retries,
             push_lookback_seconds=settings.push_alert_lookback_seconds,
+            gc_backlog_marks=settings.gc_backlog_alert_marks,
+            gc_backlog_seconds=settings.gc_backlog_alert_seconds,
         )
         if raised:
             metrics.ALERTS.labels(event="raised").inc(raised)

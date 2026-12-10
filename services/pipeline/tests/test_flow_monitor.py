@@ -45,6 +45,9 @@ class FakeMonitorRepo(FlowMonitorRepo):
     process_sources: list[ProcessSourceCandidate] = field(default_factory=list)
     dead_process_runs: list[tuple[str, int]] = field(default_factory=list)
     rate_deferred: list[tuple[str, int]] = field(default_factory=list)
+    #: M3-F: (collection_id, open marks past the age) and the ages queried.
+    backlogged_marks: list[tuple[str, int]] = field(default_factory=list)
+    backlog_queries: list[int] = field(default_factory=list)
     alerts: list[dict[str, Any]] = field(default_factory=list)
     #: "now" for the fake's lookback filter (tests pin time via monitor_tick's
     #: ``now=NOW`` — keep the two clocks identical).
@@ -57,6 +60,12 @@ class FakeMonitorRepo(FlowMonitorRepo):
         self, association_id: str, window_seconds: int
     ) -> bool:
         return association_id in self.breaching
+
+    async def count_backlogged_marks_by_collection(
+        self, older_than_seconds: int
+    ) -> list[tuple[str, int]]:
+        self.backlog_queries.append(older_than_seconds)
+        return list(self.backlogged_marks)
 
     async def list_error_connections(self) -> list[ErrorConnection]:
         return list(self.error_connections)
@@ -186,6 +195,34 @@ async def _tick(repo: FakeMonitorRepo) -> tuple[int, int]:
 
 def open_alerts(repo: FakeMonitorRepo) -> list[dict[str, Any]]:
     return [a for a in repo.alerts if a["state"] != "resolved"]
+
+
+# --------------------------------------------------------------------------- #
+# job_failure: asset_gc_backlog (M3-F)
+
+
+async def test_asset_gc_backlog_fires_per_collection_above_the_threshold():
+    repo = FakeMonitorRepo(backlogged_marks=[("sentinel-2", 1500), ("small", 12)])
+    await _tick(repo)
+    alerts = [a for a in open_alerts(repo) if a["kind"] == "asset_gc_backlog"]
+    assert [a["key"] for a in alerts] == [("job_failure", "asset_gc_backlog", "", "", "sentinel-2")]
+    assert "1500 asset prefixes have waited over 1 h" in alerts[0]["message"]
+    assert repo.backlog_queries == [3600]
+
+
+async def test_asset_gc_backlog_at_exactly_the_threshold_fires():
+    repo = FakeMonitorRepo(backlogged_marks=[("c", 1000)])
+    await _tick(repo)
+    assert [a["key"][4] for a in open_alerts(repo)] == ["c"]
+
+
+async def test_asset_gc_backlog_auto_resolves_when_the_collector_catches_up():
+    repo = FakeMonitorRepo(backlogged_marks=[("sentinel-2", 1500)])
+    await _tick(repo)
+    repo.backlogged_marks = []
+    _, resolved = await _tick(repo)
+    assert resolved == 1
+    assert not [a for a in open_alerts(repo) if a["kind"] == "asset_gc_backlog"]
 
 
 # --------------------------------------------------------------------------- #

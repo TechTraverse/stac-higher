@@ -264,7 +264,10 @@ class TestCollectTick:
 
     async def test_a_listing_error_keeps_that_mark_open_and_the_rest_proceed(self):
         repo = self._repo((1, "c1"), (2, "c1"))
-        listing = {"assets/c1/i1/": RuntimeError("minio down"), "assets/c1/i2/": ["assets/c1/i2/a.tif"]}
+        listing = {
+            "assets/c1/i1/": RuntimeError("minio down"),
+            "assets/c1/i2/": ["assets/c1/i2/a.tif"],
+        }
         result = await _collect(repo, lister=self._table(listing))
         assert result.errors == 1 and result.collected_marks == 1
         assert repo.errors[0][0] == "m1" and "minio down" in repo.errors[0][1]

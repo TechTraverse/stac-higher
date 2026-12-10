@@ -151,6 +151,14 @@ class FlowMonitorRepo(abc.ABC):
         counts; those files raise ``ingest_failed``."""
 
     @abc.abstractmethod
+    async def count_backlogged_marks_by_collection(
+        self, older_than_seconds: int
+    ) -> list[tuple[str, int]]:
+        """M3-F: open ``asset_gc`` marks whose ``collect_after`` passed more
+        than ``older_than_seconds`` ago, per collection -- the asset
+        collector's quiet failure (S-B: 18x short, no error) made visible."""
+
+    @abc.abstractmethod
     async def list_rate_deferred_processes(self) -> list[tuple[str, int]]:
         """(process_id, count) of runs the §7 ceiling is currently holding.
 
@@ -356,6 +364,20 @@ class PgFlowMonitorRepo(FlowMonitorRepo):
                 "   AND (p.kind <> 'extractor'"
                 "        OR r.id IN (SELECT extract_run_id FROM still_failed))"
                 " GROUP BY r.process_id"
+            )
+            rows = await cur.fetchall()
+        return [(str(r[0]), int(r[1])) for r in rows]
+
+    async def count_backlogged_marks_by_collection(  # pragma: no cover
+        self, older_than_seconds: int
+    ) -> list[tuple[str, int]]:
+        async with await self._connect() as conn:
+            cur = await conn.execute(
+                "SELECT collection_id, count(*)::int FROM stac_higher.asset_gc"
+                " WHERE collected_at IS NULL"
+                "   AND collect_after <= now() - make_interval(secs => %s)"
+                " GROUP BY collection_id",
+                (older_than_seconds,),
             )
             rows = await cur.fetchall()
         return [(str(r[0]), int(r[1])) for r in rows]
