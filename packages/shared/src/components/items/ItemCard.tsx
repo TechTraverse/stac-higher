@@ -6,6 +6,7 @@ import {
   CardTitle,
 } from "@shared/components/ui/card";
 import { Badge } from "@shared/components/ui/badge";
+import { Timestamp } from "@shared/components/shared/Timestamp";
 import { Calendar, MapPin, File } from "lucide-react";
 
 interface ItemCardProps {
@@ -19,15 +20,18 @@ interface ItemCardProps {
 }
 
 export function ItemCard({ item, collectionId, href }: ItemCardProps) {
-  const datetime = item.properties.datetime
-    ? new Date(item.properties.datetime).toLocaleString()
-    : item.properties.start_datetime
-      ? `${new Date(item.properties.start_datetime).toLocaleString()} - ${
-          item.properties.end_datetime
-            ? new Date(item.properties.end_datetime).toLocaleString()
-            : "ongoing"
-        }`
-      : "N/A";
+  const { datetime: instant, start_datetime: start, end_datetime: end } = item.properties;
+  const datetime = instant ? (
+    <Timestamp value={instant} />
+  ) : start ? (
+    <>
+      <Timestamp value={start} />
+      {" - "}
+      {end ? <Timestamp value={end} /> : "ongoing"}
+    </>
+  ) : (
+    "N/A"
+  );
 
   const assetCount = Object.keys(item.assets).length;
   const geometryType = item.geometry?.type ?? "None";

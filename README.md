@@ -24,7 +24,7 @@ several catalogs on a map) and that client is still the front door.
 | Serving | OGC API Tiles and Features for the catalog's rasters and vectors; a map page that stacks products on one time axis | [`docs/serving.md`](docs/serving.md) |
 | Auth | OIDC login with pluggable claims mapping, group-scoped RBAC, append-only audit log | [`docs/auth.md`](docs/auth.md) |
 
-The long-term plan, locked decisions and phase status: [`ROADMAP.md`](ROADMAP.md).
+The long-term plan and locked decisions (live status is in the GitHub milestones): [`ROADMAP.md`](ROADMAP.md).
 
 ## Tech stack
 
@@ -43,7 +43,88 @@ Postgres (pgstac) is the system of record for both the STAC catalog and the plat
 - Local stack, environment and the full API route table: [`docs/backend.md`](docs/backend.md)
 - Conventions for code in this repo: [`.agents/skills/project-conventions/SKILL.md`](.agents/skills/project-conventions/SKILL.md) and [`.agents/skills/backend-invariants/SKILL.md`](.agents/skills/backend-invariants/SKILL.md)
 
+The diagram below is copied from [`ROADMAP.md`](ROADMAP.md) §3, which stays the source of truth: edit it there and mirror it here.
+
+```mermaid
+flowchart TB
+    subgraph clients["Users and external clients (OIDC)"]
+        UI_USER["Browser users"]
+        EXT["External API clients"]
+    end
+
+    subgraph idp["Identity"]
+        KC["Keycloak / pluggable IdP<br/>app-side claims mapping"]
+    end
+
+    subgraph control["Control plane (TypeScript)"]
+        APP["Astro app — UI + API<br/>connections CRUD · associations ·<br/>uploads · asset access ·<br/>monitoring · audit"]
+    end
+
+    subgraph catalog["Catalog plane"]
+        SAP["stac-auth-proxy<br/>OIDC + CQL2 filtering"]
+        SF["stac-fastapi-pgstac<br/>built-in catalog"]
+    end
+
+    subgraph data["Data plane (Python) — services/pipeline"]
+        SCHED["Ingest scheduler"]
+        IW["Ingest workers<br/>discover → group → fetch →<br/>extract → itemize (batched)"]
+        DW["Delivery workers<br/>fan-out per item-batch × destination"]
+        GC["Retention GC"]
+        HC["Health checks and<br/>flow monitor"]
+        ADP["Connection adapters<br/>ssh · sftp · ftp · ftps · s3<br/>(stac-api reserved)"]
+    end
+
+    subgraph store["State"]
+        PG[("PostgreSQL<br/>pgstac schema +<br/>stac_higher schema +<br/>job queue + outbox")]
+        OS[("Object storage<br/>MinIO / S3")]
+    end
+
+    subgraph external["External systems"]
+        SRC["Sources<br/>FTP/SFTP/SSH/S3 servers"]
+        DST["Destinations<br/>FTP/SFTP/SSH/S3 servers"]
+    end
+
+    UI_USER --> APP
+    EXT --> SAP
+    EXT -- "presigned upload" --> OS
+    APP <--> KC
+    SAP <--> KC
+    APP --> SAP
+    SAP --> SF
+    SF <--> PG
+    APP <--> PG
+    APP -- "presigned redirect" --> OS
+
+    PG -- "outbox + NOTIFY<br/>(item events)" --> DW
+    PG <--> SCHED
+    PG <--> IW
+    PG <--> DW
+    PG <--> GC
+    PG <--> HC
+    SCHED --> IW
+    IW --> ADP
+    DW --> ADP
+    HC --> ADP
+    ADP <--> SRC
+    ADP <--> DST
+    IW --> OS
+    DW --> OS
+    GC --> OS
+```
+
 ## Quick start
+
+### Prerequisites
+
+| Tool | Why | Version |
+|---|---|---|
+| [Node.js](https://nodejs.org/) + npm | the app, shared package and tests | `>= 22.12.0` (`engines` in `package.json`) |
+| [Docker](https://www.docker.com/) with Compose and `buildx` | the local backend stack and the process-runtime image build | a current Docker Engine or Docker Desktop |
+| `openssl` | generating `CREDENTIALS_MASTER_KEY` | any |
+| [uv](https://docs.astral.sh/uv/) + Python | pipeline tests and the demo seeding commands, only if you touch `services/pipeline/` | Python `>= 3.12` (uv installs it) |
+| [`gh`](https://cli.github.com/) | picking up issues and opening PRs, only if you contribute | any recent |
+
+### Run it
 
 ```bash
 grep -v '^CREDENTIALS_MASTER_KEY=' .env.example > .env
@@ -59,6 +140,35 @@ gives it the master key, which encrypts stored connection credentials, and
 reads the same `.env` for the pipeline. How to generate the key, check it, and
 what breaks when it is wrong:
 [`docs/connections.md`](docs/connections.md#the-master-key-credentials_master_key).
+
+### Build the process-runtime images (only for processes and extractors)
+
+`docker compose up -d` does not build the images that process runs execute in
+(the base runtime and the stactools variant used by the built-in extractors).
+Without them, a process or extractor run cannot start (typically a graph with no
+items in it). Build them once, from the repo root:
+
+```bash
+docker buildx bake -f services/process-runtime/docker-bake.hcl
+```
+
+Details and the image scanner target: [`docs/backend.md`](docs/backend.md)
+(the `docker-socket-proxy` and `image scanner` rows).
+
+### What you should see
+
+- `docker compose ps` lists the services running (the one-shot migration
+  containers exit; that is expected). Ports are in [`docs/backend.md`](docs/backend.md).
+- The pipeline answers `curl http://localhost:8083/health`.
+- <http://localhost:4321> shows the product overview. With no `OIDC_*`
+  settings the app runs in dev-bypass mode and is already signed in as a
+  static operator ([`docs/auth.md`](docs/auth.md)); no login page appears.
+- Under **More → Catalogs**, an undeletable **Built-in Catalog** entry points
+  at `http://localhost:8081`. A fresh database has no collections yet:
+  create one, or seed the demo pipeline
+  (`uv run python -m pipeline.demo seed` from `services/pipeline/`).
+
+### Run the checks
 
 `npm run verify` at the repo root runs the CI gates (typecheck, build, unit
 tests). Pipeline tests: `uv run pytest` and `uv run ruff check .` from
@@ -77,7 +187,7 @@ how those pieces fit is in [`docs/AI-STRATEGY.md`](docs/AI-STRATEGY.md).
 
 ## Documentation
 
-[`docs/README.md`](docs/README.md) is the index: what's built
+[`docs/README.md`](docs/README.md) is the index (the short codes you will meet, such as `K-5` or `I-122`, are explained in [`docs/GLOSSARY.md`](docs/GLOSSARY.md)): what's built
 ([`FEATURES.md`](docs/FEATURES.md)), decisions ([`decisions/`](docs/decisions/README.md)),
 known limitations ([`ISSUES.md`](docs/ISSUES.md)), and the dated design specs
 and implementation plans ([`docs/superpowers/`](docs/superpowers/)).

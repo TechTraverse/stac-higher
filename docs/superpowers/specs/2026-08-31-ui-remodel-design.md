@@ -1,7 +1,7 @@
 # UI Remodel — product-centric shell, NOAA theme (design brief)
 
 **Date:** 2026-08-31 · **Status:** approved (brainstorm interview 2026-08-31)
-**Decision record:** ADR 0017 · **Execution plan:** `app/UI-TODO.md`
+**Decision record:** ADR 0017 · **Execution plan:** `docs/archive/UI-TODO.md`
 **Reference mockups:** `app/NOAA-geoplatform-design.zip` (7 screens; guidance,
 not gospel — the "CREATE" side-menu links and the gov banner are explicitly
 NOT adopted)
@@ -81,7 +81,7 @@ nav-selector updates in the 4 e2e specs + 2 unit-test Header mocks.
 - Dropping any current functionality — de-emphasized surfaces move under
   "More", nothing is removed.
 
-## Slice list (details in `app/UI-TODO.md`)
+## Slice list (details in `docs/archive/UI-TODO.md`)
 
 - **UI-1** NOAA theme tokens + light default + fonts
 - **UI-2** AppShell (sidebar + top bar) swapped across all 20 page islands

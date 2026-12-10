@@ -16,11 +16,11 @@ import {
   Input,
   Label,
   LoadingState,
+  formatUtc,
 } from "@stac-higher/shared";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { AlertTriangle, Boxes, Copy, Plus } from "lucide-react";
 import { toast } from "sonner";
-import { timeAgo } from "@/components/monitoring/shared";
 import { useAuthMe } from "@/lib/query/auth";
 import { useImages } from "@/lib/images/queries";
 import { IMAGE_STATUSES, IMAGE_STATUS_LABEL, type ImageStatus } from "@/lib/images/status";
@@ -30,6 +30,7 @@ import { ImageDetailSheet } from "./ImageDetailSheet";
 import { ImageStatusBadge } from "./ImageStatusBadge";
 import { SeverityStack } from "./SeverityStack";
 import { dbAgeDays, isExceptionExpired, shortDigest } from "./format";
+import { TimeAgo } from "@/components/shared/TimeAgo";
 
 function ImagesContent() {
   const { data: me } = useAuthMe();
@@ -213,7 +214,7 @@ function ImagesContent() {
                       <SeverityStack verdict={readVerdict(image.verdict)} />
                     </TableCell>
                     <TableCell className="text-sm">
-                      {timeAgo(image.last_scanned_at)}
+                      <TimeAgo value={image.last_scanned_at} />
                       {dbAge !== null && (
                         <span className="block text-xs text-muted-foreground">DB {dbAge}d old</span>
                       )}
@@ -221,7 +222,7 @@ function ImagesContent() {
                     <TableCell className="tabular-nums">{image.in_use_by}</TableCell>
                     <TableCell className="text-sm">
                       {image.exception
-                        ? `${exceptionExpired ? "expired" : "until"} ${new Date(image.exception.expires_at).toLocaleDateString()}`
+                        ? `${exceptionExpired ? "expired" : "until"} ${formatUtc(image.exception.expires_at, "date") ?? image.exception.expires_at}`
                         : "—"}
                     </TableCell>
                   </TableRow>

@@ -2,7 +2,7 @@ import type { StacCollection } from "@/lib/stac-api/types";
 import { StacMap } from "@stac-higher/shared";
 import { ExtentLayer } from "@stac-higher/shared";
 import { bboxToLngLatBounds } from "@/lib/map/bbox";
-import { Badge } from "@stac-higher/shared";
+import { Badge, Timestamp } from "@stac-higher/shared";
 import {
   Card,
   CardContent,
@@ -92,8 +92,12 @@ export function CollectionMetadata({
           <CardContent>
             {temporal ? (
               <div className="text-sm text-muted-foreground">
-                <p>Start: {temporal[0] ?? "Open"}</p>
-                <p>End: {temporal[1] ?? "Ongoing"}</p>
+                <p>
+                  Start: {temporal[0] ? <Timestamp value={temporal[0]} /> : "Open"}
+                </p>
+                <p>
+                  End: {temporal[1] ? <Timestamp value={temporal[1]} /> : "Ongoing"}
+                </p>
               </div>
             ) : (
               <p className="text-sm text-muted-foreground">

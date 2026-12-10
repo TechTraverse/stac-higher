@@ -145,3 +145,9 @@ export const cubeSinkKeys = {
     [...cubeSinkKeys.all(), "detail", collectionId] as const,
   referenceSources: () => [...cubeSinkKeys.all(), "reference-sources"] as const,
 };
+
+/** Server-registered external catalogs the proxy may reach (#265). */
+export const proxyCatalogKeys = {
+  all: () => ["proxy-catalogs"] as const,
+  list: () => [...proxyCatalogKeys.all(), "list"] as const,
+};

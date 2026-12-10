@@ -26,6 +26,12 @@ export interface SafeFetchOptions {
   body?: BodyInit;
   timeoutMs?: number;
   maxBytes?: number;
+  /**
+   * Opt-in extra check on every redirect hop, after the host check: return
+   * false to refuse the hop (403 `blocked_host`). For callers whose first URL
+   * passed an allowlist that a redirect must not be able to leave (#265).
+   */
+  allowRedirect?: (next: URL, method: string) => boolean | Promise<boolean>;
 }
 
 export interface SafeFetchResult {
@@ -213,6 +219,7 @@ async function fetchFollowingRedirects(
   first: URL,
   init: { method: string; headers?: HeadersInit; body?: BodyInit },
   signal: AbortSignal,
+  allowRedirect?: SafeFetchOptions["allowRedirect"],
 ): Promise<Response> {
   let current = first;
   let { method, headers, body } = init;
@@ -260,6 +267,13 @@ async function fetchFollowingRedirects(
     ) {
       if (method !== "HEAD") method = "GET";
       body = undefined;
+    }
+    if (allowRedirect && !(await allowRedirect(next, method))) {
+      throw new SafeFetchError(
+        "Redirect to a URL outside the allowed set refused",
+        "blocked_host",
+        403,
+      );
     }
     if (next.origin !== current.origin && headers) {
       // Safelist, not blocklist: anything else (authorization, cookie,
@@ -309,6 +323,7 @@ export async function safeFetch(
         parsed,
         { method, headers: opts.headers, body: opts.body },
         AbortSignal.timeout(timeoutMs),
+        opts.allowRedirect,
       );
     } catch (err) {
       if (err instanceof SafeFetchError) throw err;

@@ -3,7 +3,7 @@
 - **Status:** accepted (2026-08-31 — approved by the lead after the UI-remodel
   brainstorm interview; design brief:
   `docs/superpowers/specs/2026-08-31-ui-remodel-design.md`)
-- **Owners:** the UI-remodel track (`app/UI-TODO.md`, slices UI-1…UI-8).
+- **Owners:** the UI-remodel track (`docs/archive/UI-TODO.md`, slices UI-1…UI-8).
 - **Related:** ROADMAP §8 (UI surface) & §9 Phase 9 terminology note;
   ISSUES I-65 (inline editor dependency); ADR 0016 (unaffected — this ADR is
   presentation-layer only).

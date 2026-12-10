@@ -1,11 +1,17 @@
 import { $builtInCatalog, $catalogs } from "@/stores/catalogStore";
 import type { StacCatalog } from "@/stores/catalogStore";
 import { LOGIN_REQUIRED_HEADER } from "@/lib/http/login-required";
-import { createLoginRequiredError } from "./login-required";
+import { PROXY_TARGET_NOT_REGISTERED } from "@/lib/proxy/constants";
+import {
+  createLoginRequiredError,
+  createProxyNotRegisteredError,
+} from "./login-required";
 import { StacApiError } from "./types";
 
 export {
   createLoginRequiredError,
+  createProxyNotRegisteredError,
+  PROXY_NOT_REGISTERED_MESSAGE,
   PROXY_SIGN_IN_MESSAGE,
   STACINDEX_SIGN_IN_MESSAGE,
 } from "./login-required";
@@ -42,6 +48,19 @@ export function isLoginRequired(response: Response): boolean {
     response.status === 401 &&
     response.headers.get(LOGIN_REQUIRED_HEADER) === "1"
   );
+}
+
+/** True for the proxy's own refusal of an unregistered catalog (#265): a 403
+ * whose body carries the proxy's `code`. Reads a clone, so the caller can
+ * still consume the body. */
+export async function isProxyNotRegistered(response: Response): Promise<boolean> {
+  if (response.status !== 403) return false;
+  try {
+    const body = (await response.clone().json()) as { code?: unknown };
+    return body.code === PROXY_TARGET_NOT_REGISTERED;
+  } catch {
+    return false;
+  }
 }
 
 export async function stacFetch<T>(
@@ -102,7 +121,6 @@ export async function stacFetch<T>(
   } else if (catalog?.proxy === true) {
     fetchUrl = "/api/proxy";
     headers["X-Proxy-Target"] = targetUrl;
-    headers["X-Proxy-Endpoint"] = catalog.url;
   } else {
     fetchUrl = targetUrl;
   }
@@ -119,12 +137,24 @@ export async function stacFetch<T>(
     if (fetchUrl === "/api/proxy" && isLoginRequired(response)) {
       throw createLoginRequiredError();
     }
-    let detail: string | undefined;
-    try {
-      const errorBody = await response.json();
-      detail = errorBody.detail ?? errorBody.message ?? JSON.stringify(errorBody);
-    } catch {
-      detail = await response.text().catch(() => undefined);
+    if (fetchUrl === "/api/proxy" && (await isProxyNotRegistered(response))) {
+      throw createProxyNotRegisteredError();
+    }
+    // Read the body once as text, then try JSON: json() would consume the
+    // stream and lose a non-JSON body. `detail` stays as sent (string, list,
+    // object); StacApiError formats it into the message.
+    let detail: unknown;
+    const raw = await response.text().catch(() => undefined);
+    if (raw) {
+      try {
+        const errorBody = JSON.parse(raw);
+        detail =
+          errorBody?.detail ?? errorBody?.message ?? JSON.stringify(errorBody);
+      } catch {
+        // A gateway's HTML error page is not an explanation; keep it out of
+        // the message.
+        if (!/^\s*</.test(raw)) detail = raw;
+      }
     }
     throw new StacApiError(
       `STAC API error: ${response.status} ${response.statusText}`,

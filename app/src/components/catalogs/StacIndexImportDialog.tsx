@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useStore } from "@nanostores/react";
 import {
   Button,
@@ -19,11 +19,13 @@ import {
   DialogFooter,
 } from "@/components/ui/dialog";
 import { isLoginRequired, STACINDEX_SIGN_IN_MESSAGE } from "@/lib/stac-api/client";
+import { SignInAction } from "@/components/auth/SignInAction";
 import { createLoginRequiredError } from "@/lib/stac-api/login-required";
 import { $catalogs, addCatalog } from "@/stores/catalogStore";
+import { STACINDEX_CATALOGS_URL } from "@/lib/proxy/constants";
 import { toast } from "sonner";
+import { registerCatalogsForProxy } from "./proxyRegistration";
 
-const STACINDEX_URL = "https://stacindex.org/api/catalogs";
 
 interface StacIndexEntry {
   id: number;
@@ -40,8 +42,7 @@ function normalizeUrl(u: string) {
 async function fetchStacIndexApis(): Promise<StacIndexEntry[]> {
   const res = await fetch("/api/proxy", {
     headers: {
-      "X-Proxy-Target": STACINDEX_URL,
-      "X-Proxy-Endpoint": STACINDEX_URL,
+      "X-Proxy-Target": STACINDEX_CATALOGS_URL,
       Accept: "application/json",
     },
   });
@@ -63,6 +64,7 @@ interface Props {
 
 export function StacIndexImportDialog({ open, onOpenChange }: Props) {
   const catalogs = useStore($catalogs);
+  const queryClient = useQueryClient();
   const existingUrls = useMemo(
     () => new Set(catalogs.map((c) => normalizeUrl(c.url))),
     [catalogs],
@@ -123,19 +125,24 @@ export function StacIndexImportDialog({ open, onOpenChange }: Props) {
   const handleImport = () => {
     const chosen = entries.filter((e) => selected.has(e.id));
     let added = 0;
+    const toRegister: { url: string; name: string }[] = [];
     for (const entry of chosen) {
       if (existingUrls.has(normalizeUrl(entry.url))) continue;
+      const url = entry.url.replace(/\/+$/, "");
       addCatalog({
         name: entry.title,
-        url: entry.url.replace(/\/+$/, ""),
+        url,
         isDefault: false,
         proxy: proxyDefault,
       });
+      if (proxyDefault) toRegister.push({ url, name: entry.title });
       added++;
     }
     toast.success(
       added === 1 ? "Imported 1 catalog" : `Imported ${added} catalogs`,
     );
+    // Proxied imports need the server's allowlist (#265).
+    if (toRegister.length > 0) void registerCatalogsForProxy(queryClient, toRegister);
     setSelected(new Set());
     onOpenChange(false);
   };
@@ -173,6 +180,7 @@ export function StacIndexImportDialog({ open, onOpenChange }: Props) {
           <ErrorState
             title="Could not load StacIndex"
             message={(query.error as Error)?.message ?? "Unknown error"}
+            action={<SignInAction error={query.error} />}
             onRetry={() => query.refetch()}
           />
         ) : (

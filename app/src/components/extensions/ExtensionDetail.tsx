@@ -9,7 +9,7 @@ import { JsonViewer } from "@stac-higher/shared";
 import { LoadingState } from "@stac-higher/shared";
 import { ErrorState } from "@stac-higher/shared";
 import { Button } from "@stac-higher/shared";
-import { Badge } from "@stac-higher/shared";
+import { Badge, Timestamp } from "@stac-higher/shared";
 import {
   Card,
   CardContent,
@@ -317,11 +317,11 @@ function ExtensionDetailInner({ extensionId }: ExtensionDetailInnerProps) {
                   </div>
                   <div>
                     <p className="text-xs text-muted-foreground mb-1">Created</p>
-                    <p>{new Date(extension.createdAt).toLocaleString()}</p>
+                    <p><Timestamp value={extension.createdAt} /></p>
                   </div>
                   <div>
                     <p className="text-xs text-muted-foreground mb-1">Updated</p>
-                    <p>{new Date(extension.updatedAt).toLocaleString()}</p>
+                    <p><Timestamp value={extension.updatedAt} /></p>
                   </div>
                 </div>
 

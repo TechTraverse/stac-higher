@@ -361,7 +361,7 @@ erDiagram
     }
 ```
 
-> The `PROCESS_*` entities are **Phase 9 (proposed, M5 — see §9)**: design-time
+> The `PROCESS_*` entities are **Phase 9 (M5 — see §9)**: design-time
 > shapes only, no migrations exist. The app owns their DDL per ADR 0001; the
 > pipeline reads them and writes `process_runs` state columns, mirroring the
 > `collection_connections`/`ingest_files` split. Hygiene stance (to be confirmed
@@ -474,7 +474,7 @@ restructured upstream.
   backfill, redeliver, and login lands in `audit_log` (append-only, no
   secrets in `detail`).
 
-### 5.6 Process `trigger` / `runtime` shapes *(Phase 9, proposed)*
+### 5.6 Process `trigger` / `runtime` shapes *(Phase 9)*
 
 Both shapes are **cross-runtime contracts** (app Zod schema ↔ pipeline
 reader) and get golden fixtures in `tests/contract-fixtures/` per the
@@ -501,14 +501,14 @@ existing rule, before any implementation.
   "timeout_seconds": 900,
   "retry": { "max_attempts": 3, "backoff": "exponential" },  // reuses the queue RetrySpec pattern
   "network": { "level": "isolated", "hosts": [] },           // ADR 0018 (G-2)
-  "hardware": { "profile": "standard", "cpu": 1, "gpu_count": 0 }  // ADR 0019 (proposed 2026-09-02):
+  "hardware": { "profile": "standard", "cpu": 1, "gpu_count": 0 }  // ADR 0019:
                                    //   a named per-deployment hardware PROFILE plus
                                    //   cpu / gpu_count within its bounds; memory_mb
                                    //   is bounded by the profile too. Absent ⇒ "standard".
 }
 ```
 
-**Hardware profiles** (ADR 0019, proposed): the deployment publishes a
+**Hardware profiles** (ADR 0019): the deployment publishes a
 profile document (`PROCESS_HARDWARE_PROFILES_FILE`, golden fixture
 `hardware-profiles.json`) — id, label, accelerator, cpu/memory/gpu bounds
 and defaults, a queue-wait promise, an optional runtime image, and a
@@ -664,7 +664,7 @@ flowchart LR
 - **Service telemetry:** Prometheus `/metrics` + structured JSON logs from
   day one; OpenTelemetry traces as later hardening.
 
-### 6.7 Processes *(Phase 9, proposed)*
+### 6.7 Processes *(Phase 9)*
 
 A **process** is a group-owned, user-defined transformation consuming items
 from source collections and publishing items into output collections — the
@@ -692,7 +692,7 @@ flowchart LR
 - **Isolation:** user code never sees decrypted platform credentials, the DB,
   or canonical storage — it runs behind the ADR 0013 executor boundary and
   writes only to its run-scoped staging prefix (ADR 0014).
-- **Scheduling (ADR 0019, proposed 2026-09-02):** the executor is
+- **Scheduling (ADR 0019):** the executor is
   **submit-then-reconcile** — the worker submits a run and returns; a
   run watcher applies backend events (`pending_capacity` → `starting` →
   `running` → exit) and the run tick reconciles stragglers. In cloud a run
@@ -749,7 +749,7 @@ Enforcement by plane:
 
 ## 8. UI surface
 
-Every row is live except `/admin` (Phase 7+) and the parenthesized Settings
+Every row is part of the surface except `/admin` (Phase 7+) and the parenthesized Settings
 visibility knob (needs read-visibility, I-1).
 
 The surface was reorganized by the **product-centric UI remodel** (ADR 0017,
@@ -758,7 +758,7 @@ nav, home became the product overview, and UI copy says *product / source /
 destination / pipeline graph* while routes, APIs and schema keep
 *collection / association / graph*. Design brief:
 `docs/superpowers/specs/2026-08-31-ui-remodel-design.md`; slice log:
-`app/UI-TODO.md`.
+`docs/archive/UI-TODO.md`.
 
 | Page | Contents |
 |---|---|
@@ -770,16 +770,16 @@ destination / pipeline graph* while routes, APIs and schema keep
 | `/admin` | Groups, cross-group connections/collections overview, audit-log viewer |
 | Item forms | Asset upload via presigned flow |
 
-**From the NOAA mockups (ADR 0017) — all landed except the last row:**
+**From the NOAA mockups (ADR 0017); the slice that delivered each row is named in its last column:**
 
-| Page | Contents | Status |
+| Page | Contents | Slice |
 |---|---|---|
-| `/` | Product overview: four stat tiles, connection-health chip strip, product list with health verdict + reason and a mini lineage glyph. Derived from `/api/monitoring/{graph,flows}` + `/api/alerts` only — no new endpoints | ✅ UI-3 |
-| Product **Overview tab** | Health badge (30d success % where the history endpoint has one), visibility chips, **Lineage & distribution** panel (medium lineage strip), endpoints (STAC + OGC serving links when `serving_enabled`), recent items | ✅ UI-4 |
-| `/processes` | Dashboard: per-process health, in/out product links, trigger summary, last run + duration, success rate, last-20-runs sparkline | ✅ UI-5 |
-| `/processes/[id]` | Editor layout: definition + sources/triggers + outputs left, **CodeMirror 6** code pane and test run right, runs below; env vars (secret-refs), deploy, re-run | ✅ UI-5 (closes I-65) |
-| `/graph` | Columnar pipeline graph: source connections → source products → processes → derived products → destinations, health-coloured nodes, legend, mono ids, not-wired section, plus the exact edge list. Fed by `/api/monitoring/graph` (M5-E) | ✅ UI-7 |
-| Collection create/edit form | Mockup deltas: `item_assets` definitions, extent editors, license/keywords | ⬜ not started — out of the remodel's presentation-only scope |
+| `/` | Product overview: four stat tiles, connection-health chip strip, product list with health verdict + reason and a mini lineage glyph. Derived from `/api/monitoring/{graph,flows}` + `/api/alerts` only — no new endpoints | UI-3 |
+| Product **Overview tab** | Health badge (30d success % where the history endpoint has one), visibility chips, **Lineage & distribution** panel (medium lineage strip), endpoints (STAC + OGC serving links when `serving_enabled`), recent items | UI-4 |
+| `/processes` | Dashboard: per-process health, in/out product links, trigger summary, last run + duration, success rate, last-20-runs sparkline | UI-5 |
+| `/processes/[id]` | Editor layout: definition + sources/triggers + outputs left, **CodeMirror 6** code pane and test run right, runs below; env vars (secret-refs), deploy, re-run | UI-5 (closes I-65) |
+| `/graph` | Columnar pipeline graph: source connections → source products → processes → derived products → destinations, health-coloured nodes, legend, mono ids, not-wired section, plus the exact edge list. Fed by `/api/monitoring/graph` (M5-E) | UI-7 |
+| Collection create/edit form | Mockup deltas: `item_assets` definitions, extent editors, license/keywords | out of the remodel's presentation-only scope (not a UI-n slice) |
 
 The **lineage strip** is one shared presentational component at three zoom
 levels (mini on home rows, medium on the product Overview tab, full on
@@ -814,14 +814,14 @@ pages with a lineage panel, NOAA light-default theming, and full adoption of
 the Phase 9 terminology note's "product / source / destination" copy
 (copy-only; routes and APIs unchanged). Presentation-layer only by
 invariant. Brief: `docs/superpowers/specs/2026-08-31-ui-remodel-design.md`;
-slice log: `app/UI-TODO.md` (archived — UI-1…UI-15 all merged).
+slice log: `docs/archive/UI-TODO.md` (historical).
 
 ---
 
 ## 9. Phases
 
 Dependency chain: `0 → 1 → 2 → 3 → 4 → 5 → 6 → 7 → 8`, though 8's IaC work
-can start in parallel any time after 2. Phase 9 (Processes, proposed) depends
+can start in parallel any time after 2. Phase 9 (Processes) depends
 on Phase 7's finalize step (**Phase 7 precedes 9** — settled 2026-08-27, ADR
 0014) and on the M2 monitoring substrate.
 
@@ -832,25 +832,33 @@ Phase 8 and not before; until then cloud constraints (Fargate quotas,
 GovCloud service availability) are tracked as paper investigations (P9-A,
 I-61), never as deployments. This settles I-60: M5 precedes M3.
 
-**Implementation status — 2026-08-21** (legend: ✅ done · 🚧 in progress · ⬜ not started):
+**Where each phase stands.** This document does not carry status: it goes
+stale, and the repo rule is that documents do not track it. Live status is in
+the GitHub milestones and the `epic` issues' sub-issue bars (the pinned
+**Start here** issue lists every queue with its milestone and epic; see
+[`CONTRIBUTING.md`](CONTRIBUTING.md)). What has shipped, per phase, with entry
+points and residuals, is in [`docs/FEATURES.md`](docs/FEATURES.md); accepted
+limitations and deferrals are in [`docs/ISSUES.md`](docs/ISSUES.md). The
+short codes used below (`M2-F`, `P7-G`, `K-5`, ...) are explained in
+[`docs/GLOSSARY.md`](docs/GLOSSARY.md).
 
-| Phase | Status | Notes |
+| Phase | Scope | Shipped detail |
 |---|---|---|
-| 0 — Foundations | ✅ Done (2026-07-14) | Full local stack, queue interface, app-owned migrations. [FEATURES §Phase 0](docs/FEATURES.md). |
-| 1 — Auth, RBAC & audit | ✅ Done | OIDC + claims mapping, dev-bypass, guard + append-only audit, opt-in proxy enforcement. Carried forward: per-collection **read-visibility** needs OPA / a filter factory (ADR 0002, I-1). [FEATURES §Phase 1](docs/FEATURES.md). |
-| 2 — Connections | ✅ Done (live-verified 2026-07-16) | CRUD + credential envelope, adapters, egress SSRF policy, TOFU pinning, test/health bridge, `/connections` UI. [FEATURES §Phase 2](docs/FEATURES.md). |
-| 3 — Object storage & asset service | ✅ Done (live-verified 2026-07-16) | Offline presigning, asset 302 route, uploads, staging TTL sweep (ADR 0005). [FEATURES §Phase 3](docs/FEATURES.md). |
-| 4 — Ingest pipeline | ✅ Done (live-verified end-to-end 2026-07-20) | Slices A, B1–B5, C (`reference` mode). Done-when met: dropped file → catalogued item through the real scheduler, copy and reference both. [FEATURES §Phase 4](docs/FEATURES.md). |
-| 5 — Delivery pipeline | ✅ Done (Slices A→D live/e2e-verified by 2026-07-25) | Outbox + NOTIFY dispatcher, delivery worker + payloads/policies, retry → dead-letter → redeliver, backfill bridge, Data-flow delivery UI. [FEATURES §Phase 5](docs/FEATURES.md). |
-| 6 — Operable platform (M2) | ✅ Done (gate met 2026-08-28) | All slices M2-0…M2-H merged (alerts, channels/webhooks, `/monitoring` + bell, Settings tab, retention/GC, partitioning, `/metrics`); **M2-I rehearsal closed both done-when legs live** (evidence under the M2 milestone below). Open: the promotion PR (human). [FEATURES §Phase 6](docs/FEATURES.md). |
-| 7 — Direct interaction | ✅ Done (gate met 2026-08-30) | All slices P7-B…P7-I merged (bearer auth, staged uploads, brokered BFF push path, finalize on the ADR 0014 seam, dispatcher gating, ADR 0015 proxy write policy, `push_rejected` alerting, `docs/push-ingest.md`); **P7-Z rehearsal closed the done-when live** (evidence under the Phase 7 entry below; two gate findings fixed — I-80). Open: the promotion PR (human) + human review of the provisionally-approved spec. [FEATURES §Phase 7](docs/FEATURES.md). |
-| 8 — Cloud, scale gate & viz | ⬜ Not started | Process compute target re-decided 2026-09-02: **EKS + Kueue** (ADR 0019, proposed) replaces the ECS/Fargate run backend — Fargate has no GPU. The local-buildable half (profiles, UI, async executor, kind CI) is the K queue — GitHub epic #2 (`queue: k8s compute (K)`). |
-| 9 — Processes | ✅ **Gate met 2026-08-31** (M5-G) | All slices M5-0…M5-F merged and the §1 done-when rehearsed live on the auth-enforced stack — evidence below. Two findings fixed during the rehearsal (item_event revision resolution; the run network could not reach object storage). Remaining human work: the promotion PR. |
+| 0 | Foundations: local stack, queue interface, app-owned migrations | [FEATURES §Phase 0](docs/FEATURES.md) |
+| 1 | Auth, RBAC and audit | [FEATURES §Phase 1](docs/FEATURES.md) |
+| 2 | Connections: CRUD, credential envelope, adapters, egress policy | [FEATURES §Phase 2](docs/FEATURES.md) |
+| 3 | Object storage and asset service | [FEATURES §Phase 3](docs/FEATURES.md) |
+| 4 | Ingest pipeline | [FEATURES §Phase 4](docs/FEATURES.md) |
+| 5 | Delivery pipeline | [FEATURES §Phase 5](docs/FEATURES.md) |
+| 6 | Operable platform (M2): alerts, monitoring, retention and GC, metrics | [FEATURES §Phase 6](docs/FEATURES.md) |
+| 7 | Direct interaction (push ingest) | [FEATURES §Phase 7](docs/FEATURES.md), [`docs/push-ingest.md`](docs/push-ingest.md) |
+| 8 | Cloud deployment, scale gate and visualization (the R and K queues) | [`docs/releases.md`](docs/releases.md), [ADR 0019](docs/decisions/0019-process-compute-kubernetes-kueue.md), [ADR 0024](docs/decisions/0024-deployment-artifacts.md) |
+| 9 | Processes (M5) | [FEATURES §Phase 9](docs/FEATURES.md), [`docs/processes.md`](docs/processes.md) |
 
 ### Named milestones (2026-07-24)
 
 The phases remain the dependency spine, but the project steers by these gates —
-there are no intermediate demos; the first demo is M1, complete:
+there are no intermediate demos; the first demo is M1:
 
 - **M1 — Demoable core loop.** Ingest from one S3 bucket → built-in catalog
   (STAC API) → disseminate to another S3/MinIO destination, **driven entirely
@@ -925,7 +933,7 @@ there are no intermediate demos; the first demo is M1, complete:
   residuals in ISSUES I-58/I-59.
   **Gate met: M2-I rehearsal RUN 2026-08-28 — both done-when legs closed
   live on the auth-enforced stack**, including every `pragma: no cover` SQL
-  path from the M2 follow-ups. Promotion PR pending (human).
+  path from the M2 follow-ups.
 
   *M2 rehearsal evidence (recorded by M2-I, 2026-08-28, times UTC):*
   Fresh-wiped stack (`down -v`), pipeline image rebuilt (build log ERROR-free),
@@ -977,10 +985,9 @@ there are no intermediate demos; the first demo is M1, complete:
   the P7-Z rehearsal closed the done-when live on a fresh-wiped
   auth-enforced stack. Design:
   `docs/superpowers/specs/2026-08-29-phase7-push-ingest-design.md`
-  (provisionally approved through two adversarial review rounds — human
-  review pending); ADR 0015 accepted; slices P7-B…P7-I + the P7-X I-67 fix
+  (through two adversarial review rounds); ADR 0015; slices P7-B…P7-I + the P7-X I-67 fix
   all merged 2026-08-30; migrations 020–021; client docs
-  `docs/push-ingest.md`. Promotion PR pending (human).
+  `docs/push-ingest.md`.
 
   *Phase 7 rehearsal evidence (recorded by P7-Z, 2026-08-30, times UTC):*
   Fresh `down -v`, enforced overlay `up --build --wait` (the missing-secret
@@ -1027,7 +1034,7 @@ there are no intermediate demos; the first demo is M1, complete:
   Slice C, concurrency-safe multi-worker operation (I-40 and the ingest-ledger
   claims), and a measured load rehearsal against a synthetic 30 items/s feed.
   This pulls the Phase 8 load-gate *measurement* forward; the AWS/IaC half of
-  Phase 8 stays put. **Not yet scoped** — needs its own design spec (the M2
+  Phase 8 stays put. Needs its own design spec (the M2
   pattern), including redoing §2's byte-volume arithmetic at the 20×-higher
   item rate. **Scoping started 2026-08-31**: the scoping queue (M3-S-A…M3-S-G,
   spec + lead stop point at the end) ran with inputs collected in
@@ -1035,7 +1042,7 @@ there are no intermediate demos; the first demo is M1, complete:
   **Scoping complete 2026-09-01**; findings appended to those notes and the
   design spec written and **approved 2026-09-01**:
   `docs/superpowers/specs/2026-09-01-m3-noaa-scale-design.md`; the M3-A…M3-I
-  implementation queue is GitHub epic #1 (`queue: scale readiness (M3)`; M3-A…M3-C merged). Headline: the gap is four small defects, not a re-architecture —
+  implementation queue is GitHub epic #1 (`queue: scale readiness (M3)`; progress is on its milestone). Headline: the gap is four small defects, not a re-architecture —
   pgstac's inline `update_partition_stats` (O(partition) per write call;
   `use_queue = true` took the measured pipeline from 2–3.5 to 22 items/s with
   no code change), the Procrastinate worker's default `concurrency = 1`,
@@ -1044,13 +1051,13 @@ there are no intermediate demos; the first demo is M1, complete:
   the workers in full copy mode, and reference mode corrected to a storage
   lever rather than a bandwidth one.
 - **M4 — Production deployment** (Phases 7–8 as required by the target
-  environment). **Process compute (added 2026-09-02, ADR 0019 proposed):**
+  environment). **Process compute (added 2026-09-02, ADR 0019):**
   runs execute as Kubernetes Jobs admitted by Kueue on EKS (Auto Mode),
   one Karpenter NodePool per GPU flavor with limits equal to the Kueue
   quota, operators choosing a **hardware profile** in the UI. The K queue's
   gate (spec §2) has a local CPU-only leg and an EKS GPU leg; the latter is
   M4 work.
-- **M5 — Processes** (Phase 9, proposed 2026-08-27): user-defined
+- **M5 — Processes** (Phase 9, scoped 2026-08-27): user-defined
   transformations as the third flow primitive — group-owned processes with
   immutable revisions, isolated execution (ADR 0013), staged-then-finalized
   output (ADR 0014), the `/processes` + `/graph` UI surface, and process
@@ -1061,9 +1068,8 @@ there are no intermediate demos; the first demo is M1, complete:
   count process output items (§10). **Slice-1 scope constraint** (ADR 0013):
   `inline_python` on a platform-built executor image only — user-supplied
   `container` images are a later slice, keeping image supply-chain review
-  out of the first accreditation surface. **Not yet scoped** — needs its own
-  design spec (the M2 pattern) worked from the Phase 9 section, the two
-  proposed ADRs, and the `TODO.md` scoping queue.
+  out of the first accreditation surface. Its design spec (the M2 pattern) is
+  worked from the Phase 9 section and ADRs 0013 and 0014.
 
 ### Phases 0–5 — delivered
 
@@ -1075,7 +1081,7 @@ catalogued-item (2026-07-20) and Phase 5's item-change → destination payload
 with retry/dead-letter/redeliver (2026-07-25), both re-proven end-to-end by
 the M1 rehearsal.
 
-### Phase 6 — Observability & retention ✅ **Done (M2 gate met 2026-08-28)**
+### Phase 6 — Observability & retention
 
 All planned surface is built (see the M2 milestone above and
 [FEATURES §Phase 6](docs/FEATURES.md)): flow expectations + monitor +
@@ -1088,11 +1094,10 @@ channels (email deferred), Prometheus metrics + structured logging.
   **Met — proven live by the M2-I rehearsal 2026-08-28** (evidence under the
   M2 milestone in §9).
 
-### Phase 7 — Direct interaction (push ingest) 🚧 **Implemented, gate pending (2026-08-30)**
+### Phase 7 — Direct interaction (push ingest)
 
-All implementation slices merged (design spec
-`docs/superpowers/specs/2026-08-29-phase7-push-ingest-design.md`,
-provisionally approved; human review of spec + code pending):
+Design spec:
+`docs/superpowers/specs/2026-08-29-phase7-push-ingest-design.md`. Scope:
 
 - Externally-writable flag per collection — **now enforced** (ADR 0015:
   the `services/proxy-policy/` items-filter factory in the auth-enforced
@@ -1106,11 +1111,10 @@ provisionally approved; human review of spec + code pending):
   brokered-default/direct-discouraged split, rejection semantics).
 - **Done when:** an external client with a token can upload a file and POST
   an item, the item finalizes into canonical storage, and delivery fires
-  from it like any other item. **Not yet claimed** — the P7-Z live gate
-  check (auth-enforced stack rehearsal + full e2e, evidence recorded here
-  M-gate style) and the promotion PR remain.
+  from it like any other item. The gate is checked by the P7-Z live rehearsal
+  (auth-enforced stack, full e2e).
 
-### Phase 8 — Cloud deployment, scale gate & visualization ⬜ **Not started**
+### Phase 8 — Cloud deployment, scale gate & visualization
 - **Deployment artifacts (ADR 0024, 2026-11-03; spec
   `docs/superpowers/specs/2026-11-02-deployment-artifacts-design.md`).** This
   repo publishes versioned artifacts — images, a Helm chart (eoapi-k8s as a
@@ -1121,7 +1125,7 @@ provisionally approved; human review of spec + code pending):
   repo. Replaces the earlier "eoapi-cdk extended" plan. First target: a
   team test/demo environment in commercial us-east-1, GovCloud-portable
   where cheap.
-- **Process compute: EKS + Kueue (ADR 0019, proposed 2026-09-02).** EKS
+- **Process compute: EKS + Kueue (ADR 0019).** EKS
   Auto Mode (managed Karpenter, NVIDIA driver + device plugin built in,
   available in both GovCloud regions), Kueue v0.19+ on Kubernetes 1.34+,
   one ResourceFlavor + Karpenter NodePool per GPU profile with **NodePool
@@ -1148,7 +1152,7 @@ provisionally approved; human review of spec + code pending):
   credentials, S3 object storage, and a written load-test report against the
   envelope.
 
-### Phase 9 — Processes ✅ **Gate met (M5-G, 2026-08-31)**
+### Phase 9 — Processes
 
 User-defined, group-owned transformations that consume items from **source
 collections** and publish items into **output collections** — the third flow
@@ -1322,7 +1326,7 @@ Also exercised beyond the six:
   harmless, so this is throughput, not correctness; I-40). Leader election or
   partitioned ownership is due when the monolith first scales horizontally,
   at latest in Phase 8 / M3.
-- **Processes multiply item throughput (Phase 9, proposed):** every
+- **Processes multiply item throughput (Phase 9):** every
   process-generated item is a full catalog item that fans out to delivery
   like any other — and with M5 sequenced before M3 (I-60 settled), M3's
   ~30 items/s arithmetic MUST include process-generated volume. A

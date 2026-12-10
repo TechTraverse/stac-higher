@@ -9,6 +9,7 @@ import {
   SafeFetchError,
   errorToResponse,
   safeFetch,
+  type SafeFetchOptions,
   type SafeFetchResult,
 } from "./safe-fetch";
 
@@ -16,10 +17,11 @@ export async function forwardUpstream(
   targetUrl: string,
   init: { method: string; headers: Record<string, string>; body?: ArrayBuffer },
   responseHeaderAllowlist: readonly string[],
+  allowRedirect?: SafeFetchOptions["allowRedirect"],
 ): Promise<Response> {
   let result: SafeFetchResult;
   try {
-    result = await safeFetch(targetUrl, init);
+    result = await safeFetch(targetUrl, { ...init, allowRedirect });
   } catch (err) {
     if (err instanceof SafeFetchError) return errorToResponse(err);
     const msg = err instanceof Error ? err.message : "Unknown error";
