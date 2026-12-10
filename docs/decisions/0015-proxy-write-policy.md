@@ -4,7 +4,9 @@
   package `services/proxy-policy/`, derived image, image pins, enforced
   overlay, integration legs; proposed 2026-08-29 by the Phase 7 design spec
   `docs/superpowers/specs/2026-08-29-phase7-push-ingest-design.md` §5.
-  The one-line live confirm on the pinned images remains P7-Z's)
+  The one-line live confirm on the pinned images remains P7-Z's;
+  amended 2026-12-10 by #314: direct collection writes are refused, see
+  the end)
 - **Owners:** proxy policy (`services/proxy-policy/`, new) + auth-enforced
   overlay (`infra/compose.auth-enforced.yml`) + BFF route (app)
 - **Related:** ADR 0002 (enforcement scope; "what config alone cannot do"),
@@ -184,3 +186,35 @@ the app. Neither substitutes for the other.
 - When a deployment needs per-collection *write* policy richer than one
   boolean + role floor (per-group write grants, scopes), move the policy to
   OPA and keep the factory as the delivery vehicle only.
+
+## Amendment, 2026-12-10 — direct collection writes are refused (#215)
+
+This ADR left collection-level transactions token-gated only, so a member of
+any group could create, change or delete any collection directly at the
+proxy, skipping the app's role check, group rule, audit log and byte
+clean-up. The derived image now adds `RefuseDirectCollectionWritesMiddleware`
+(`services/proxy-policy/src/stac_higher_proxy_policy/collection_writes.py`)
+whenever this factory is the configured items filter, i.e. in enforced mode
+only:
+
+- `POST /collections` and `PUT`/`PATCH`/`DELETE /collections/{id}` without a
+  valid `X-BFF-Auth` answer `403` (`ForbiddenError`), for every role, the
+  same posture as `bulk_items`. Paths match ignoring case and one trailing
+  slash, like upstream's own rules.
+- The header check is this factory's constant-time `is_bff_request`, so the
+  secret keeps one owner and is never logged.
+- The middleware runs just inside the auth middleware: an anonymous write is
+  still upstream's `401`. Reads, item paths and `/search` are untouched.
+
+Rejected: an operator/admin role floor plus group ownership at the proxy.
+Those direct writes would still skip the audit log and byte clean-up, and
+the proxy would need the owning group (a DB read per write), a groups claim
+kept in step with the app's, and a rule for creates (a new collection has no
+owner yet). A deployment that needs direct operator collection writes is a
+new decision.
+
+Consequence: anything that wrote collections directly at the enforced proxy
+must go through the BFF. Nothing in the repo did outside the integration
+suites, whose fixtures now send the header. The pipeline writes collections
+through pgstac SQL and the demo scripts default to the STAC API (`:8082`), so
+neither passes through the proxy.

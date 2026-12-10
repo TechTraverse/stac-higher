@@ -1,6 +1,6 @@
 # ADR 0002 — stac-auth-proxy enforcement scope for Phase 1
 
-Status: accepted (Phase 1); amended 2026-12-03 by #266 (see end) · Date: 2026-07-14
+Status: accepted (Phase 1); amended 2026-12-03 by #266 and 2026-12-10 by #314 (see end) · Date: 2026-07-14
 
 ## Context
 
@@ -134,3 +134,16 @@ stac-auth-proxy topology above). It never covered the app's generic
 `/api/proxy`, which fetches arbitrary external hosts server-side; that route
 now answers 401 to anonymous callers (adopting PR: #266; issue #212). The
 catalog reads this ADR keeps open are unchanged.
+
+## Amendment, 2026-12-10 — direct collection writes are refused
+
+"Any valid stac-higher-audience token can write" (above, "What config alone
+cannot do") no longer holds for collections. In enforced mode the derived
+proxy refuses `POST /collections` and `PUT`/`PATCH`/`DELETE
+/collections/{id}` with `403` unless the request carries a valid
+`X-BFF-Auth` header, whatever the token's role (issue #215). Collection
+writes therefore go only through the app's BFF (ADR 0008), which applies the
+role check, the group rule, the audit log and byte clean-up. An anonymous
+write is still `401`; reads are unchanged. Item writes stay as ADR 0015
+decided. The integration test that pinned "member can write collections"
+now asserts the refusal (`tests/integration/proxy-enforcement.test.mjs`).

@@ -104,7 +104,8 @@ surfaces read it — the item page's raster overlay (G-5) and the product page's
 
 Opt-in enforcement (authenticated transactions + audience check, reads still
 public, plus the ADR 0015 per-collection `externally_writable` write policy
-via a derived proxy image):
+via a derived proxy image; direct collection writes without `X-BFF-Auth` are
+refused 403, so collections are written only through the BFF, #215):
 
 ```sh
 export CATALOG_BFF_SHARED_SECRET=$(openssl rand -hex 32)   # or .env; mandatory — the app process needs it too

@@ -195,6 +195,10 @@ if (kcStatus !== 200) {
     });
     if (res.status !== 403) {
       skip = `proxy write policy is NOT active (member item write → ${res.status}, expected 403) — rebuild the enforced stack with the derived image (up -d --build)`;
+    } else if (bffSkip) {
+      // The fixture collections are created through the BFF exemption: the
+      // proxy refuses direct collection writes since #215.
+      skip = `${bffSkip} (the fixture collections need it)`;
     }
   }
 }
@@ -227,6 +231,7 @@ if (!skip) {
       method: "POST",
       token: aliceToken,
       body: collectionBody(id),
+      headers: { "x-bff-auth": BFF_SECRET },
     });
     if (![200, 201].includes(created.status)) {
       throw new Error(`fixture collection ${id} create failed: ${created.status}`);
@@ -252,7 +257,11 @@ after(async () => {
     }
     const token = await getToken(ALICE);
     for (const id of [FLAGGED, UNFLAGGED]) {
-      await proxyFetch(`/collections/${id}`, { method: "DELETE", token });
+      await proxyFetch(`/collections/${id}`, {
+        method: "DELETE",
+        token,
+        headers: { "x-bff-auth": BFF_SECRET },
+      });
     }
   } catch {
     /* cleanup only */
