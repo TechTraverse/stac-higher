@@ -384,6 +384,22 @@ Accepted M2-F simplifications (ADR 0011 "Consequences"):
   dispatcher runs: every `pgstac.items` delete fires `item_events_capture_trg`
   and the dispatcher marks the prefix when the item is absent at claim time
   (not if the id was re-created first).
+- **Collect leg at rate (M3-F)**: `asset_collect` claims up to
+  `GC_COLLECT_MARKS` (10 000) marks per round and drains rounds for up to
+  `GC_COLLECT_TICK_BUDGET_SECONDS` (240 s), so it is no longer the 144k/day
+  ceiling S-B measured; the open-mark backlog raises `asset_gc_backlog`.
+  Residuals: (a) the RETENTION leg still expires at most `GC_BATCH_ITEMS` (500)
+  items per collection per five-minute tick, i.e. 144k marks/day/collection, so
+  a single collection above that rate backlogs at the expiry side, where no
+  alert fires (the marks are never created); (b) a mark is listed and deleted
+  within one round, and the #223 catalog guard runs after the listing and
+  before the deletes, so an item re-created under a due mark's id inside that
+  (seconds-long) window can still lose its bytes, as before but over a longer
+  window than the old per-mark loop; (c) a failing mark is retried by every
+  round of the tick until a round resolves nothing, so a handful of permanently
+  failing marks cost one listing each per round; (d) the real S3 / pgstac
+  throughput of a 10 000-mark round is unmeasured until the lead-only
+  measurement in the plan's last task.
 - **Retention keys on `pgstac.items.datetime`** (observation time). Items
   without a usable datetime never age out; ingest-time-based retention would
   need a per-item ingest timestamp the catalog does not carry today.

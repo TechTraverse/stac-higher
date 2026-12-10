@@ -56,7 +56,12 @@ backend lands in Phase 8 as a second implementation of the same ABC.
 | `CONNECTION_CHECKS_RETENTION_DAYS` | `30` | Age after which connection_checks rows are deleted by the hourly history sweep (M2-G). |
 | `PROCESS_CHECKS_RETENTION_DAYS` | `30` | Whole number >= 1. Age after which FINISHED (`done`/`failed`) process_checks rows (UI "Run once" requests) are deleted by the hourly history sweep (#55). `pending`/`running` rows are never swept here. |
 | `HISTORY_RETENTION_DAYS` | `365` | Window for pruning delivery_log/ingest_files rows of soft-deleted associations (and itemless terminal deliveries). |
-| `GC_BATCH_ITEMS` | `500` | Max items one retention/collect sweep tick processes per collection (M2-F; backlogs drain across ticks). |
+| `GC_BATCH_ITEMS` | `500` | Max items one retention sweep tick processes per collection (M2-F; backlogs drain across ticks). The collect leg is sized by `GC_COLLECT_MARKS` below. |
+| `GC_COLLECT_MARKS` | `10000` | Marks one asset-collect round claims (M3-F). The tick drains rounds until one comes back short, makes no progress, or `GC_COLLECT_TICK_BUDGET_SECONDS` is spent. 2.6M marks/day ÷ 288 ticks = 9 028 needed. |
+| `GC_COLLECT_LIST_CONCURRENCY` | `8` | Concurrent `list_objects_v2` prefix listings per collect round (M3-F). |
+| `GC_COLLECT_TICK_BUDGET_SECONDS` | `240` | Time after which the collect tick starts no further round (M3-F; the cron is `*/5`). |
+| `GC_BACKLOG_ALERT_MARKS` | `1000` | Per-collection count of open marks past `collect_after` for over `GC_BACKLOG_ALERT_SECONDS` that raises the `asset_gc_backlog` alert (M3-F). |
+| `GC_BACKLOG_ALERT_SECONDS` | `3600` | How long a mark must have been due to count as backlogged (M3-F). |
 | `PGSTAC_QUEUE_DRAINER` | `pipeline` | Who runs `pgstac.query_queue` (M3-A). `pipeline`: the `pipeline.pgstac_queue_drain` tick `CALL`s `pgstac.run_queued_queries()` every minute. `database`: pg_cron owns the drain (RDS/Aurora — not in the local pgstac image) and the tick only samples depth/age, so the two never fight. `use_queue` and `update_collection_extent` are SESSION GUCs set automatically — the OPPOSITE pairing on each connection type: the writer's pool carries `use_queue` ON (queues the write); the drainer's connection carries `update_collection_extent` ON and `use_queue` explicitly FALSE (the nested extent refresh runs in whichever session drains the queue, not the one that writes). Neither pairing needs configuration anywhere. A new partition (new collection, or a new month on a `partition_trunc` collection) is invisible to datetime-ordered STAC search until this drain runs — a bounded ~1-minute blind window normally, unbounded if the drainer stops (I-114). |
 | `PGSTAC_QUEUE_STALE_SECONDS` | `300` | The queue's oldest entry older than this logs a WARNING — the staleness bound on partition statistics; a rising `pipeline_pgstac_query_queue_oldest_seconds` means whichever drainer is configured has stopped. |
 | `PGSTAC_QUEUE_HISTORY_DAYS` | `7` | `pgstac.query_queue_history` rows older than this are deleted by the same tick (pgstac never prunes that table). |
@@ -715,6 +720,10 @@ Worker memory no longer scales with asset size. Two paths changed:
   whose buffers are `≈ (FETCH_TRANSFER_CONCURRENCY + 1) × FETCH_CHUNK_BYTES`
   (below). A failed copy falls back to streaming.
   `pipeline_ingest_fetch_transfers_total{mode}` counts which path ran.
+
+The asset collector (M3-F) holds one round of listings — at most
+`GC_COLLECT_MARKS` × ~1.5 keys × ~120 B ≈ 2 MB — a fixed term, independent of
+the backlog.
 
 Per-worker peak RSS, S-E's formula with these settings:
 

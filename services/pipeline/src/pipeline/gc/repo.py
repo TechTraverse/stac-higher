@@ -16,6 +16,7 @@ from __future__ import annotations
 import abc
 import logging
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -144,12 +145,35 @@ class GcRepo(abc.ABC):
         on a database error."""
 
     @abc.abstractmethod
+    async def existing_items(
+        self, pairs: Sequence[tuple[str, str]]
+    ) -> set[tuple[str, str]]:
+        """M3-F: the ``(collection_id, item_id)`` pairs among ``pairs`` that are
+        still in the catalog -- :meth:`item_exists` for a whole collect round
+        in ONE query (the #223 guard must not cost a round trip per mark at
+        10 000 marks a round). Raises on a database error."""
+
+    @abc.abstractmethod
     async def list_due_marks(self, limit: int) -> list[DueMark]:
         """Open marks whose ``collect_after`` has passed, oldest first."""
 
     @abc.abstractmethod
     async def record_collected(self, mark_id: str) -> None:
         """Stamp ``collected_at`` (and clear any prior error)."""
+
+    @abc.abstractmethod
+    async def record_collected_many(self, mark_ids: Sequence[str]) -> None:
+        """M3-F: the collector writes outcomes in bulk -- one statement per
+        round, not one per mark. Stamps ``collected_at``, clears errors."""
+
+    @abc.abstractmethod
+    async def record_collect_errors(self, errors: Sequence[tuple[str, str]]) -> None:
+        """M3-F: keep these ``(mark_id, error)`` marks open with the error,
+        in one statement."""
+
+    @abc.abstractmethod
+    async def count_due_marks(self) -> int:
+        """Open marks whose ``collect_after`` has passed (M3-F backlog gauge)."""
 
     @abc.abstractmethod
     async def supersede_mark(
@@ -289,6 +313,23 @@ class PgGcRepo(GcRepo):
             )
             return await cur.fetchone() is not None
 
+    async def existing_items(  # pragma: no cover
+        self, pairs: Sequence[tuple[str, str]]
+    ) -> set[tuple[str, str]]:
+        if not pairs:
+            return set()
+        collections = [c for c, _ in pairs]
+        ids = [i for _, i in pairs]
+        async with await self._connect() as conn:
+            cur = await conn.execute(
+                "SELECT i.collection, i.id FROM pgstac.items i"
+                " JOIN unnest(%s::text[], %s::text[]) AS p(collection, id)"
+                "   ON i.collection = p.collection AND i.id = p.id",
+                (collections, ids),
+            )
+            rows = await cur.fetchall()
+        return {(str(r[0]), str(r[1])) for r in rows}
+
     async def list_due_marks(self, limit: int) -> list[DueMark]:  # pragma: no cover
         async with await self._connect() as conn:
             cur = await conn.execute(
@@ -315,6 +356,40 @@ class PgGcRepo(GcRepo):
                 (mark_id,),
             )
             await conn.commit()
+
+    async def record_collected_many(self, mark_ids: Sequence[str]) -> None:  # pragma: no cover
+        if not mark_ids:
+            return
+        async with await self._connect() as conn:
+            await conn.execute(
+                "UPDATE stac_higher.asset_gc SET collected_at = now(), error = NULL"
+                " WHERE id = ANY(%s::uuid[]) AND collected_at IS NULL",
+                (list(mark_ids),),
+            )
+            await conn.commit()
+
+    async def record_collect_errors(  # pragma: no cover
+        self, errors: Sequence[tuple[str, str]]
+    ) -> None:
+        if not errors:
+            return
+        async with await self._connect() as conn:
+            async with conn.cursor() as cur:
+                await cur.executemany(
+                    "UPDATE stac_higher.asset_gc SET error = %s"
+                    " WHERE id = %s AND collected_at IS NULL",
+                    [(error, mark_id) for mark_id, error in errors],
+                )
+            await conn.commit()
+
+    async def count_due_marks(self) -> int:  # pragma: no cover
+        async with await self._connect() as conn:
+            cur = await conn.execute(
+                "SELECT count(*) FROM stac_higher.asset_gc"
+                " WHERE collected_at IS NULL AND collect_after <= now()"
+            )
+            row = await cur.fetchone()
+        return int(row[0]) if row else 0
 
     async def record_collect_error(self, mark_id: str, error: str) -> None:  # pragma: no cover
         async with await self._connect() as conn:

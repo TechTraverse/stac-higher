@@ -70,6 +70,9 @@ MONITOR_KINDS = (
     "process_stalled",
     "process_failed",
     "process_rate_limited",
+    # M3-F: the asset collector's backlog, observed from asset_gc rows -- a
+    # CONDITION, so it auto-resolves when the collector catches up.
+    "asset_gc_backlog",
 )
 
 
@@ -200,6 +203,8 @@ async def monitor_tick(
     *,
     ingest_max_retries: int,
     push_lookback_seconds: int,
+    gc_backlog_marks: int = 1000,
+    gc_backlog_seconds: int = 3600,
     now: dt.datetime | None = None,
 ) -> tuple[int, int]:
     """One evaluation pass. Returns ``(newly_raised, auto_resolved)``."""
@@ -318,6 +323,25 @@ async def monitor_tick(
                 message=(
                     f"{count} {noun} deferred by the run-rate ceiling; the "
                     "process is producing work faster than its limit allows"
+                ),
+            )
+        )
+
+    # -- job_failure: the asset collector is behind (M3-F, S-B's quiet failure) -
+    hours = max(1, round(gc_backlog_seconds / 3600))
+    for collection_id, count in await repo.count_backlogged_marks_by_collection(
+        gc_backlog_seconds
+    ):
+        if count < gc_backlog_marks:
+            continue
+        conditions.append(
+            AlertCondition(
+                source="job_failure",
+                kind="asset_gc_backlog",
+                collection_id=collection_id,
+                message=(
+                    f"{count} asset prefixes have waited over {hours} h for collection "
+                    "(open-mark backlog)"
                 ),
             )
         )

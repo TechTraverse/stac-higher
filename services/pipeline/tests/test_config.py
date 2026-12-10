@@ -669,3 +669,24 @@ def test_the_default_deny_policy_name_is_read():
     assert custom.process_k8s_default_deny_policy == "other-deny"
     with pytest.raises(ValueError, match="PROCESS_K8S_DEFAULT_DENY_POLICY"):
         Settings.from_env(env={**K8S, "PROCESS_K8S_DEFAULT_DENY_POLICY": "Bad_Name"})
+
+
+def test_gc_collect_and_backlog_settings_defaults_and_env():
+    from pipeline.config import Settings
+
+    s = Settings.from_env({})
+    knobs = (s.gc_collect_marks, s.gc_collect_list_concurrency, s.gc_collect_tick_budget_seconds)
+    assert knobs == (10000, 8, 240)
+    assert (s.gc_backlog_alert_marks, s.gc_backlog_alert_seconds) == (1000, 3600)
+    s = Settings.from_env(
+        {
+            "GC_COLLECT_MARKS": "500",
+            "GC_COLLECT_LIST_CONCURRENCY": "2",
+            "GC_COLLECT_TICK_BUDGET_SECONDS": "30",
+            "GC_BACKLOG_ALERT_MARKS": "5",
+            "GC_BACKLOG_ALERT_SECONDS": "60",
+        }
+    )
+    knobs = (s.gc_collect_marks, s.gc_collect_list_concurrency, s.gc_collect_tick_budget_seconds)
+    assert knobs == (500, 2, 30)
+    assert (s.gc_backlog_alert_marks, s.gc_backlog_alert_seconds) == (5, 60)

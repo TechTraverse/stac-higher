@@ -422,6 +422,14 @@ services:
       - PGSTAC_QUEUE_DRAINER=${PGSTAC_QUEUE_DRAINER:-pipeline}
       - PGSTAC_QUEUE_STALE_SECONDS=${PGSTAC_QUEUE_STALE_SECONDS:-300}
       - PGSTAC_QUEUE_HISTORY_DAYS=${PGSTAC_QUEUE_HISTORY_DAYS:-7}
+      # M3-F: the asset collector drains up to GC_COLLECT_MARKS marks per
+      # round for up to GC_COLLECT_TICK_BUDGET_SECONDS of each */5 tick; the
+      # asset_gc_backlog alert fires per collection (services/pipeline/README.md).
+      - GC_COLLECT_MARKS=${GC_COLLECT_MARKS:-10000}
+      - GC_COLLECT_LIST_CONCURRENCY=${GC_COLLECT_LIST_CONCURRENCY:-8}
+      - GC_COLLECT_TICK_BUDGET_SECONDS=${GC_COLLECT_TICK_BUDGET_SECONDS:-240}
+      - GC_BACKLOG_ALERT_MARKS=${GC_BACKLOG_ALERT_MARKS:-1000}
+      - GC_BACKLOG_ALERT_SECONDS=${GC_BACKLOG_ALERT_SECONDS:-3600}
       # Z-6: hourly cube maintenance — snapshot retention (at least 300) and
       # the repository size that raises attention `repo_size` (docs/monitoring.md).
       - CUBE_SNAPSHOT_RETENTION_SECONDS=${CUBE_SNAPSHOT_RETENTION_SECONDS:-3600}
