@@ -8,7 +8,7 @@ Project documentation for STAC Higher, organized into these tracks:
 | **Glossary** | [`GLOSSARY.md`](GLOSSARY.md) | What the short codes (`K-5`, `M3-G`, `Z-8b`, `R-11`, `P9-F`, `I-122`) mean and where each is defined. |
 | **Decision records** | [`decisions/`](decisions/README.md) | Architecture Decision Records (ADRs): one file per significant, hard-to-reverse choice, with context and consequences. |
 | **Outstanding issues** | [`ISSUES.md`](ISSUES.md) | Carried-forward work, known limitations / residual risk, deferrals to later phases, and test/infra gaps. Fully-resolved entries move to [`ISSUES-ARCHIVE.md`](ISSUES-ARCHIVE.md) (one-line stubs remain). |
-| **Design specs & plans** | [`superpowers/`](superpowers/) | Dated, approved design specs (milestone/slice scope sources — each queue's GitHub `epic` issue cites its spec) and their implementation plans. |
+| **Design specs & plans** | [`superpowers/`](superpowers/README.md) (index of every spec and plan) | Dated, approved design specs (milestone/slice scope sources — each queue's GitHub `epic` issue cites its spec) and their implementation plans. |
 | **Research** | [`research/`](research/) | Dated investigations that inform a decision (evidence, options, reproducible probes). Not specs; each names the ADR or spec it fed. |
 
 Delivery is planned in phases — see [`../ROADMAP.md`](../ROADMAP.md) for the full plan. Live status is in the GitHub milestones and epics, not in any document.
