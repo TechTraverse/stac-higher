@@ -5,6 +5,12 @@ import { forwardUpstream } from "@/lib/http/forward";
 import { LOGIN_REQUIRED_HEADER } from "@/lib/http/login-required";
 import { jsonResponse } from "@/lib/http/response";
 import { DEFAULT_MAX_BYTES } from "@/lib/http/safe-fetch";
+import { targetInCatalog } from "@/lib/proxy/catalog-url";
+import {
+  PROXY_TARGET_NOT_REGISTERED,
+  STACINDEX_CATALOGS_URL,
+} from "@/lib/proxy/constants";
+import { registeredCatalogUrls } from "@/lib/proxy/storage";
 
 // Never forward `authorization` or `cookie`: in oidc mode the caller's
 // `Authorization: Bearer <app JWT>` is what authenticated them to THIS app, and
@@ -20,6 +26,20 @@ const FORWARDED_RESPONSE_HEADERS = [
 
 const jsonError = (message: string, status: number): Response =>
   jsonResponse(status, { error: message });
+
+const notRegistered = (message: string): Response =>
+  jsonResponse(403, { error: message, code: PROXY_TARGET_NOT_REGISTERED });
+
+const STACINDEX_HREF = new URL(STACINDEX_CATALOGS_URL).href;
+
+async function isProxyTargetAllowed(
+  target: URL,
+  method: string,
+): Promise<boolean> {
+  if (method === "GET" && target.href === STACINDEX_HREF) return true;
+  const urls = await registeredCatalogUrls();
+  return urls.some((u) => targetInCatalog(target, u));
+}
 
 function tokensMatch(a: string, b: string): boolean {
   const aBuf = Buffer.from(a);
@@ -63,9 +83,6 @@ export const ALL: APIRoute = async ({ request, locals }) => {
   const targetUrl = request.headers.get("X-Proxy-Target");
   if (!targetUrl) return jsonError("Missing X-Proxy-Target header", 400);
 
-  const endpointBase = request.headers.get("X-Proxy-Endpoint");
-  if (!endpointBase) return jsonError("Missing X-Proxy-Endpoint header", 400);
-
   let parsed: URL;
   try {
     parsed = new URL(targetUrl);
@@ -76,10 +93,19 @@ export const ALL: APIRoute = async ({ request, locals }) => {
     return jsonError("Target URL must use http or https", 403);
   }
 
-  const normalizedTarget = targetUrl.replace(/\/+$/, "");
-  const normalizedBase = endpointBase.replace(/\/+$/, "");
-  if (!normalizedTarget.startsWith(normalizedBase)) {
-    return jsonError("Target URL does not match the declared endpoint", 403);
+  // The target must belong to a catalog an operator registered (#265), or be
+  // the one built-in allowance. X-Proxy-Endpoint, which older clients still
+  // send, is not read: it was caller-set, so it proved nothing.
+  let allowed: boolean;
+  try {
+    allowed = await isProxyTargetAllowed(parsed, request.method);
+  } catch {
+    return jsonError("Could not check the proxy catalog list", 500);
+  }
+  if (!allowed) {
+    return notRegistered(
+      "This catalog is not allowed for the server proxy. An operator must register it.",
+    );
   }
 
   const headers: Record<string, string> = {};
@@ -107,8 +133,10 @@ export const ALL: APIRoute = async ({ request, locals }) => {
     }
   }
 
+  // Forward the parsed, normalized URL (dot segments resolved, host
+  // lowercased), never the raw header: what was checked is what is fetched.
   return forwardUpstream(
-    targetUrl,
+    parsed.href,
     { method: request.method, headers, body },
     FORWARDED_RESPONSE_HEADERS,
   );
