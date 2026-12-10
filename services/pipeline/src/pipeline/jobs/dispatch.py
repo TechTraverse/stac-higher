@@ -169,9 +169,6 @@ def register(queue: QueueBackend, settings: Settings) -> None:
         await run_dispatch("poll")
 
     async def deliver(association_id: str, items: list[dict[str, Any]]) -> None:
-        master_key = load_key_or_skip(settings, JOB_DELIVER)
-        if master_key is None:
-            return
         repo = PgDeliveryRepo(settings.database_url)
         # M2-0: record the intent BEFORE anything that can fail. Everything
         # below — load_target, config parsing, adapter build, get_item — used
@@ -221,6 +218,15 @@ def register(queue: QueueBackend, settings: Settings) -> None:
                 extra={"association_id": association_id},
             )
             await _fail_batch(f"invalid delivery config: {exc}", DeliveryConfig())
+            return
+        # #221: the key is checked only now, after the rows exist. Returning
+        # before pre_record lost the batch silently (the outbox row was
+        # already claimed); settled here, the rows retry on the association's
+        # own backoff once the key is fixed. Start-up refuses a missing key
+        # (main.require_master_key), so this is the backstop.
+        master_key = load_key_or_skip(settings, JOB_DELIVER)
+        if master_key is None:
+            await _fail_batch("credential master key unavailable", config)
             return
         try:
             adapter = build_adapter(

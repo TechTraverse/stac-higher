@@ -86,7 +86,7 @@ The root [README](../README.md) lists the prerequisites for the whole repo (Pyth
 | Variable | Default | Description |
 |---|---|---|
 | `DATABASE_URL` | the local compose database (port 5433) outside production; **required** in production | PostgreSQL connection string for the app's `stac_higher` schema |
-| `CREDENTIALS_MASTER_KEY` | none; **required** | 32 random bytes in standard base64 (`openssl rand -base64 32`), shared with the pipeline; encrypts stored connection credentials |
+| `CREDENTIALS_MASTER_KEY` | none; **required** | 32 random bytes in standard base64 (`npm run setup` at the repo root writes a development one to `.env`; or `openssl rand -base64 32`), shared with the pipeline, which refuses to start without it; encrypts stored connection credentials |
 | `SAFE_FETCH_ALLOW_HOSTS` | none; set to `localhost,127.0.0.1` for local dev | Without it, creating a collection against the local catalog answers 403 |
 
 Copy `../.env.example` to `../.env` and fill in `CREDENTIALS_MASTER_KEY` (the root README's quick start shows how). The database is provided by the included docker-compose setup. The app runs schema migrations automatically on the first request. The full variable list and what breaks when one is wrong: [`docs/backend.md`](../docs/backend.md#app-environment) and [`docs/connections.md`](../docs/connections.md#the-master-key-credentials_master_key).

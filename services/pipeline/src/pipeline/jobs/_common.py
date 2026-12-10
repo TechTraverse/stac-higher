@@ -12,8 +12,12 @@ logger = logging.getLogger(__name__)
 
 def load_key_or_skip(settings: Settings, job_name: str) -> bytes | None:
     """Load the credential master key, or log and return ``None`` so the caller
-    skips this tick. A missing/malformed key must never crash the worker — only
-    the connection jobs need it, and they degrade to a no-op tick.
+    degrades instead of crashing the worker.
+
+    Since #221 the service refuses to start without a usable key
+    (``main.require_master_key``), so in a running worker this only returns
+    ``None`` in tests. A caller must never let ``None`` lose work silently:
+    ``deliver`` records its rows first and settles them as retryable failures.
     """
     try:
         return load_master_key({"CREDENTIALS_MASTER_KEY": settings.credentials_master_key})
