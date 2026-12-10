@@ -114,6 +114,31 @@ describe("poolConfigFromEnv timeouts", () => {
       poolConfigFromEnv({ DATABASE_STATEMENT_TIMEOUT_MS: "99999999999999999999" }),
     ).toThrow(/DATABASE_STATEMENT_TIMEOUT_MS is too large/);
   });
+
+  // #287: Node timers and Postgres timeout settings both stop at 2^31 - 1 ms.
+  it("accepts 2147483647 ms, the largest value Node and Postgres take", () => {
+    expect(
+      poolConfigFromEnv({
+        DATABASE_CONNECT_TIMEOUT_MS: "2147483647",
+        DATABASE_STATEMENT_TIMEOUT_MS: "2147483647",
+        DATABASE_IDLE_IN_TRANSACTION_TIMEOUT_MS: "2147483647",
+      }),
+    ).toMatchObject({
+      connectionTimeoutMillis: 2147483647,
+      statement_timeout: 2147483647,
+      idle_in_transaction_session_timeout: 2147483647,
+    });
+  });
+
+  it.each([
+    ["DATABASE_CONNECT_TIMEOUT_MS", "2147483648"],
+    ["DATABASE_STATEMENT_TIMEOUT_MS", "3000000000"],
+    ["DATABASE_IDLE_IN_TRANSACTION_TIMEOUT_MS", "9007199254740991"],
+  ])("refuses %s above 2147483647 ms (%s), naming the limit", (name, value) => {
+    expect(() => poolConfigFromEnv({ [name]: value })).toThrow(
+      new RegExp(`${name} is too large: "${value}".*2147483647`),
+    );
+  });
 });
 
 // #219: production never falls back to the local compose database.

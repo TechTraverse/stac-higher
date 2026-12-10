@@ -50,7 +50,14 @@ export const DEFAULT_CONNECT_TIMEOUT_MS = 10_000;
 export const DEFAULT_STATEMENT_TIMEOUT_MS = 30_000;
 export const DEFAULT_IDLE_IN_TRANSACTION_TIMEOUT_MS = 60_000;
 
-/** A whole number of milliseconds from `env[name]`; unset or blank → `fallback`. */
+/** The largest timeout Node and Postgres both take: 2^31 - 1 ms (about 24.8
+ * days). Node replaces a larger setTimeout delay with 1 ms (pg-pool's connect
+ * timeout would fire at once) and Postgres rejects a larger statement or idle
+ * timeout when the connection starts, so a larger value fails at startup (#287). */
+export const MAX_TIMEOUT_MS = 2_147_483_647;
+
+/** A whole number of milliseconds from `env[name]`, at most MAX_TIMEOUT_MS;
+ * unset or blank → `fallback`. */
 function millisFromEnv(
   env: Record<string, string | undefined>,
   name: string,
@@ -64,8 +71,11 @@ function millisFromEnv(
     );
   }
   const value = Number(raw);
-  if (!Number.isSafeInteger(value)) {
-    throw new Error(`${name} is too large: "${raw}"`);
+  if (value > MAX_TIMEOUT_MS) {
+    throw new Error(
+      `${name} is too large: "${raw}" (at most ${MAX_TIMEOUT_MS} ms, about 24.8 days; ` +
+        `0 for no app-set limit)`,
+    );
   }
   return value;
 }
@@ -132,14 +142,27 @@ function logConnectionError(err: unknown): void {
  *    covers CHECKED-OUT connections (`getClient()`): pg-pool removes its own
  *    listener on checkout, so a connection dropped between two queries of a
  *    transaction would otherwise emit with nobody listening.
+ * An idle connection's error reaches both, so the per-connection listener
+ * logs only while the connection is checked out, tracked from the pool's
+ * `acquire` and `release` events (#287). The pool listener logs the rest,
+ * including errors from a connection still being set up, before `connect`.
  * Logging is all either listener does: pg-pool discards the broken connection
  * itself, and a query in flight still rejects to its caller.
  */
 export function createPool(config: pg.PoolConfig): pg.Pool {
   const pool = new pg.Pool(config);
+  const checkedOut = new WeakSet<object>();
   pool.on("error", logConnectionError);
+  pool.on("acquire", (client) => {
+    checkedOut.add(client);
+  });
+  pool.on("release", (_err, client) => {
+    checkedOut.delete(client);
+  });
   pool.on("connect", (client) => {
-    client.on("error", logConnectionError);
+    client.on("error", (err) => {
+      if (checkedOut.has(client)) logConnectionError(err);
+    });
   });
   return pool;
 }

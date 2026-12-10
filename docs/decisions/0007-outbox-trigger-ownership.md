@@ -128,8 +128,10 @@ behind a long query and stall every catalog read and write. The step now:
   `item_events_capture_trg` exists;
 - otherwise creates it under `lock_timeout` 10 s (SHARE ROW EXCLUSIVE: blocks
   writes, not reads), inside a savepoint. A lock timeout rolls back to the
-  savepoint and warns; the run still commits, and a running app retries after
-  60 s instead of latching (residual risk: I-199).
+  savepoint and warns; the run still commits, and a running app retries
+  instead of latching (residual risk: I-199). Retries back off from about
+  60 s to at most 10 min with jitter, and a retry skips when another pod
+  holds the migration lock (#287).
 
 It now guarantees **existence, not definition**: a change to the trigger's
 definition must be a numbered migration that drops and re-creates it once.
