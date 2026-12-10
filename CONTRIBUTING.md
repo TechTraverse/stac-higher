@@ -54,7 +54,8 @@ Work is grouped into queues. Each is a milestone (progress, description), an
 `epic` issue (spec to read, settled decisions, slice order) and a label. Issue
 titles end with a slice code such as `(K-3)`: the letter is the queue, the
 number the slice's position in its spec. Specs, plans and `docs/FEATURES.md`
-cite those codes, which is why they stay.
+cite those codes, which is why they stay; [`docs/GLOSSARY.md`](docs/GLOSSARY.md)
+explains every prefix and where it is defined.
 
 | Queue | Code | What it is |
 |---|---|---|
@@ -63,6 +64,8 @@ cite those codes, which is why they stay.
 | Built-in extractors | X | Curated stactools packages as one-click extractors |
 | GOES GeoColor demo | G | The standing NODD → COG → deliver → tiles demo loop |
 | Container images | C | Bring-your-own process images + scanning |
+| Virtual cube | Z | A rolling, strictly virtual Icechunk cube per collection, served as tiles + an EDR cube API |
+| Deployment artifacts | R | Images, the `stac-higher` Helm chart, Terraform/OpenTofu modules and a release manifest for a private repo to deploy |
 | Ingest window | W | Date window, prefix expansion, retention cap |
 | Item lineage | D | `derived_from` links on process outputs |
 | Map page | V | Products as map layers on one time axis |

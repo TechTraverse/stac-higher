@@ -520,7 +520,7 @@ catalog browser read-only, so create/edit/delete against a third-party STAC API
 is gone (see I-89). Those writes bypassed the ADR 0008 BFF, the RBAC guard and
 the audit log, which is why they were a bug wearing a feature's clothes.
 Design brief: `docs/superpowers/specs/2026-08-31-ui-remodel-design.md`;
-per-slice log and carried follow-ups: `app/UI-TODO.md`.
+per-slice log and carried follow-ups: `docs/archive/UI-TODO.md`.
 
 | Area | Status | Entry points |
 |---|---|---|
