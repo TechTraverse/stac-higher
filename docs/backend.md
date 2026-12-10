@@ -162,7 +162,9 @@ requests are rows the pipeline drains (ADR 0004).
 
 | Route | Method(s) | Purpose |
 |---|---|---|
-| `/api/proxy` | ALL | CORS proxy (`X-Proxy-Target` + `X-Proxy-Endpoint` headers); requires login (401 + `X-Proxy-Login-Required: 1` when anonymous) |
+| `/api/proxy` | ALL | CORS proxy (`X-Proxy-Target` header). Requires login (401 + `X-Proxy-Login-Required: 1` when anonymous). The target must lie inside a registered catalog (`/api/proxy-catalogs`): same scheme, host and effective port, and a path equal to or below the catalog's at a segment boundary, compared on the parsed URL; the parsed href is what gets fetched. Otherwise 403 `{ error, code: "proxy_target_not_registered" }`. The one built-in exception is the STAC Index list `https://stacindex.org/api/catalogs`, GET only. `X-Proxy-Endpoint` is no longer read (#265) |
+| `/api/proxy-catalogs` | GET, POST | List (any signed-in caller) / register (operator+, audited as `proxy_catalog` create) the external catalogs the proxy may reach. Global list (migration 035). The URL is normalized (lowercase host, default port and trailing slash dropped) and refused when it is not http(s), carries credentials, a query or a fragment, or is a literal private/loopback address (400 `invalid_url`). Idempotent: 201 new, 200 already registered. The proxy reads the list through a 15 s in-process cache, dropped on every register/delete in that process |
+| `/api/proxy-catalogs/[id]` | DELETE | Remove a registered catalog (operator+, audited) |
 | `/api/extensions` | GET, POST | List / create extensions |
 | `/api/extensions/[id]` | GET, PUT, DELETE | Get / update / delete an extension |
 | `/api/extensions/[id]/schema` | GET | Serve extension as JSON Schema |
