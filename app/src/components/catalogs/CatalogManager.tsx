@@ -14,6 +14,7 @@ import {
   PROXY_NOT_REGISTERED_MESSAGE,
   PROXY_SIGN_IN_MESSAGE,
 } from "@/lib/stac-api/client";
+import { toastSignInRequired } from "@/components/auth/signInToast";
 import { browseCollectionsPath } from "@/lib/browse/paths";
 import { AppShell } from "@/components/layout/AppShell";
 import { CatalogForm } from "./CatalogForm";
@@ -77,7 +78,7 @@ function CatalogCard({
         toast.success(`Connected to ${catalog.name}`);
       } else if (catalog.proxy && isLoginRequired(res)) {
         setStatus("error");
-        toast.error(PROXY_SIGN_IN_MESSAGE);
+        toastSignInRequired(PROXY_SIGN_IN_MESSAGE);
       } else if (catalog.proxy && (await isProxyNotRegistered(res))) {
         setStatus("error");
         toast.error(PROXY_NOT_REGISTERED_MESSAGE);
