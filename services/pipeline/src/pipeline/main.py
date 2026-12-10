@@ -20,6 +20,7 @@ from typing import Any
 import uvicorn
 
 from pipeline.config import Settings, sizing_warnings
+from pipeline.connections.envelope import CredentialKeyError, load_master_key
 from pipeline.db.pool import close_pools
 from pipeline.flow.batcher import FLOW_BATCHER
 from pipeline.health import create_health_app
@@ -246,9 +247,43 @@ async def run(settings: Settings) -> None:
             )
 
 
+class StartupConfigError(Exception):
+    """The pipeline cannot run with this configuration; the message says why."""
+
+
+SETUP_HINT = (
+    "For local development, run `npm run setup` from the repository root: it "
+    "writes a development key to .env. In a deployment, supply the same key "
+    "the app uses (the chart reads it from the platform secret)."
+)
+
+
+def require_master_key(settings: Settings) -> bytes:
+    """The credentials master key, or :class:`StartupConfigError` (#221).
+
+    Jobs used to skip a tick when the key was missing or malformed, which the
+    queue counted as success: deliveries vanished with nothing recording a
+    failure. Settings never change at runtime, so refusing to start closes
+    that path everywhere. Validated exactly as the jobs load it.
+    """
+    try:
+        return load_master_key({"CREDENTIALS_MASTER_KEY": settings.credentials_master_key or ""})
+    except CredentialKeyError as exc:
+        raise StartupConfigError(
+            f"Refusing to start: {exc} Use 32 random bytes in standard base64 (base64url's "
+            f"'-' and '_' are rejected). {SETUP_HINT}"
+        ) from exc
+
+
 def main() -> None:
     settings = Settings.from_env()
     configure_logging(settings.log_level)
+    try:
+        require_master_key(settings)
+    except StartupConfigError as exc:
+        # Never the key itself: only the reason it is unusable.
+        logger.critical(str(exc), extra={"setting": "CREDENTIALS_MASTER_KEY"})
+        raise SystemExit(2) from None
     with contextlib.suppress(KeyboardInterrupt):
         asyncio.run(run(settings))
     logger.info("pipeline service stopped")

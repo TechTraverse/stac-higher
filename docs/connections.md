@@ -76,11 +76,24 @@ characters, ending in `=`). The app seals with it and the pipeline opens with
 it, so both must hold the same value. Every stored secret depends on it:
 connection credentials (an anonymous connection too, which stores a sealed
 `{}`) and the registry credentials of private container images. There is no
-fallback key; a missing or malformed key fails loudly.
+fallback key; a missing or malformed key fails loudly: the pipeline refuses
+to start without a usable one (#221).
 
 **Generate one per stack.** Never reuse another developer's key, and never
 commit it (`.env` is gitignored). The key plus a database dump reads every
 stored credential.
+
+For local development, `npm run setup` (repo root) does it for you: on the
+first run it creates `.env` from `.env.example` with a freshly generated key
+and says so; on a `.env` with a blank key it fills in just the key. It never
+overwrites a key that is already set (saved connections depend on it), and
+exits 1 with the reason when that key is one the pipeline would refuse, such
+as base64url. The key is generated on the host, not in a container, because
+the app and the pipeline must share it. A deployment supplies its own key
+(the chart reads it from the platform secret); never use a development key
+there.
+
+To generate one by hand:
 
 ```sh
 openssl rand -base64 32
@@ -94,7 +107,8 @@ validate=True)`) rejects `-`, `_` and missing padding. A base64url key
 therefore saves connections fine, and then every pipeline job that needs them
 fails.
 
-**Put it in the root `.env`**, from the committed template:
+**Put it in the root `.env`**: `npm run setup` does this, or by hand from the
+committed template:
 
 ```sh
 grep -v '^CREDENTIALS_MASTER_KEY=' .env.example > .env
@@ -129,7 +143,7 @@ python3 -c "import base64, os; print(len(base64.b64decode(os.environ['CREDENTIAL
 |---|---|
 | Creating or editing a connection fails with `CREDENTIALS_MASTER_KEY is not set` | The dev server's shell has no key. Restart it as above. |
 | `must be base64-encoded 32 bytes (got N bytes after decoding)` | Wrong length, for example `openssl rand -base64 24`, or a hex key. |
-| Connections save, but Test never reports reachable and ingest never polls. The pipeline logs say `is not set` or `is not valid base64`. | The pipeline has no key, or a base64url one. It still starts, because only the jobs that need credentials fail. |
+| The pipeline container exits at start-up; its log says `Refusing to start: CREDENTIALS_MASTER_KEY is not set` (or `is not valid base64`, or `must decode to 32 bytes`). | The pipeline has no key, a base64url one, or one of the wrong length. Run `npm run setup` (it names the problem with an existing key), then `docker compose up -d pipeline`. |
 | `Credential envelope failed authentication (wrong key or tampered data)` | The app and pipeline keys differ, or the key changed after the connections were saved. |
 
 **Keep it.** An envelope carries a version byte but no key ID, so there is no

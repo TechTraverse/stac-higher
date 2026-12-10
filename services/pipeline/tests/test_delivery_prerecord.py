@@ -149,6 +149,43 @@ async def test_records_the_failure_when_the_adapter_cannot_be_built(monkeypatch)
     assert row["next_attempt_at"] is not None
 
 
+async def test_a_missing_master_key_leaves_retryable_failed_rows(monkeypatch):
+    """#221: without the key the handler used to return before pre_record, so
+    the batch vanished: the outbox row was already claimed and nothing in
+    delivery_log could be re-driven. Now the rows exist and fail with a next
+    attempt, and nothing is built or sent."""
+    fake = FakeDeliveryRepo()
+    fake.targets["a1"] = _target()
+    queue = _wire(monkeypatch, fake)
+    monkeypatch.setattr(dispatch, "load_key_or_skip", lambda _s, _j: None)
+
+    def _never(*_a, **_k):
+        raise AssertionError("no adapter without a key")
+
+    monkeypatch.setattr(dispatch, "build_adapter", _never)
+
+    await queue.tasks[JOB_DELIVER](association_id="a1", items=_items("i1", "i2"))
+
+    assert {r["item_id"] for r in fake.rows.values()} == {"i1", "i2"}
+    for row in fake.rows.values():
+        assert row["status"] == "failed"
+        assert "credential master key unavailable" in row["error"]
+        assert row["next_attempt_at"] is not None
+
+
+async def test_a_missing_master_key_with_a_gone_target_leaves_nothing(monkeypatch):
+    """The gone-association no-op still wins over the key check: no phantom
+    rows for a target that no longer exists."""
+    fake = FakeDeliveryRepo()
+    fake.targets.clear()
+    queue = _wire(monkeypatch, fake)
+    monkeypatch.setattr(dispatch, "load_key_or_skip", lambda _s, _j: None)
+
+    await queue.tasks[JOB_DELIVER](association_id="a1", items=_items("i1"))
+
+    assert fake.rows == {}
+
+
 # --------------------------------------------------------------------------- #
 # 2. stall sweep
 # --------------------------------------------------------------------------- #
