@@ -70,3 +70,24 @@ describe("registerProxyCatalog", () => {
     expect(r).toEqual({ catalog: row, created: false });
   });
 });
+
+describe("deleteProxyCatalog (#309)", () => {
+  it("returns the removed row's URL and name for the audit row", async () => {
+    queryMock.mockResolvedValueOnce({
+      rows: [{ url: "https://a.com", name: "A" }],
+      rowCount: 1,
+    });
+    expect(await deleteProxyCatalog("id")).toEqual({ url: "https://a.com", name: "A" });
+    expect(queryMock.mock.calls[0][0]).toContain("RETURNING url, name");
+    expect(queryMock.mock.calls[0][1]).toEqual(["id"]);
+  });
+
+  it("returns null when the row was already gone, and still drops the cache", async () => {
+    queryMock.mockResolvedValueOnce({ rows: [{ url: "https://a.com" }] });
+    await registeredCatalogUrls(1);
+    queryMock.mockResolvedValueOnce({ rows: [], rowCount: 0 });
+    expect(await deleteProxyCatalog("gone")).toBeNull();
+    queryMock.mockResolvedValueOnce({ rows: [] });
+    expect(await registeredCatalogUrls(2)).toEqual([]);
+  });
+});
