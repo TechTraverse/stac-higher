@@ -744,3 +744,39 @@ def test_widening_a_window_and_its_timeout_together_is_accepted():
 def test_a_job_timeout_must_be_a_positive_whole_number(bad):
     with pytest.raises(ValueError, match="JOB_TIMEOUT_SECONDS must be a whole number"):
         Settings.from_env(env={"JOB_TIMEOUT_SECONDS": bad})
+
+def test_queue_retention_settings_defaults_and_env():
+    from pipeline.config import (
+        DEFAULT_QUEUE_DELETE_JOBS,
+        DEFAULT_QUEUE_FAILED_RETENTION_HOURS,
+        DEFAULT_QUEUE_RETENTION_HOURS,
+        Settings,
+    )
+
+    s = Settings.from_env({})
+    assert (s.queue_delete_jobs, s.queue_retention_hours, s.queue_failed_retention_hours) == (
+        DEFAULT_QUEUE_DELETE_JOBS,
+        DEFAULT_QUEUE_RETENTION_HOURS,
+        DEFAULT_QUEUE_FAILED_RETENTION_HOURS,
+    ) == ("successful", 24, 720)
+    s = Settings.from_env(
+        {
+            "QUEUE_DELETE_JOBS": "never",
+            "QUEUE_RETENTION_HOURS": "6",
+            "QUEUE_FAILED_RETENTION_HOURS": "0",
+        }
+    )
+    assert (s.queue_delete_jobs, s.queue_retention_hours, s.queue_failed_retention_hours) == (
+        "never",
+        6,
+        0,
+    )
+
+
+def test_queue_delete_jobs_rejects_an_unknown_condition():
+    import pytest
+
+    from pipeline.config import Settings
+
+    with pytest.raises(ValueError, match="QUEUE_DELETE_JOBS"):
+        Settings.from_env({"QUEUE_DELETE_JOBS": "sometimes"})
