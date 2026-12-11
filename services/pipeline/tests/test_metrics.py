@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -9,6 +11,7 @@ from pipeline import metrics
 from pipeline.health import create_health_app
 from pipeline.jobs.heartbeat import HeartbeatState
 from pipeline.queue.memory import InMemoryQueue
+from pipeline.queue.timeouts import JobTimedOut, with_timeout
 
 
 def counter_value(counter, **labels) -> float:
@@ -50,6 +53,27 @@ class TestInstrumentHandler:
         )
         assert (
             counter_value(metrics.JOB_RUNS, job="pipeline.test_err", outcome="ok")
+            == 0.0
+        )
+
+    async def test_counts_timeouts_apart_from_errors(self):
+        """#224: the timeout wrapper sits inside the metrics wrapper, so a
+        cancelled job shows as outcome=timeout, which #329 can alert on."""
+
+        async def handler() -> None:
+            await asyncio.Event().wait()
+
+        wrapped = metrics.instrument_handler(
+            with_timeout(handler, "pipeline.test_timeout", 0.05), "pipeline.test_timeout"
+        )
+        with pytest.raises(JobTimedOut):
+            await wrapped()
+        assert (
+            counter_value(metrics.JOB_RUNS, job="pipeline.test_timeout", outcome="timeout")
+            == 1.0
+        )
+        assert (
+            counter_value(metrics.JOB_RUNS, job="pipeline.test_timeout", outcome="error")
             == 0.0
         )
 
