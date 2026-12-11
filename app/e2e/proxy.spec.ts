@@ -62,13 +62,16 @@ test.describe("Proxy feature", () => {
 });
 
 test.describe("Server proxy catalogs (#309)", () => {
-  const PREFIX = "https://e2e-proxy-309.example.org";
-  const URL_309 = `${PREFIX}/stac`;
+  const HOST_309 = "e2e-proxy-309.example.org";
+  const URL_309 = `https://${HOST_309}/stac`;
 
   async function cleanup(request: APIRequestContext) {
     const { catalogs } = await (await request.get("/api/proxy-catalogs")).json();
     for (const c of catalogs as { id: string; url: string }[]) {
-      if (c.url.startsWith(PREFIX)) await request.delete(`/api/proxy-catalogs/${c.id}`);
+      // Exact host match: a prefix test would also match e2e-proxy-309.example.org.<anything>.
+      if (new URL(c.url).hostname === HOST_309) {
+        await request.delete(`/api/proxy-catalogs/${c.id}`);
+      }
     }
   }
   test.beforeEach(async ({ request }) => cleanup(request));
