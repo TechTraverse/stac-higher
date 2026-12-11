@@ -17,7 +17,9 @@ import {
 import { toastSignInRequired } from "@/components/auth/signInToast";
 import { browseCollectionsPath } from "@/lib/browse/paths";
 import { AppShell } from "@/components/layout/AppShell";
+import { useAuthMe } from "@/lib/query/auth";
 import { CatalogForm } from "./CatalogForm";
+import { ProxyCatalogsCard } from "./ProxyCatalogsCard";
 import { StacIndexImportDialog } from "./StacIndexImportDialog";
 import { registerCatalogsForProxy } from "./proxyRegistration";
 import { Button } from "@stac-higher/shared";
@@ -153,6 +155,10 @@ function CatalogCard({
 function CatalogManagerInner() {
   const catalogs = useStore($catalogs);
   const queryClient = useQueryClient();
+  const { data: me } = useAuthMe();
+  const identity = me?.authenticated ? me.identity : null;
+  const canAct =
+    identity?.roles.some((r) => r === "operator" || r === "admin") ?? false;
   const [formOpen, setFormOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
   const [editing, setEditing] = useState<StacCatalog | undefined>();
@@ -239,6 +245,12 @@ function CatalogManagerInner() {
                 onDelete={() => setDeleteTarget(cat)}
               />
             ))}
+          </div>
+        )}
+
+        {identity && (
+          <div className="mt-8">
+            <ProxyCatalogsCard canAct={canAct} />
           </div>
         )}
 
