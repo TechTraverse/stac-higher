@@ -38,6 +38,19 @@ Saving **Edit product** re-reads the stored collection and three-way merges the 
 Search does not retry a 400/422, or a 500 that carries the catalog's own error `code`, when the search had a filter (#312). A 400/422 reads "The filter is invalid: <description>."; a 500 reads "The catalog could not run this filter: <description>.", because that 500 is how stac-fastapi-pgstac answers a filter that parses but cannot run (`id LIKE`), but it can equally be a statement timeout or a dropped database connection, and the wording must not claim the filter is invalid then. Such a 500 is not retried automatically, so a transient one costs the user a click: **Try Again** re-sends. The catalog's description, which is shown, names the real cause. Telling a filter fault from a transient one needs driver-specific exception names (`QueryCanceledError`, `ConnectionDoesNotExistError`, ...), which are brittle across catalogs. A 400 caused by another parameter (a hand-typed inverted bbox) also gets the filter wording, with the catalog's description naming the real field.
 - Tracked in: `app/src/lib/stac-api/search.ts` (`isFilterRejection`, `searchErrorMessage`); `app/src/lib/query/search.ts` (`searchRetry`).
 
+### I-205 · A test run's requester is forgotten when its request is pruned 🟡
+The runs list and `GET /api/processes/[id]/runs` name who requested a test
+run by reading the `process_checks` row the #55 drain links to the run
+(#256). The hourly history sweep deletes finished checks after
+`PROCESS_CHECKS_RETENTION_DAYS` (30), and from then on the run shows
+**Test run** with no requester. The audit log's `test` entry on the process
+keeps who and when, but not which run. Accepted: "who started this test
+run?" is asked about recent runs. If the requester must outlive the check,
+the drain can write a `process_runs.requested_by` column (needs a reserved
+migration number), and the read path then coalesces the column with the
+current lookup.
+- Tracked in: `app/src/lib/processes/storage.ts` (`requesterColumn`); `docs/processes.md` "Test runs".
+
 ---
 
 ## Test & infra gaps
@@ -922,6 +935,13 @@ longer read. Residual risk, accepted for now:
 - **Cache:** each app pod caches the list for 15 s and drops it on its own
   register/delete only, so a removed catalog stays reachable through another
   pod for up to 15 s.
+- **Removal (#309):** `/catalogs` lists the registered catalogs and offers
+  Remove to operators and admins. It is a hard delete; the audit row (`delete`
+  `proxy_catalog`) names the removed `url` and `name`, and so does the register
+  row. A browser that still has the catalog with the proxy on gets the
+  not-registered message, and saving a catalog with the proxy on registers it
+  again. Operators see the audit row only if they share a group with whoever
+  removed it; admins see all.
 - **Names:** registration refuses literal private/loopback hosts only; a name
   that resolves to private space is refused at fetch time by `safeFetch`.
 - **Existing browsers:** catalogs already saved with the proxy on in someone's

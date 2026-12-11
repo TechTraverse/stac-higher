@@ -10,9 +10,11 @@
 import { query } from "@/lib/db/connection";
 import { runMigrations } from "@/lib/db/migrate";
 import { iso } from "@/lib/associations/storage";
+import { REGISTRY_CACHE_TTL_MS } from "./constants";
 import type { ProxyCatalog } from "./types";
 
 export type { ProxyCatalog };
+export { REGISTRY_CACHE_TTL_MS };
 
 interface Row {
   id: string;
@@ -33,8 +35,6 @@ function toCatalog(row: Row): ProxyCatalog {
     created_at: iso(row.created_at) ?? "",
   };
 }
-
-export const REGISTRY_CACHE_TTL_MS = 15_000;
 
 let cache: { urls: string[]; expires: number } | null = null;
 
@@ -91,13 +91,16 @@ export async function registerProxyCatalog(input: {
   return { catalog: toCatalog(existing.rows[0]), created: false };
 }
 
-/** Returns false when the row was already gone. */
-export async function deleteProxyCatalog(id: string): Promise<boolean> {
+/** The removed row's URL and name (for the audit row), or null when it was
+ * already gone. Drops this process's registry cache either way. */
+export async function deleteProxyCatalog(
+  id: string,
+): Promise<{ url: string; name: string | null } | null> {
   await runMigrations();
-  const result = await query(
-    `DELETE FROM stac_higher.proxy_catalogs WHERE id = $1`,
+  const result = await query<{ url: string; name: string | null }>(
+    `DELETE FROM stac_higher.proxy_catalogs WHERE id = $1 RETURNING url, name`,
     [id],
   );
   invalidateRegistryCache();
-  return (result.rowCount ?? 0) > 0;
+  return result.rows[0] ?? null;
 }

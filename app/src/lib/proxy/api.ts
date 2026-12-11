@@ -47,3 +47,9 @@ export function registerProxyCatalog(input: {
     body: JSON.stringify(input),
   });
 }
+
+export async function deleteProxyCatalog(id: string): Promise<void> {
+  await proxyCatalogFetch<{ deleted: boolean }>(`/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+}

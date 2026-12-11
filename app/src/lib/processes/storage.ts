@@ -728,6 +728,33 @@ const RUN_COLUMNS = `
   cancel_requested_at
 `;
 
+/**
+ * #256: who asked for a TEST run, as the select-list expression
+ * `… AS requested_by` for the `process_runs` row named `run`.
+ *
+ * The #55 drain links a `process_checks` row to the run it started
+ * (`run_id`); a triggered or cron run has no such row, so this is NULL for
+ * it. It is also NULL once the finished check is pruned
+ * (PROCESS_CHECKS_RETENTION_DAYS, default 30): the run still reads as a test
+ * run through `is_test`, it just no longer says who asked
+ * (docs/processes.md "Test runs").
+ *
+ * A scalar subquery rather than a LEFT JOIN: `run_id` has no unique index,
+ * so a join could return a run twice. The drain only attaches a run it has
+ * just created (test runs never coalesce or fold), so the ORDER BY is a
+ * tiebreak that does not fire. `c.process_id = …` lets
+ * `process_checks_process_idx` serve the lookup; there is no index on
+ * `run_id`, and adding one would need a migration.
+ *
+ * Kept out of RUN_COLUMNS on purpose: cancelRun splits that list into bare
+ * column names.
+ */
+function requesterColumn(run: "r" | "upd" | "process_runs"): string {
+  return `(SELECT c.requested_by FROM stac_higher.process_checks c
+            WHERE c.process_id = ${run}.process_id AND c.run_id = ${run}.id
+            ORDER BY c.requested_at LIMIT 1) AS requested_by`;
+}
+
 interface RunRow {
   id: string;
   process_id: string;
@@ -747,6 +774,8 @@ interface RunRow {
   phase: string | null;
   phase_detail: string | null;
   cancel_requested_at: Date | string | null;
+  /** #256: present on every statement that appends `requesterColumn`. */
+  requested_by?: string | null;
 }
 
 // K-4: the run status vocabulary lives in a client-safe module (the run row
@@ -790,6 +819,10 @@ export interface ApiProcessRun {
   /** K-4: set once an operator asked to cancel; a `running` run with it set
    * is being stopped (the UI's *Cancelling…*). */
   cancel_requested_at: string | null;
+  /** #256: the subject id (`sub`) of whoever clicked *Run once*, for a test
+   * run whose request is still kept. Null for triggered and cron runs, and
+   * once the finished request is pruned (PROCESS_CHECKS_RETENTION_DAYS). */
+  requested_by: string | null;
 }
 
 export function toApiRun(row: RunRow): ApiProcessRun {
@@ -812,6 +845,7 @@ export function toApiRun(row: RunRow): ApiProcessRun {
     phase: (row.phase as ProcessRunPhase | null) ?? null,
     phase_detail: row.phase_detail ?? null,
     cancel_requested_at: iso(row.cancel_requested_at ?? null),
+    requested_by: row.requested_by ?? null,
   };
 }
 
@@ -821,9 +855,10 @@ export async function listRuns(
 ): Promise<ApiProcessRun[]> {
   await runMigrations();
   const result = await query<RunRow>(
-    `SELECT ${RUN_COLUMNS} FROM stac_higher.process_runs
-      WHERE process_id = $1
-      ORDER BY created_at DESC
+    `SELECT ${RUN_COLUMNS}, ${requesterColumn("r")}
+       FROM stac_higher.process_runs r
+      WHERE r.process_id = $1
+      ORDER BY r.created_at DESC
       LIMIT $2`,
     [processId, Math.min(Math.max(limit, 1), 200)],
   );
@@ -836,8 +871,9 @@ export async function getRun(
 ): Promise<ApiProcessRun | null> {
   await runMigrations();
   const result = await query<RunRow>(
-    `SELECT ${RUN_COLUMNS} FROM stac_higher.process_runs
-      WHERE id = $1 AND process_id = $2`,
+    `SELECT ${RUN_COLUMNS}, ${requesterColumn("r")}
+       FROM stac_higher.process_runs r
+      WHERE r.id = $1 AND r.process_id = $2`,
     [runId, processId],
   );
   return result.rows[0] ? toApiRun(result.rows[0]) : null;
@@ -902,7 +938,7 @@ export async function cancelRun(
          FROM target t WHERE r.id = t.id
        RETURNING r.*, t.prior_status
      )
-     SELECT ${columns}, upd.prior_status,
+     SELECT ${columns}, upd.prior_status, ${requesterColumn("upd")},
             pg_notify('${PROCESS_RUN_CANCEL_CHANNEL}', '')
        FROM upd`,
     [runId, processId],
@@ -950,7 +986,7 @@ export async function rerunRun(
               executor_backend = NULL, executor_handle = NULL, submitted_at = NULL,
               cancel_requested_at = NULL, credentials_expire_at = NULL
         WHERE id = $1 AND process_id = $2 AND status IN ('dead','cancelled')
-        RETURNING ${RUN_COLUMNS}`,
+        RETURNING ${RUN_COLUMNS}, ${requesterColumn("process_runs")}`,
       [runId, processId],
     );
     return result.rows[0] ? toApiRun(result.rows[0]) : null;
