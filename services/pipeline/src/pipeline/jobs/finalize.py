@@ -137,5 +137,16 @@ def register(queue: QueueBackend, settings: Settings) -> None:
                 },
             )
 
-    queue.register_task(finalize_job, name=JOB_FINALIZE, retry=FINALIZE_RETRY)
-    queue.register_periodic(finalize_sweep, name=JOB_SWEEP, cron=SWEEP_CRON)
+    queue.register_task(
+        finalize_job,
+        name=JOB_FINALIZE,
+        retry=FINALIZE_RETRY,
+        # Moves the item's bytes staging → canonical: a transfer (#224).
+        timeout_seconds=settings.transfer_job_timeout_seconds,
+    )
+    queue.register_periodic(
+        finalize_sweep,
+        name=JOB_SWEEP,
+        cron=SWEEP_CRON,
+        timeout_seconds=settings.job_timeout_seconds,
+    )

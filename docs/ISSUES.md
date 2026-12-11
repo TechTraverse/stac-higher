@@ -1437,6 +1437,13 @@ SHARE` (`flow_stats` is not a key column). The 140 deliveries those failed
 jobs carried were lost — that gap is #42.
 - Tracked in: GitHub #41 (fix), #42 (the loss).
 
+### I-202 · A timed-out transfer is retried by its stall sweep, up to 30 min later; threads run on after the timeout 🟡
+Every job now has a timeout (#224): one attempt is cancelled past it and fails with `JobTimedOut`. Two things a timeout does **not** do:
+- **For transfers, the queue's own retry is a no-op.** FETCH and `deliver` claim their ledger rows with a compare-and-set (`settled → fetching`, `mark_delivering`) and catch `Exception` per row. A cancellation is a `BaseException`, so it skips that handler and leaves the row `fetching` / `delivering`. The retried job then loses the compare-and-set and does nothing. The row comes back through its stall sweep (`INGEST_FETCH_STALL_SECONDS`, `DELIVERY_STALL_SECONDS`, `FINALIZE_STALE_SECONDS`: 30 min from the claim). The timeout's job is to free the slot and to be dead before that sweep, which start-up enforces (`check_job_timeouts`). Marking the row `failed` on cancellation would bring the retry down to the failed-retry cool-off, at the cost of awaiting a DB write inside a cancelled task. Not done.
+- **Work in a thread is not stopped.** `asyncio.to_thread` work (the S3 streamed upload in FETCH, GDAL reads in ITEMIZE) keeps running after its task is cancelled: the slot is freed, but the thread and its memory are held until the thread's own I/O timeouts end it (S3 `read_timeout`). `image_scan_drain` is exempt from the timeout for this reason (its scan waits in a thread, bounded by the image policy timeout; I-124).
+- Mitigated by: the stall sweeps, which already re-drive these rows; the start-up check that keeps every timeout 120 s below its sweep; `pipeline_job_runs_total{outcome="timeout"}`.
+- Tracked in: `services/pipeline/src/pipeline/queue/timeouts.py`; `config.py` (`check_job_timeouts`, `DEFAULT_*JOB_TIMEOUT_SECONDS`).
+
 ## Map page (V queue, 2026-09-07)
 
 ### I-115 · Layer opacity slider has no accessible name 🟡
