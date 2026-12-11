@@ -34,7 +34,7 @@ Saving **Edit product** re-reads the stored collection and three-way merges the 
 - Mitigated by: the next commit's publish, and the hourly maintenance republish (Z-6), which always rewrite the pipeline-owned keys of an enabled cube sink's collection.
 - Tracked in: `app/src/lib/stac-api/collectionEdit.ts` (`mergeCollectionEdit`); `CollectionForm.tsx` (`onSubmit`).
 
-### I-202 · A test run's requester is forgotten when its request is pruned 🟡
+### I-205 · A test run's requester is forgotten when its request is pruned 🟡
 The runs list and `GET /api/processes/[id]/runs` name who requested a test
 run by reading the `process_checks` row the #55 drain links to the run
 (#256). The hourly history sweep deletes finished checks after
