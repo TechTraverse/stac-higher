@@ -39,7 +39,7 @@ async def test_setup_is_idempotent_and_enqueue_works(queue):
     async def handler(**kw):
         pass
 
-    queue.register_task(handler, name="jobs.itest")
+    queue.register_task(handler, name="jobs.itest", timeout_seconds=None)
     result = await queue.enqueue("jobs.itest", {"n": 1})
     assert result.job_id is not None and result.job_id.isdigit()
     assert result.coalesced is False
@@ -61,7 +61,7 @@ async def test_queueing_lock_coalesces_and_lock_reaches_the_row(queue):
     async def handler(**kw):
         pass
 
-    queue.register_task(handler, name="jobs.locked")
+    queue.register_task(handler, name="jobs.locked", timeout_seconds=None)
     first = await queue.enqueue("jobs.locked", {"n": 1}, lock="cube:a", queueing_lock="cube:a")
     second = await queue.enqueue("jobs.locked", {"n": 2}, lock="cube:a", queueing_lock="cube:a")
     other = await queue.enqueue("jobs.locked", {"n": 3}, lock="cube:b", queueing_lock="cube:b")
@@ -90,7 +90,7 @@ async def test_retry_stalled_against_real_procrastinate(queue):
     async def handler(**kw):
         pass
 
-    queue.register_task(handler, name="jobs.locked")
+    queue.register_task(handler, name="jobs.locked", timeout_seconds=None)
     lone = await queue.enqueue("jobs.locked", {"n": 1}, lock="cube:a", queueing_lock="cube:a")
     covered = await queue.enqueue("jobs.locked", {"n": 2}, lock="cube:b", queueing_lock="cube:b")
     live = await queue.enqueue("jobs.locked", {"n": 3}, lock="cube:c", queueing_lock="cube:c")
@@ -127,3 +127,49 @@ async def test_retry_stalled_against_real_procrastinate(queue):
         )
         statuses = {ids[row[0]]: row[1] for row in await cur.fetchall()}
     assert statuses == {"lone": "todo", "covered": "failed", "live": "doing", "waiting": "todo"}
+
+
+async def test_a_handler_that_never_returns_is_cancelled_and_retried(queue):
+    """#224 against real Procrastinate: the timeout fails the attempt, the
+    task's RetrySpec retries it, and the job ends `failed` — not `doing`
+    forever with its worker still beating (which retry_stalled never sees)."""
+    import asyncio
+
+    import psycopg
+
+    from pipeline.queue.interface import RetrySpec
+
+    await queue.setup()
+    attempts = 0
+
+    async def hang(**kw):
+        nonlocal attempts
+        attempts += 1
+        await asyncio.Event().wait()
+
+    queue.register_task(
+        hang, name="jobs.hang", timeout_seconds=1, retry=RetrySpec(max_attempts=2)
+    )
+    job = await queue.enqueue("jobs.hang", {"n": 1})
+    # wait=False: work until the queue is empty, then return. The retry is
+    # scheduled immediately (wait_seconds=0), so both attempts run here.
+    await asyncio.wait_for(
+        queue.app.run_worker_async(
+            concurrency=1, wait=False, install_signal_handlers=False
+        ),
+        timeout=30,
+    )
+    await queue.aclose()
+
+    # Cancelled, then retried. Not `== 2`: Procrastinate's max_attempts counts
+    # RETRIES, so a RetrySpec runs one attempt more than its documented total
+    # (a pre-existing mapping bug, out of scope here) — this test asserts only
+    # what #224 needs, and holds whichever way that is fixed.
+    assert attempts >= 2
+    async with await psycopg.AsyncConnection.connect(DATABASE_URL) as conn:
+        cur = await conn.execute(
+            f'SELECT status FROM "{SCHEMA}".procrastinate_jobs WHERE id = %s',
+            (int(job.job_id),),
+        )
+        (status,) = await cur.fetchone()
+    assert status == "failed"

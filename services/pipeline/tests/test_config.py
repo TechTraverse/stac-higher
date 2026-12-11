@@ -5,9 +5,12 @@ import pytest
 from pipeline.config import (
     DEFAULT_DATABASE_URL,
     DEFAULT_HEALTH_PORT,
+    DEFAULT_JOB_TIMEOUT_SECONDS,
     DEFAULT_PGSTAC_QUEUE_HISTORY_DAYS,
     DEFAULT_PGSTAC_QUEUE_STALE_SECONDS,
+    DEFAULT_PROCESS_JOB_TIMEOUT_SECONDS,
     DEFAULT_QUEUE_SCHEMA,
+    DEFAULT_TRANSFER_JOB_TIMEOUT_SECONDS,
     Settings,
 )
 
@@ -691,6 +694,56 @@ def test_gc_collect_and_backlog_settings_defaults_and_env():
     assert knobs == (500, 2, 30)
     assert (s.gc_backlog_alert_marks, s.gc_backlog_alert_seconds) == (5, 60)
 
+
+# --- #224: job timeouts and the stall windows they must stay under ----------
+
+
+def test_job_timeout_defaults_sit_below_every_stall_window():
+    settings = Settings.from_env(env={})
+    assert settings.job_timeout_seconds == DEFAULT_JOB_TIMEOUT_SECONDS
+    assert settings.transfer_job_timeout_seconds == DEFAULT_TRANSFER_JOB_TIMEOUT_SECONDS
+    assert settings.process_job_timeout_seconds == DEFAULT_PROCESS_JOB_TIMEOUT_SECONDS
+
+
+@pytest.mark.parametrize(
+    ("timeout_var", "timeout", "stall_var"),
+    [
+        ("JOB_TIMEOUT_SECONDS", "800", "WEBHOOK_STALL_SECONDS"),
+        ("TRANSFER_JOB_TIMEOUT_SECONDS", "1700", "INGEST_FETCH_STALL_SECONDS"),
+        ("PROCESS_JOB_TIMEOUT_SECONDS", "3500", "PROCESS_RUN_STALL_SECONDS"),
+    ],
+)
+def test_a_timeout_too_close_to_its_stall_window_fails_startup(timeout_var, timeout, stall_var):
+    with pytest.raises(ValueError, match=rf"{timeout_var} \({timeout}\).*{stall_var}"):
+        Settings.from_env(env={timeout_var: timeout})
+
+
+@pytest.mark.parametrize(
+    "stall_var",
+    [
+        "INGEST_FETCH_STALL_SECONDS",
+        "INGEST_STORED_STALL_SECONDS",
+        "DELIVERY_STALL_SECONDS",
+        "FINALIZE_STALE_SECONDS",
+    ],
+)
+def test_narrowing_any_transfer_stall_window_below_the_timeout_fails_startup(stall_var):
+    """Every sweep that re-drives a transfer's rows is checked, not just one."""
+    with pytest.raises(ValueError, match=rf"TRANSFER_JOB_TIMEOUT_SECONDS.*{stall_var}"):
+        Settings.from_env(env={stall_var: "600"})
+
+
+def test_widening_a_window_and_its_timeout_together_is_accepted():
+    settings = Settings.from_env(
+        env={"PROCESS_RUN_STALL_SECONDS": "7200", "PROCESS_JOB_TIMEOUT_SECONDS": "7080"}
+    )
+    assert settings.process_job_timeout_seconds == 7080  # exactly the margin below
+
+
+@pytest.mark.parametrize("bad", ["0", "-5", "ten"])
+def test_a_job_timeout_must_be_a_positive_whole_number(bad):
+    with pytest.raises(ValueError, match="JOB_TIMEOUT_SECONDS must be a whole number"):
+        Settings.from_env(env={"JOB_TIMEOUT_SECONDS": bad})
 
 def test_queue_retention_settings_defaults_and_env():
     from pipeline.config import (

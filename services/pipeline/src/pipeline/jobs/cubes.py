@@ -296,9 +296,32 @@ def register(
         await run_cube_measure(cube_sink_id, deps)
 
     # Default queue: the append reads headers, not bytes (spec §6).
-    queue.register_task(cube_append, name=JOB_CUBE_APPEND, retry=CUBE_APPEND_RETRY)
-    queue.register_periodic(cube_kick, name=JOB_CUBE_KICK, cron=KICK_CRON)
+    queue.register_task(
+        cube_append,
+        name=JOB_CUBE_APPEND,
+        retry=CUBE_APPEND_RETRY,
+        timeout_seconds=settings.job_timeout_seconds,
+    )
+    queue.register_periodic(
+        cube_kick,
+        name=JOB_CUBE_KICK,
+        cron=KICK_CRON,
+        timeout_seconds=settings.job_timeout_seconds,
+    )
     # Maintenance lists and deletes small Icechunk objects: default queue too.
-    queue.register_task(cube_maintain_sink, name=JOB_CUBE_MAINTAIN_SINK)
-    queue.register_task(cube_measure_sink, name=JOB_CUBE_MEASURE_SINK)
-    queue.register_periodic(cube_maintain, name=JOB_CUBE_MAINTAIN, cron=MAINTAIN_CRON)
+    queue.register_task(
+        cube_maintain_sink,
+        name=JOB_CUBE_MAINTAIN_SINK,
+        timeout_seconds=settings.job_timeout_seconds,
+    )
+    queue.register_task(
+        cube_measure_sink,
+        name=JOB_CUBE_MEASURE_SINK,
+        timeout_seconds=settings.job_timeout_seconds,
+    )
+    queue.register_periodic(
+        cube_maintain,
+        name=JOB_CUBE_MAINTAIN,
+        cron=MAINTAIN_CRON,
+        timeout_seconds=settings.job_timeout_seconds,
+    )

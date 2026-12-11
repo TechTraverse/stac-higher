@@ -34,7 +34,7 @@ def test_register_task_lands_in_procrastinate_registry(queue: ProcrastinateQueue
     async def handler(**kw):
         pass
 
-    queue.register_task(handler, name="jobs.example")
+    queue.register_task(handler, name="jobs.example", timeout_seconds=None)
     assert "jobs.example" in queue.app.tasks
 
 
@@ -45,7 +45,8 @@ def test_register_task_with_retry_maps_to_retry_strategy(queue: ProcrastinateQue
         pass
 
     queue.register_task(
-        handler, name="jobs.retrying", retry=RetrySpec(max_attempts=4, wait_seconds=60)
+        handler, name="jobs.retrying", retry=RetrySpec(max_attempts=4, wait_seconds=60),
+        timeout_seconds=None,
     )
     strategy = queue.app.tasks["jobs.retrying"].retry_strategy
     assert strategy is not None
@@ -59,7 +60,7 @@ def test_register_periodic_lands_in_registry_with_queueing_lock(
     async def tick(timestamp: int):
         pass
 
-    queue.register_periodic(tick, name="jobs.tick", cron="* * * * *")
+    queue.register_periodic(tick, name="jobs.tick", cron="* * * * *", timeout_seconds=None)
     task = queue.app.tasks["jobs.tick"]
     assert task.queueing_lock == "jobs.tick"
     # the periodic registry holds our task
@@ -86,8 +87,8 @@ def test_register_task_lands_on_the_named_queue(queue: ProcrastinateQueue):
     async def handler(**kw):
         pass
 
-    queue.register_task(handler, name="jobs.cheap")
-    queue.register_task(handler, name="jobs.heavy", queue=QUEUE_BYTES)
+    queue.register_task(handler, name="jobs.cheap", timeout_seconds=None)
+    queue.register_task(handler, name="jobs.heavy", queue=QUEUE_BYTES, timeout_seconds=None)
     assert queue.app.tasks["jobs.cheap"].queue == QUEUE_DEFAULT == "default"
     assert queue.app.tasks["jobs.heavy"].queue == QUEUE_BYTES == "bytes"
 
@@ -429,7 +430,7 @@ def _wire(queue: ProcrastinateQueue, monkeypatch, outcome):
     async def fake_open():
         pass
 
-    queue.register_task(handler, name="jobs.locked")
+    queue.register_task(handler, name="jobs.locked", timeout_seconds=None)
     task = queue.app.tasks["jobs.locked"]
     deferrer = _FakeDeferrer(outcome)
     configured: list[dict] = []

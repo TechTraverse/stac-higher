@@ -33,6 +33,7 @@ from pipeline.queue.interface import (
     QueueConnectionError,
     RetrySpec,
 )
+from pipeline.queue.timeouts import with_timeout
 
 logger = logging.getLogger(__name__)
 
@@ -88,6 +89,9 @@ class ProcrastinateQueue(QueueBackend):
         self.schema = schema
         self.delete_jobs = delete_jobs
         self._opened = False
+        #: #224: each registered job's timeout (None = exempt), for the
+        #: start-up guard test and for #329's health thresholds.
+        self.timeouts: dict[str, float | None] = {}
         self.app = procrastinate.App(
             connector=procrastinate.PsycopgConnector(
                 conninfo=database_url,
@@ -104,6 +108,7 @@ class ProcrastinateQueue(QueueBackend):
         func: JobHandler,
         *,
         name: str,
+        timeout_seconds: float | None,
         retry: RetrySpec | None = None,
         queue: str = QUEUE_DEFAULT,
     ) -> None:
@@ -116,13 +121,20 @@ class ProcrastinateQueue(QueueBackend):
             if retry is not None
             else False
         )
-        # M2-H: run/duration/outcome metrics for every task, centrally.
-        self.app.task(instrument_handler(func, name), name=name, retry=strategy, queue=queue)
+        # M2-H: run/duration/outcome metrics for every task, centrally. The
+        # timeout (#224) sits inside them, so a timeout is counted as one.
+        handler = instrument_handler(with_timeout(func, name, timeout_seconds), name)
+        self.timeouts[name] = timeout_seconds
+        self.app.task(handler, name=name, retry=strategy, queue=queue)
 
-    def register_periodic(self, func: JobHandler, *, name: str, cron: str) -> None:
+    def register_periodic(
+        self, func: JobHandler, *, name: str, cron: str, timeout_seconds: float | None
+    ) -> None:
         # queueing_lock: if a previous tick is still waiting, skip instead of
         # piling up (procrastinate's periodic deferrer handles the skip).
-        task = self.app.task(instrument_handler(func, name), name=name, queueing_lock=name)
+        handler = instrument_handler(with_timeout(func, name, timeout_seconds), name)
+        self.timeouts[name] = timeout_seconds
+        task = self.app.task(handler, name=name, queueing_lock=name)
         self.app.periodic(cron=cron)(task)
 
     async def _ensure_open(self) -> None:

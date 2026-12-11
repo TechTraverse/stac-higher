@@ -15,6 +15,11 @@ Contract notes:
   on the worker that executes it.
 - ``setup()`` is idempotent one-time infrastructure preparation (Procrastinate:
   create/apply its schema; SQS later: validate queue existence).
+- Every registration states ``timeout_seconds`` (#224): the handler is
+  cancelled past it and the job fails with ``JobTimedOut``, which the
+  backend's retry strategy handles like any other failure. ``None`` exempts a
+  handler and needs a reason at its call site; a sync handler cannot be
+  bounded and is refused (``queue/timeouts.py``).
 """
 
 from __future__ import annotations
@@ -88,11 +93,16 @@ class QueueBackend(abc.ABC):
         func: JobHandler,
         *,
         name: str,
+        timeout_seconds: float | None,
         retry: RetrySpec | None = None,
         queue: str = QUEUE_DEFAULT,
     ) -> None:
         """Register ``func`` as the handler for jobs named ``name``.
 
+        ``timeout_seconds`` bounds one attempt (#224); it must stay below the
+        stall window of any ledger sweep that re-drives the job's work, or the
+        sweep re-drives work that is still running (``config.py``,
+        ``check_job_timeouts``).
         ``retry`` opts the task into queue-level retries on handler
         exceptions; without it a failure is terminal after one attempt.
         ``queue`` names the worker pool the job runs in (M3-D): ``QUEUE_DEFAULT``
@@ -100,11 +110,15 @@ class QueueBackend(abc.ABC):
         """
 
     @abc.abstractmethod
-    def register_periodic(self, func: JobHandler, *, name: str, cron: str) -> None:
+    def register_periodic(
+        self, func: JobHandler, *, name: str, cron: str, timeout_seconds: float | None
+    ) -> None:
         """Register ``func`` to run on a cron schedule (5-field cron syntax).
 
         The handler receives ``timestamp: int`` — the unix time of the tick —
         which makes scheduled runs idempotent across worker restarts.
+        ``timeout_seconds`` bounds one tick, as for :meth:`register_task`; a
+        tick that times out simply runs again at the next one.
         """
 
     @abc.abstractmethod
