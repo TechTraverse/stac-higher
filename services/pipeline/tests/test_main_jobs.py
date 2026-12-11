@@ -330,3 +330,8 @@ async def test_health_gets_an_executor_probe(monkeypatch):
 
     await main_module.run(Settings.from_env(env={}))
     assert isinstance(captured["executor_status"], ExecutorProbe)
+
+
+def test_build_queue_passes_the_delete_policy_from_settings():
+    queue = build_queue(Settings.from_env(env={"QUEUE_DELETE_JOBS": "never"}))
+    assert queue.delete_jobs == "never"

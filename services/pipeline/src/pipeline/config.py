@@ -24,6 +24,12 @@ Env contract (documented in README.md):
   remainder. At least 1, and less than ``WORKER_CONCURRENCY``.
 - ``FLOW_STATS_FLUSH_SECONDS`` — how long ITEMIZE's per-item flow_stats deltas
   are summed in memory before one rollup write per association (default 2.0).
+- ``QUEUE_DELETE_JOBS`` — the workers' per-job deletion policy (M3-G): ``never`` |
+  ``successful`` (default) | ``always``.
+- ``QUEUE_RETENTION_HOURS`` — the hourly retention job prunes succeeded /
+  cancelled / aborted jobs older than this (M3-G, default 24).
+- ``QUEUE_FAILED_RETENTION_HOURS`` — failed jobs older than this are pruned
+  (default 720 = 30 days); ``0`` keeps failed jobs forever.
 - ``GDAL_CACHEMAX`` — GDAL block-cache ceiling in MB for EXTRACT's raster reads
   (M3-C, default 64). GDAL reads this variable natively; the pipeline also
   passes it into every ``rasterio.Env``.
@@ -366,6 +372,18 @@ DEFAULT_WORKER_BYTES_CONCURRENCY = 4
 #: ~2 ms behind the others — a serialization point, not a throughput ceiling.
 DEFAULT_FLOW_STATS_FLUSH_SECONDS = 2.0
 
+# --- Queue-table retention (M3-G, spec §3 / S-F) ---
+# Procrastinate keeps every finished job and its ~3 events forever unless told
+# otherwise: ~660 B/job, ~7 GB/day at the M3 budget, on the catalog's instance.
+# The worker deletes SUCCEEDED jobs as they finish; the hourly retention job
+# prunes stragglers and, after a long window, failed jobs (an operator's
+# debugging history — kept, but not forever).
+QUEUE_DELETE_JOB_CONDITIONS = ("never", "successful", "always")
+DEFAULT_QUEUE_DELETE_JOBS = "successful"
+DEFAULT_QUEUE_RETENTION_HOURS = 24
+#: 0 = never prune failed jobs.
+DEFAULT_QUEUE_FAILED_RETENTION_HOURS = 720
+
 
 def _parse_bool(raw: str | None, default: bool) -> bool:
     if raw is None:
@@ -605,6 +623,15 @@ def _parse_worker_concurrency(env: dict[str, str]) -> tuple[int, int]:
     return total, bytes_slots
 
 
+def _parse_queue_delete_jobs(raw: str) -> str:
+    value = raw.strip().lower()
+    if value not in QUEUE_DELETE_JOB_CONDITIONS:
+        raise ValueError(
+            f"QUEUE_DELETE_JOBS must be one of {QUEUE_DELETE_JOB_CONDITIONS}, got {raw!r}"
+        )
+    return value
+
+
 def _parse_flush_seconds(raw: str | None) -> float:
     value = float(raw) if raw is not None else DEFAULT_FLOW_STATS_FLUSH_SECONDS
     if value <= 0:
@@ -835,6 +862,11 @@ class Settings:
     worker_concurrency: int = DEFAULT_WORKER_CONCURRENCY
     worker_bytes_concurrency: int = DEFAULT_WORKER_BYTES_CONCURRENCY
     flow_stats_flush_seconds: float = DEFAULT_FLOW_STATS_FLUSH_SECONDS
+    #: Queue-table retention (M3-G) — see the DEFAULT_QUEUE_* constants.
+    queue_delete_jobs: str = DEFAULT_QUEUE_DELETE_JOBS
+    queue_retention_hours: int = DEFAULT_QUEUE_RETENTION_HOURS
+    #: 0 = never prune failed jobs.
+    queue_failed_retention_hours: int = DEFAULT_QUEUE_FAILED_RETENTION_HOURS
     #: Memory envelope (M3-C) — see the DEFAULT_GDAL_CACHEMAX_MB /
     #: DEFAULT_FETCH_* constants.
     gdal_cachemax_mb: int = DEFAULT_GDAL_CACHEMAX_MB
@@ -1039,6 +1071,17 @@ class Settings:
             worker_concurrency=worker_concurrency,
             worker_bytes_concurrency=worker_bytes_concurrency,
             flow_stats_flush_seconds=_parse_flush_seconds(env.get("FLOW_STATS_FLUSH_SECONDS")),
+            queue_delete_jobs=_parse_queue_delete_jobs(
+                env.get("QUEUE_DELETE_JOBS", DEFAULT_QUEUE_DELETE_JOBS)
+            ),
+            queue_retention_hours=int(
+                env.get("QUEUE_RETENTION_HOURS", str(DEFAULT_QUEUE_RETENTION_HOURS))
+            ),
+            queue_failed_retention_hours=int(
+                env.get(
+                    "QUEUE_FAILED_RETENTION_HOURS", str(DEFAULT_QUEUE_FAILED_RETENTION_HOURS)
+                )
+            ),
             gdal_cachemax_mb=int(env.get("GDAL_CACHEMAX", str(DEFAULT_GDAL_CACHEMAX_MB))),
             fetch_chunk_bytes=int(env.get("FETCH_CHUNK_BYTES", str(DEFAULT_FETCH_CHUNK_BYTES))),
             fetch_transfer_concurrency=int(

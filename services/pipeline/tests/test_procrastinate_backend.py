@@ -133,6 +133,47 @@ async def test_run_worker_starts_one_worker_per_queue(queue: ProcrastinateQueue,
 
     assert by_name["default"]["stalled_worker_timeout"] == STALLED_WORKER_SECONDS
     assert by_name["bytes"]["stalled_worker_timeout"] == STALLED_WORKER_SECONDS
+    # M3-G: both workers delete a succeeded job the moment it finishes.
+    assert by_name["default"]["delete_jobs"] == "successful"
+    assert by_name["bytes"]["delete_jobs"] == "successful"
+
+
+async def test_run_worker_passes_a_configured_delete_policy(monkeypatch):
+    queue = ProcrastinateQueue(DSN, schema="procrastinate_test", delete_jobs="never")
+    seen: list[dict] = []
+
+    async def fake_run_worker_async(**kwargs):
+        seen.append(kwargs)
+
+    async def fake_open():
+        pass
+
+    monkeypatch.setattr(queue.app, "run_worker_async", fake_run_worker_async)
+    monkeypatch.setattr(queue, "_ensure_open", fake_open)
+    await queue.run_worker(concurrency=12, bytes_concurrency=4)
+    assert {k["delete_jobs"] for k in seen} == {"never"}
+
+
+async def test_delete_old_jobs_passes_the_flags_to_the_manager(
+    queue: ProcrastinateQueue, monkeypatch
+):
+    calls: list[dict] = []
+
+    async def fake_delete_old_jobs(**kwargs):
+        calls.append(kwargs)
+
+    async def fake_open():
+        pass
+
+    monkeypatch.setattr(queue, "_ensure_open", fake_open)
+    monkeypatch.setattr(queue.app.job_manager, "delete_old_jobs", fake_delete_old_jobs)
+    await queue.delete_old_jobs(nb_hours=24, include_failed=False)
+    await queue.delete_old_jobs(nb_hours=720, include_failed=True)
+    flags = {"queue": None, "include_cancelled": True, "include_aborted": True}
+    assert calls == [
+        {"nb_hours": 24, "include_failed": False, **flags},
+        {"nb_hours": 720, "include_failed": True, **flags},
+    ]
 
 
 async def test_run_worker_stop_signal_cancels_both_workers(

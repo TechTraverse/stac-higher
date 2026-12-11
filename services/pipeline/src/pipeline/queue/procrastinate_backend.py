@@ -78,11 +78,15 @@ class ProcrastinateQueue(QueueBackend):
         # second pool); build_queue overrides max_size from the real settings.
         pool_min_size: int = 2,
         pool_max_size: int = DEFAULT_WORKER_CONCURRENCY + 4,
+        # M3-G: a ``procrastinate.jobs.DeleteJobCondition`` name — "never" |
+        # "successful" | "always". Failed jobs are kept by default.
+        delete_jobs: str = "successful",
     ) -> None:
         if not schema.isidentifier():
             raise ValueError(f"invalid schema name: {schema!r}")
         self.database_url = database_url
         self.schema = schema
+        self.delete_jobs = delete_jobs
         self._opened = False
         self.app = procrastinate.App(
             connector=procrastinate.PsycopgConnector(
@@ -164,6 +168,25 @@ class ProcrastinateQueue(QueueBackend):
         await self._ensure_open()
         job_ids = await self.app.tasks[job_name].batch_defer_async(*[dict(p) for p in payloads])
         return [str(job_id) for job_id in job_ids]
+
+    async def delete_old_jobs(self, *, nb_hours: int, include_failed: bool) -> None:
+        await self._ensure_open()
+        await self.app.job_manager.delete_old_jobs(
+            nb_hours=nb_hours,
+            queue=None,
+            include_failed=include_failed,
+            include_cancelled=True,
+            include_aborted=True,
+        )
+
+    async def count_jobs_by_status(self) -> dict[str, int]:
+        await self._ensure_open()
+        # schema is validated as an identifier in __init__, so the f-string is safe.
+        rows = await self.app.job_manager.connector.execute_query_all_async(
+            f"SELECT status::text AS status, count(*) AS n "  # type: ignore[arg-type]
+            f"FROM {self.schema}.procrastinate_jobs GROUP BY status"
+        )
+        return {str(r["status"]): int(r["n"]) for r in rows}
 
     async def retry_stalled(self, job_name: str) -> int:
         await self._ensure_open()
@@ -332,6 +355,7 @@ class ProcrastinateQueue(QueueBackend):
                     install_signal_handlers=False,
                     shutdown_graceful_timeout=SHUTDOWN_GRACEFUL_TIMEOUT_SECONDS,
                     stalled_worker_timeout=STALLED_WORKER_SECONDS,
+                    delete_jobs=self.delete_jobs,
                 )
             )
             bytes_task = asyncio.create_task(
@@ -342,6 +366,7 @@ class ProcrastinateQueue(QueueBackend):
                     install_signal_handlers=False,
                     shutdown_graceful_timeout=SHUTDOWN_GRACEFUL_TIMEOUT_SECONDS,
                     stalled_worker_timeout=STALLED_WORKER_SECONDS,
+                    delete_jobs=self.delete_jobs,
                 )
             )
 

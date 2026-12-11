@@ -166,6 +166,18 @@ class QueueBackend(abc.ABC):
         backend) may ignore both.
         """
 
+    async def delete_old_jobs(  # noqa: B027 — optional hook, default no-op
+        self, *, nb_hours: int, include_failed: bool
+    ) -> None:
+        """M3-G: prune finished jobs older than ``nb_hours`` — succeeded,
+        cancelled and aborted always; failed only when asked. A backend
+        without durable job rows has nothing to prune."""
+
+    async def count_jobs_by_status(self) -> dict[str, int]:
+        """M3-G: rows per job status, for the retention gauge. ``{}`` when the
+        backend keeps no rows."""
+        return {}
+
     @abc.abstractmethod
     async def check_connection(self) -> None:
         """Raise :class:`QueueConnectionError` if the backend is unreachable."""

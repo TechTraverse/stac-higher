@@ -690,3 +690,40 @@ def test_gc_collect_and_backlog_settings_defaults_and_env():
     knobs = (s.gc_collect_marks, s.gc_collect_list_concurrency, s.gc_collect_tick_budget_seconds)
     assert knobs == (500, 2, 30)
     assert (s.gc_backlog_alert_marks, s.gc_backlog_alert_seconds) == (5, 60)
+
+
+def test_queue_retention_settings_defaults_and_env():
+    from pipeline.config import (
+        DEFAULT_QUEUE_DELETE_JOBS,
+        DEFAULT_QUEUE_FAILED_RETENTION_HOURS,
+        DEFAULT_QUEUE_RETENTION_HOURS,
+        Settings,
+    )
+
+    s = Settings.from_env({})
+    assert (s.queue_delete_jobs, s.queue_retention_hours, s.queue_failed_retention_hours) == (
+        DEFAULT_QUEUE_DELETE_JOBS,
+        DEFAULT_QUEUE_RETENTION_HOURS,
+        DEFAULT_QUEUE_FAILED_RETENTION_HOURS,
+    ) == ("successful", 24, 720)
+    s = Settings.from_env(
+        {
+            "QUEUE_DELETE_JOBS": "never",
+            "QUEUE_RETENTION_HOURS": "6",
+            "QUEUE_FAILED_RETENTION_HOURS": "0",
+        }
+    )
+    assert (s.queue_delete_jobs, s.queue_retention_hours, s.queue_failed_retention_hours) == (
+        "never",
+        6,
+        0,
+    )
+
+
+def test_queue_delete_jobs_rejects_an_unknown_condition():
+    import pytest
+
+    from pipeline.config import Settings
+
+    with pytest.raises(ValueError, match="QUEUE_DELETE_JOBS"):
+        Settings.from_env({"QUEUE_DELETE_JOBS": "sometimes"})

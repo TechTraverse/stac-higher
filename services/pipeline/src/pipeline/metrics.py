@@ -60,6 +60,8 @@ __all__ = [
     "PGSTAC_QUEUE_DRAIN_FAILURES",
     "PGSTAC_QUEUE_OLDEST_SECONDS",
     "PGSTAC_QUEUE_QUERIES",
+    "QUEUE_JOBS_PRUNED",
+    "QUEUE_JOBS_ROWS",
     "REGISTRY",
     "WEBHOOK_DELIVERIES",
     "instrument_handler",
@@ -312,6 +314,20 @@ def instrument_handler(
         JOB_RUNS.labels(job=name, outcome="ok").inc()
 
     return wrapped
+
+# --- Queue-table retention (M3-G) ---
+QUEUE_JOBS_ROWS = Gauge(
+    "pipeline_queue_jobs_rows",
+    "Rows in procrastinate_jobs per status after the last retention tick (M3-G)",
+    ["status"],  # todo | doing | succeeded | failed | cancelled | aborted
+    registry=REGISTRY,
+)
+QUEUE_JOBS_PRUNED = Counter(
+    "pipeline_queue_jobs_pruned_total",
+    "procrastinate_jobs rows removed by the retention tick, per status (M3-G)",
+    ["status"],
+    registry=REGISTRY,
+)
 
 
 def render_metrics() -> bytes:
