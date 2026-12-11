@@ -292,4 +292,9 @@ def register(queue: QueueBackend, settings: Settings) -> None:
                 },
             )
 
-    queue.register_periodic(process_check_drain, name=JOB_CHECK_DRAIN, cron=CRON)
+    queue.register_periodic(
+        process_check_drain,
+        name=JOB_CHECK_DRAIN,
+        cron=CRON,
+        timeout_seconds=settings.job_timeout_seconds,
+    )
