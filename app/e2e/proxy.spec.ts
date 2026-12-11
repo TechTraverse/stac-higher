@@ -1,4 +1,4 @@
-import { test, expect } from "@playwright/test";
+import { test, expect, type APIRequestContext } from "@playwright/test";
 
 test.describe("Proxy feature", () => {
   test.beforeEach(async ({ page }) => {
@@ -58,5 +58,49 @@ test.describe("Proxy feature", () => {
     await expect(
       page.getByText(/Connected to Proxied Local/),
     ).toBeVisible({ timeout: 10000 });
+  });
+});
+
+test.describe("Server proxy catalogs (#309)", () => {
+  const PREFIX = "https://e2e-proxy-309.example.org";
+  const URL_309 = `${PREFIX}/stac`;
+
+  async function cleanup(request: APIRequestContext) {
+    const { catalogs } = await (await request.get("/api/proxy-catalogs")).json();
+    for (const c of catalogs as { id: string; url: string }[]) {
+      if (c.url.startsWith(PREFIX)) await request.delete(`/api/proxy-catalogs/${c.id}`);
+    }
+  }
+  test.beforeEach(async ({ request }) => cleanup(request));
+  test.afterEach(async ({ request }) => cleanup(request));
+
+  test("an operator removes a registered catalog and the proxy refuses it", async ({
+    page,
+    request,
+  }) => {
+    const created = await request.post("/api/proxy-catalogs", {
+      data: { url: URL_309, name: "E2E 309" },
+    });
+    expect(created.status()).toBe(201);
+    const { id } = await created.json();
+
+    const target = { "X-Proxy-Target": `${URL_309}/collections` };
+    const before = await request.get("/api/proxy", { headers: target });
+    // Registered: the gate lets it through (the host does not exist, so the
+    // fetch itself fails), i.e. anything but the not-registered refusal.
+    expect(await before.text()).not.toContain("proxy_target_not_registered");
+
+    await page.goto("/catalogs");
+    const row = page.getByTestId(`proxy-catalog-row-${id}`);
+    await expect(row).toContainText("E2E 309");
+    await row.getByRole("button", { name: `Remove ${URL_309} from the server proxy` }).click();
+    const dialog = page.getByRole("dialog");
+    await expect(dialog).toContainText("for everyone");
+    await dialog.getByRole("button", { name: "Remove" }).click();
+    await expect(row).toHaveCount(0);
+
+    const after = await request.get("/api/proxy", { headers: target });
+    expect(after.status()).toBe(403);
+    expect((await after.json()).code).toBe("proxy_target_not_registered");
   });
 });
