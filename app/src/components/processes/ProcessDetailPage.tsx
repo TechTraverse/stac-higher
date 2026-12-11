@@ -963,6 +963,7 @@ function RunRow({
   isExtractor,
   imageDigest,
   hardware,
+  viewerSub,
 }: {
   run: ProcessRun;
   processId: string;
@@ -973,6 +974,9 @@ function RunRow({
   /** The hardware summary of the run's revision (K-2), or null when the
    * revision is not on the page. */
   hardware: string | null;
+  /** #256: the viewer's subject id, so their own test runs say "you"; null
+   * until the auth context loads. */
+  viewerSub: string | null;
 }) {
   const rerunMutation = useRerunRun();
   const cancelling = run.status === "running" && run.cancel_requested_at !== null;
@@ -999,7 +1003,11 @@ function RunRow({
           >
             {run.status}
           </Badge>
-          {run.is_test && <Badge variant="outline">test</Badge>}
+          {run.is_test && (
+            <Badge variant="outline" data-testid="run-test">
+              Test run
+            </Badge>
+          )}
           {imageDigest && (
             <Badge variant="outline" className="tech" title={imageDigest}>
               {shortDigest(imageDigest)}
@@ -1047,6 +1055,25 @@ function RunRow({
             <>
               {" · "}
               <span data-testid="run-hardware">{hardware}</span>
+            </>
+          )}
+          {run.requested_by && (
+            // #256: who clicked *Run once*. The stored value is the IdP
+            // subject id (the same `sub` the audit log records); there is no
+            // directory to resolve it to a name, so the viewer's own runs say
+            // "you". Absent on triggered runs and once the request is pruned.
+            <>
+              {" · "}
+              <span data-testid="run-requester">
+                requested by{" "}
+                {run.requested_by === viewerSub ? (
+                  <span title={run.requested_by}>you</span>
+                ) : (
+                  <span className="tech break-all" title={run.requested_by}>
+                    {run.requested_by}
+                  </span>
+                )}
+              </span>
             </>
           )}
         </div>
@@ -1161,6 +1188,7 @@ export function RunsCard({
   canMutate,
   isExtractor,
   revisions,
+  viewerSub = null,
 }: {
   id: string;
   canMutate: boolean;
@@ -1168,6 +1196,8 @@ export function RunsCard({
   /** The process's revisions: each run pins one, and its image digest and
    * hardware show on the row. */
   revisions: ProcessRevision[] | undefined;
+  /** #256: the viewer's subject id (see RunRow). */
+  viewerSub?: string | null;
 }) {
   const { data: runs, isLoading } = useRuns(id);
   const { data: hardwareProfiles } = useHardwareProfiles();
@@ -1216,6 +1246,7 @@ export function RunsCard({
             isExtractor={isExtractor}
             imageDigest={digestByRevision.get(run.revision_id) ?? null}
             hardware={hardwareByRevision.get(run.revision_id) ?? null}
+            viewerSub={viewerSub}
           />
         ))}
       </CardContent>
@@ -1411,6 +1442,7 @@ function ProcessDetailContent({ id }: { id: string }) {
   const { data: process, isLoading, error, refetch } = useProcess(id);
   const { data: revisions } = useRevisions(id);
   const canMutate = useCanMutate(process?.group_id);
+  const { data: me } = useAuthMe();
 
   if (isLoading) return <LoadingState message="Loading process…" />;
   if (error) {
@@ -1513,6 +1545,7 @@ function ProcessDetailContent({ id }: { id: string }) {
         canMutate={canMutate}
         isExtractor={process.kind === "extractor"}
         revisions={revisions}
+        viewerSub={me?.identity?.sub ?? null}
       />
     </main>
   );
