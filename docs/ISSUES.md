@@ -912,6 +912,13 @@ longer read. Residual risk, accepted for now:
 - **Cache:** each app pod caches the list for 15 s and drops it on its own
   register/delete only, so a removed catalog stays reachable through another
   pod for up to 15 s.
+- **Removal (#309):** `/catalogs` lists the registered catalogs and offers
+  Remove to operators and admins. It is a hard delete; the audit row (`delete`
+  `proxy_catalog`) names the removed `url` and `name`, and so does the register
+  row. A browser that still has the catalog with the proxy on gets the
+  not-registered message, and saving a catalog with the proxy on registers it
+  again. Operators see the audit row only if they share a group with whoever
+  removed it; admins see all.
 - **Names:** registration refuses literal private/loopback hosts only; a name
   that resolves to private space is refused at fetch time by `safeFetch`.
 - **Existing browsers:** catalogs already saved with the proxy on in someone's
