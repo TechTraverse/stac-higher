@@ -4,10 +4,11 @@ import asyncio
 
 import pytest
 
-from pipeline.config import Settings
+from pipeline.config import JOB_TIMEOUT_MARGIN_SECONDS, Settings
 from pipeline.jobs.cubes import JOB_CUBE_APPEND, JOB_CUBE_KICK
-from pipeline.jobs.dispatch import JOB_DISPATCH_POLL
+from pipeline.jobs.dispatch import JOB_DELIVER, JOB_DISPATCH_POLL
 from pipeline.jobs.drain import JOB_NAME as DRAIN_JOB
+from pipeline.jobs.finalize import JOB_FINALIZE as PUSH_FINALIZE_JOB
 from pipeline.jobs.gc import COLLECT_JOB_NAME, RETENTION_JOB_NAME
 from pipeline.jobs.health_sweep import JOB_NAME as SWEEP_JOB
 from pipeline.jobs.heartbeat import JOB_NAME as HEARTBEAT_JOB
@@ -25,6 +26,7 @@ from pipeline.jobs.process import (
     JOB_RUN_TICK,
     JOB_SWEEP,
 )
+from pipeline.jobs.process import JOB_FINALIZE as PROCESS_FINALIZE_JOB
 from pipeline.jobs.process_checks import JOB_CHECK_DRAIN
 from pipeline.jobs.staging_cleanup import JOB_NAME as CLEANUP_JOB
 from pipeline.main import build_queue
@@ -56,6 +58,69 @@ def test_build_queue_registers_all_periodic_jobs():
     assert {JOB_CUBE_APPEND, JOB_CUBE_KICK} <= registered
     assert queue.app.tasks[JOB_CUBE_APPEND].queue == "default"
 
+
+
+# --- #224: every job states a timeout, and none outlives its stall sweep ----
+
+#: The only job allowed to run unbounded, with the reason at its call site
+#: (jobs/image_scans.py): it waits on a thread no cancellation can stop.
+EXEMPT_FROM_TIMEOUT = {IMAGE_SCAN_JOB}
+
+#: Jobs whose rows a ledger sweep re-drives, and the Settings attribute of that
+#: sweep's window. The job must be dead before the sweep can re-drive them.
+STALL_WINDOW_OF = {
+    JOB_FETCH: "ingest_fetch_stall_seconds",
+    JOB_ITEMIZE: "ingest_stored_stall_seconds",
+    JOB_DELIVER: "delivery_stall_seconds",
+    PUSH_FINALIZE_JOB: "finalize_stale_seconds",
+    PROCESS_FINALIZE_JOB: "finalize_stale_seconds",
+    JOB_RUN_TICK: "process_run_stall_seconds",
+    JOB_RUN_NOW: "process_run_stall_seconds",
+    WEBHOOK_JOB_NAME: "webhook_stall_seconds",
+}
+
+
+def _assert_timeouts_bounded(settings: Settings) -> dict[str, float | None]:
+    queue = build_queue(settings)
+    timeouts = queue.timeouts
+    # recorded for every task we registered (Procrastinate's own builtin tasks
+    # are not ours): nothing slipped past the wrapper
+    ours = {name for name in queue.app.tasks if "procrastinate.builtin_tasks" not in name}
+    assert set(timeouts) == ours
+    assert {name for name, t in timeouts.items() if t is None} == EXEMPT_FROM_TIMEOUT
+    for job, window in STALL_WINDOW_OF.items():
+        timeout = timeouts[job]
+        stall = getattr(settings, window)
+        assert timeout is not None
+        assert timeout <= stall - JOB_TIMEOUT_MARGIN_SECONDS, (job, timeout, window, stall)
+    return timeouts
+
+
+def test_every_job_has_a_timeout_below_its_stall_window():
+    settings = Settings.from_env(env={})
+    timeouts = _assert_timeouts_bounded(settings)
+    assert timeouts[JOB_FETCH] == settings.transfer_job_timeout_seconds
+    assert timeouts[JOB_RUN_TICK] == settings.process_job_timeout_seconds
+    assert timeouts[HEARTBEAT_JOB] == settings.job_timeout_seconds
+
+
+def test_registered_timeouts_follow_the_settings():
+    """A deployment that widens a window and its timeout together gets both:
+    the values reach registration, not just the start-up check."""
+    settings = Settings.from_env(
+        env={
+            "INGEST_FETCH_STALL_SECONDS": "7200",
+            "INGEST_STORED_STALL_SECONDS": "7200",
+            "DELIVERY_STALL_SECONDS": "7200",
+            "FINALIZE_STALE_SECONDS": "7200",
+            "TRANSFER_JOB_TIMEOUT_SECONDS": "6000",
+            "JOB_TIMEOUT_SECONDS": "300",
+        }
+    )
+    timeouts = _assert_timeouts_bounded(settings)
+    assert timeouts[JOB_DELIVER] == 6000
+    assert timeouts[PUSH_FINALIZE_JOB] == 6000
+    assert timeouts[JOB_POLL] == 300
 
 async def test_run_closes_both_pools_before_the_queue(monkeypatch):
     """M3-B: pools are process-wide, so `run()` owns their shutdown.

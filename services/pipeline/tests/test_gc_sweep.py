@@ -658,7 +658,7 @@ class TestJobsSurfaceFailure:
         found: dict = {}
 
         class Q:
-            def register_periodic(self, fn, *, name, cron):
+            def register_periodic(self, fn, *, name, cron, timeout_seconds):
                 found[name] = fn
 
         gc_job.register(Q(), Settings())
@@ -692,7 +692,7 @@ class TestCollectJob:
         found: dict = {}
 
         class Q:
-            def register_periodic(self, fn, *, name, cron):
+            def register_periodic(self, fn, *, name, cron, timeout_seconds):
                 found[name] = fn
 
         gc_job.register(Q(), Settings())

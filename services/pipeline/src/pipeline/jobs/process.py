@@ -520,13 +520,49 @@ def register(queue: QueueBackend, settings: Settings) -> None:
             max_age_seconds=reap_max_age_seconds(profiles),
         )
 
-    queue.register_task(process_trigger, name=JOB_TRIGGER, retry=TRIGGER_RETRY)
-    queue.register_task(process_finalize, name=JOB_FINALIZE, retry=TRIGGER_RETRY)
+    queue.register_task(
+        process_trigger,
+        name=JOB_TRIGGER,
+        retry=TRIGGER_RETRY,
+        timeout_seconds=settings.job_timeout_seconds,
+    )
+    queue.register_task(
+        process_finalize,
+        name=JOB_FINALIZE,
+        retry=TRIGGER_RETRY,
+        # Publishes the run's outputs staging → canonical: a transfer (#224).
+        timeout_seconds=settings.transfer_job_timeout_seconds,
+    )
     # Infrastructure faults (executor down) come back as ExecutorUnavailable
     # inside run_one, which requeues the ROW without spending an attempt; the
     # job-level retry here covers the narrower window before the claim.
-    queue.register_task(process_run_now, name=JOB_RUN_NOW, retry=RUN_NOW_RETRY)
-    queue.register_periodic(process_run_tick, name=JOB_RUN_TICK, cron=RUN_TICK_CRON)
-    queue.register_periodic(process_cron, name=JOB_CRON, cron=CRON_TICK_CRON)
-    queue.register_periodic(process_sweep, name=JOB_SWEEP, cron=SWEEP_CRON)
-    queue.register_periodic(process_reap, name=JOB_REAP, cron=REAP_CRON)
+    queue.register_task(
+        process_run_now,
+        name=JOB_RUN_NOW,
+        retry=RUN_NOW_RETRY,
+        timeout_seconds=settings.process_job_timeout_seconds,
+    )
+    queue.register_periodic(
+        process_run_tick,
+        name=JOB_RUN_TICK,
+        cron=RUN_TICK_CRON,
+        timeout_seconds=settings.process_job_timeout_seconds,
+    )
+    queue.register_periodic(
+        process_cron,
+        name=JOB_CRON,
+        cron=CRON_TICK_CRON,
+        timeout_seconds=settings.job_timeout_seconds,
+    )
+    queue.register_periodic(
+        process_sweep,
+        name=JOB_SWEEP,
+        cron=SWEEP_CRON,
+        timeout_seconds=settings.job_timeout_seconds,
+    )
+    queue.register_periodic(
+        process_reap,
+        name=JOB_REAP,
+        cron=REAP_CRON,
+        timeout_seconds=settings.job_timeout_seconds,
+    )

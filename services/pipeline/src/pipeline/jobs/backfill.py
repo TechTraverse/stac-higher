@@ -90,4 +90,9 @@ def register(queue: QueueBackend, settings: Settings) -> None:
                 extra={"finished": finished, "scheduled_timestamp": timestamp},
             )
 
-    queue.register_periodic(backfill_sweep, name=JOB_NAME, cron=CRON)
+    queue.register_periodic(
+        backfill_sweep,
+        name=JOB_NAME,
+        cron=CRON,
+        timeout_seconds=settings.job_timeout_seconds,
+    )

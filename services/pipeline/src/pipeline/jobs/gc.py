@@ -113,5 +113,15 @@ def register(queue: QueueBackend, settings: Settings) -> None:
         if result.errors:  # superseded marks are expected, not a failure
             raise RuntimeError(f"asset collect had {result.errors} error(s)")
 
-    queue.register_periodic(retention_gc, name=RETENTION_JOB_NAME, cron=CRON)
-    queue.register_periodic(asset_collect, name=COLLECT_JOB_NAME, cron=CRON)
+    queue.register_periodic(
+        retention_gc,
+        name=RETENTION_JOB_NAME,
+        cron=CRON,
+        timeout_seconds=settings.job_timeout_seconds,
+    )
+    queue.register_periodic(
+        asset_collect,
+        name=COLLECT_JOB_NAME,
+        cron=CRON,
+        timeout_seconds=settings.job_timeout_seconds,
+    )
