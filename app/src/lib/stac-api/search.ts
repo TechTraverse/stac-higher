@@ -1,3 +1,4 @@
+import { formatStacErrorDetail } from "@stac-higher/shared";
 import { stacFetch } from "./client";
 import { StacApiError } from "./types";
 import type {
@@ -12,6 +13,56 @@ export const MAX_SEARCH_URL_LENGTH = 6000;
 
 const isTextFilter = (params: StacSearchBody): boolean =>
   typeof params.filter === "string";
+
+/** Statuses a catalog answers when the request itself is wrong. */
+const REQUEST_REJECTED = new Set([400, 422]);
+
+/**
+ * True when a search that carried a filter failed because the catalog refused
+ * it: a 400/422, or a 500 the catalog explained with its own error body
+ * (`code`), which is how stac-fastapi-pgstac answers a filter that parses but
+ * cannot run (`id LIKE`). Asking again cannot change the answer (#312). A 500
+ * without a catalog code, 408/429, 502/503/504 and network failures are not
+ * this: they may be transient.
+ */
+export function isFilterRejection(
+  err: unknown,
+  params: StacSearchBody | null | undefined,
+): boolean {
+  if (!params?.filter) return false;
+  if (!(err instanceof StacApiError)) return false;
+  if (REQUEST_REJECTED.has(err.status)) return true;
+  return err.status === 500 && err.code !== undefined;
+}
+
+/**
+ * The search page's error line. A filter rejection reads as a sentence with
+ * the catalog's reason; any other error keeps the client's message (#232). A
+ * 400/422 says the filter is invalid. A catalog-explained 500 may also be a
+ * timeout or a dropped connection, so it only says the catalog could not run
+ * the filter.
+ */
+export function searchErrorMessage(
+  err: unknown,
+  params: StacSearchBody | null | undefined,
+  fallback = "Search failed",
+): string {
+  if (isFilterRejection(err, params)) {
+    const e = err as StacApiError;
+    const reason = formatStacErrorDetail(e.detail);
+    const invalid = REQUEST_REJECTED.has(e.status);
+    if (!reason) {
+      return invalid
+        ? `The filter is invalid: the catalog rejected it (HTTP ${e.status}) without giving a reason.`
+        : `The catalog could not run this filter (HTTP ${e.status}) and gave no reason.`;
+    }
+    const lead = invalid
+      ? "The filter is invalid:"
+      : "The catalog could not run this filter:";
+    return `${lead} ${/[.!?…]$/.test(reason) ? reason : `${reason}.`}`;
+  }
+  return err instanceof Error ? err.message : fallback;
+}
 
 /** The STAC API GET form of a search (comma lists, `+`/`-` sortby, text filter). */
 function searchQueryString(params: StacSearchBody): string {
