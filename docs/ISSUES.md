@@ -335,6 +335,12 @@ in the Playwright webServer env. I-8 amended (root check no longer OOMs but
 stays app-scoped-only).
 - Tracked in: `.github/workflows/security.yml` (npm-deps job).
 
+### I-204 · Three orjson advisories are ignored by `pip-audit` until 2026-12-31 🔴
+`orjson` has three advisories with **no fixed release** (unfixed upstream as of 3.13.0; every older version carries at least two): PYSEC-2026-4403 (`loads()` reuses a cached object key on a hash match, so a colliding key can land a value in the wrong field), PYSEC-2026-4405 (`loads()` on a released memoryview) and PYSEC-2026-4406 (heap overflow in `dumps()` when closing nested arrays). The pipeline does not import orjson itself; it arrives through `pypgstac`, whose loader serializes every item with `orjson.dumps` and registers `orjson.loads` as psycopg's JSON loader, so the catalog write path (`pipeline/stac/pgstac_writer.py`) runs caller-supplied item content, nested geometry arrays included, through it. Whether real items can trigger the overflow is not established. `.github/workflows/security.yml` ignores the three IDs in the pipeline audit until 2026-12-31; after that date the audit runs without the ignore and fails again unless the lock has moved to a fixed orjson.
+- Tracked in: GitHub #318.
+- Close by: bumping `services/pipeline/uv.lock` to a fixed orjson and deleting the ignore block.
+
+
 ---
 
 ## M2 — operable platform (Phase 6)
