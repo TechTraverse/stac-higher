@@ -353,6 +353,16 @@ stays app-scoped-only).
 - Tracked in: GitHub #318.
 - Close by: bumping `services/pipeline/uv.lock` to a fixed orjson and deleting the ignore block.
 
+### I-206 · setuptools stays below 81 for the `stactools` extra, so two advisories are dismissed 🟡
+The pipeline's `stactools` extra pins `setuptools<81` (`services/pipeline/pyproject.toml`), matching `services/process-runtime/Dockerfile.stactools`, because eight of the eleven stactools packages still import `pkg_resources`, which setuptools 81 removed. The fixes are in 83.0.0 (PYSEC-2026-3447 / GHSA-h35f-9h28-mq5c) and 84.1.0 (GHSA-xmj3-9gf7-h52w), so the lock stays on 80.10.2 and both Dependabot alerts are dismissed as tolerable risk. setuptools is present only for those packages' imports at run time; nothing in the pipeline or the process-runtime image builds or installs packages from untrusted sources with it.
+- Close by: raising the pin once the stactools packages stop importing `pkg_resources`, or dropping the ones that still do.
+
+### I-207 · css-what (via svgo) and glob/minimatch (via Storybook) stay on vulnerable versions 🟢
+Two transitive chains have no fixed release in range, so their Dependabot alerts are dismissed:
+- **css-what < 8.1.0** (GHSA-2xp8-p559-r942, GHSA-9j36-46c5-8qff: stack exhaustion on deeply nested selectors; GHSA-4x64-245j-54h4: raw CSS delimiters re-emitted when serializing) arrives through `astro` → `svgo` 4.1.0 → `css-select` 6, and svgo's latest release still requires css-what ^7. svgo runs only at build time, on the repo's own SVGs; no user input reaches it. An npm `overrides` entry was tried and dropped: npm ignores a new override on an existing lockfile in a workspaces project, and forcing css-select 7 under svgo is untested upstream.
+- **glob ≤ 14.0.5 and minimatch < 11.0.8** (GHSA-qxr8-q827-836c, GHSA-c6wh-w8c3-cv3g, GHSA-g3hv-75wg-m249, GHSA-c859-jr93-m5j4: brace-expansion and pattern-amplification DoS, an `ignore` bypass, and `escape()` mismatches) arrive only through `@storybook/react-vite` 10 → `@joshwooding/vite-plugin-react-docgen-typescript` 0.7.0. This is dev-only: it runs in the Storybook build over the repo's own sources. It never calls `minimatch.escape`, and its `globSync` `ignore` list is Storybook's relative exclude patterns, whereas the glob bypass needs an absolute ignore pattern and braces in the working-directory path.
+- Close by: an svgo release on css-what 8, and the Storybook 11 upgrade (which drops the docgen plugin).
+
 
 ---
 
