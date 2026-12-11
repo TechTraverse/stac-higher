@@ -34,6 +34,19 @@ Saving **Edit product** re-reads the stored collection and three-way merges the 
 - Mitigated by: the next commit's publish, and the hourly maintenance republish (Z-6), which always rewrite the pipeline-owned keys of an enabled cube sink's collection.
 - Tracked in: `app/src/lib/stac-api/collectionEdit.ts` (`mergeCollectionEdit`); `CollectionForm.tsx` (`onSubmit`).
 
+### I-205 · A test run's requester is forgotten when its request is pruned 🟡
+The runs list and `GET /api/processes/[id]/runs` name who requested a test
+run by reading the `process_checks` row the #55 drain links to the run
+(#256). The hourly history sweep deletes finished checks after
+`PROCESS_CHECKS_RETENTION_DAYS` (30), and from then on the run shows
+**Test run** with no requester. The audit log's `test` entry on the process
+keeps who and when, but not which run. Accepted: "who started this test
+run?" is asked about recent runs. If the requester must outlive the check,
+the drain can write a `process_runs.requested_by` column (needs a reserved
+migration number), and the read path then coalesces the column with the
+current lookup.
+- Tracked in: `app/src/lib/processes/storage.ts` (`requesterColumn`); `docs/processes.md` "Test runs".
+
 ---
 
 ## Test & infra gaps
