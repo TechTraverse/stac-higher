@@ -423,7 +423,7 @@ async def test_the_registered_drain_skips_the_start_quietly_when_the_executor_is
     monkeypatch.setattr(drain_module, "drain_checks_tick", fake_tick)
 
     class Queue:
-        def register_periodic(self, fn, *, name, cron):
+        def register_periodic(self, fn, *, name, cron, timeout_seconds):
             self.job = fn
 
     queue = Queue()

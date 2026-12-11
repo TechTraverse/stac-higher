@@ -375,6 +375,22 @@ def register(queue: QueueBackend, settings: Settings) -> None:
             extra={"rows": len(due), "scheduled_timestamp": timestamp},
         )
 
-    queue.register_periodic(dispatch_poll, name=JOB_DISPATCH_POLL, cron=CRON)
-    queue.register_periodic(retry_sweep, name=JOB_RETRY_SWEEP, cron=CRON)
-    queue.register_task(deliver, name=JOB_DELIVER, retry=DELIVER_RETRY, queue=QUEUE_BYTES)
+    queue.register_periodic(
+        dispatch_poll,
+        name=JOB_DISPATCH_POLL,
+        cron=CRON,
+        timeout_seconds=settings.job_timeout_seconds,
+    )
+    queue.register_periodic(
+        retry_sweep,
+        name=JOB_RETRY_SWEEP,
+        cron=CRON,
+        timeout_seconds=settings.job_timeout_seconds,
+    )
+    queue.register_task(
+        deliver,
+        name=JOB_DELIVER,
+        retry=DELIVER_RETRY,
+        queue=QUEUE_BYTES,
+        timeout_seconds=settings.transfer_job_timeout_seconds,
+    )
