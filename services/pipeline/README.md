@@ -106,6 +106,9 @@ backend lands in Phase 8 as a second implementation of the same ABC.
 | `WORKER_CONCURRENCY` | `12` | Jobs the worker process runs at once, both queues together (M3-D; spec §7 decision 2, S-C's 12–16 band at the conservative end). Size `DB_POOL_MAX` to at least this + 6; the process logs a WARNING at startup when it is not. |
 | `WORKER_BYTES_CONCURRENCY` | `4` | Of those slots, how many the `bytes` queue gets — `pipeline.ingest_fetch`, `pipeline.ingest_itemize`, `pipeline.deliver`, the jobs that hold object bytes or a GDAL block cache. Resident memory scales with THIS number (see "Concurrency (M3-D)"); the `default` queue runs everything else with the remainder (8). At least 1, less than `WORKER_CONCURRENCY`. |
 | `FLOW_STATS_FLUSH_SECONDS` | `2.0` | ITEMIZE's per-item `flow_stats` deltas are summed in memory and written once per association per interval; `last_activity_at` trails the item by at most this. Counts are exact; a crash loses at most one interval of telemetry, never a row. |
+| `QUEUE_DELETE_JOBS` | `successful` | The workers' per-job deletion policy (`never` \| `successful` \| `always`; M3-G). `successful` deletes a succeeded job and its events the moment it finishes; failed jobs are never deleted at finish. |
+| `QUEUE_RETENTION_HOURS` | `24` | The hourly `pipeline.queue_retention` tick prunes succeeded / cancelled / aborted stragglers older than this (M3-G). |
+| `QUEUE_FAILED_RETENTION_HOURS` | `720` | Failed jobs older than this (30 days) are pruned by the same tick; `0` keeps failed jobs forever (M3-G). |
 | `GDAL_CACHEMAX` | `64` | GDAL block-cache ceiling in MB for EXTRACT's `/vsis3` raster reads (M3-C) — an integer number of MB only; GDAL's own `25%`/`512MB` forms raise in `Settings.from_env`. GDAL's own variable; also passed into every `rasterio.Env`. Part of the "Memory envelope (M3-C)" section below. |
 | `FETCH_CHUNK_BYTES` | `8388608` | Multipart part size for streamed copy-mode FETCH uploads (M3-C) — a plain integer byte count, no unit suffix. Part of the "Memory envelope (M3-C)" section below. |
 | `FETCH_TRANSFER_CONCURRENCY` | `4` | Parts in flight per streamed FETCH upload (M3-C) — a plain integer count. Per-upload buffer = `FETCH_CHUNK_BYTES × FETCH_TRANSFER_CONCURRENCY`. Part of the "Memory envelope (M3-C)" section below. |
@@ -704,6 +707,23 @@ retried attempt logs at INFO (`job_error_retry`), not ERROR: read the Postgres
 log for `deadlock detected` and `procrastinate_events` for retries, not just
 the pipeline's error lines. The full run record is the "M3-D landed" comment
 on PR #22.
+
+## Queue-table retention (M3-G)
+
+Procrastinate keeps every finished job and its ~3 events unless told
+otherwise (S-F measured ~660 B/job — ~7 GB/day at the M3 budget, on the
+catalog's instance). Two settings bound it: `QUEUE_DELETE_JOBS`
+(`successful` — both workers delete a succeeded job the moment it finishes;
+`never` keeps everything, `always` keeps nothing) and the hourly
+`pipeline.queue_retention` tick (`:41`), which prunes succeeded / cancelled /
+aborted stragglers older than `QUEUE_RETENTION_HOURS` (24) and failed jobs
+older than `QUEUE_FAILED_RETENTION_HOURS` (720 = 30 days; `0` keeps failures
+forever). Failed jobs are the history an operator debugs from — the default
+keeps them for a month, never deletes them at finish. `GET :8083/metrics`
+exposes `pipeline_queue_jobs_rows{status}` after every tick and
+`pipeline_queue_jobs_pruned_total{status}`; at steady state `succeeded` stays
+near zero. M2-G's `history_retention` (ADR 0012) covers the application's
+tables only.
 
 ## Memory envelope (M3-C)
 
