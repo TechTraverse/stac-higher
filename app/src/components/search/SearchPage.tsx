@@ -8,6 +8,7 @@ import { useCollections } from "@/lib/query/collections";
 import { SignInAction } from "@/components/auth/SignInAction";
 import { loginHint } from "@/lib/stac-api/login-required";
 import { useStacSearch } from "@/lib/query/search";
+import { searchErrorMessage } from "@/lib/stac-api/search";
 import type { StacSearchBody } from "@/lib/stac-api/types";
 import { AppShell } from "@/components/layout/AppShell";
 import { CatalogSelector } from "@/components/catalogs/CatalogSelector";
@@ -278,11 +279,7 @@ function SearchInner() {
                 </div>
               ) : error && items.length === 0 ? (
                 <ErrorState
-                  message={
-                    error instanceof Error
-                      ? error.message
-                      : "Search failed"
-                  }
+                  message={searchErrorMessage(error, searchParams)}
                   hint={loginHint(error)}
                   action={<SignInAction error={error} />}
                   onRetry={() => refetch()}
@@ -312,7 +309,7 @@ function SearchInner() {
                   ))}
                   {error && (
                     <p role="alert" className="text-xs text-destructive">
-                      {error instanceof Error ? error.message : "Loading more results failed"}
+                      {searchErrorMessage(error, searchParams, "Loading more results failed")}
                     </p>
                   )}
                   {hasNextPage && (
