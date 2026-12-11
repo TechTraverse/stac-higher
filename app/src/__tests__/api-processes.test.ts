@@ -201,6 +201,7 @@ function run(overrides: Partial<ApiProcessRun> = {}): ApiProcessRun {
     phase: null,
     phase_detail: null,
     cancel_requested_at: null,
+    requested_by: null,
     ...overrides,
   };
 }
@@ -779,6 +780,31 @@ describe("the run ledger and the re-run verb (M5-C)", () => {
     const res = await call(runsRoute, member, { params: { runId: RUN_ID } });
     expect(res.status).toBe(200);
     expect(listRuns).toHaveBeenCalledWith(PROCESS_ID, 50);
+  });
+
+  it("returns who requested a test run, and null for a triggered run (#256)", async () => {
+    vi.mocked(listRuns).mockResolvedValue([
+      run({ is_test: true, requested_by: "kc-alice" }),
+      run({
+        id: "3a9f1c2e-0000-4000-8000-0000000000d2",
+        is_test: false,
+        requested_by: null,
+      }),
+    ]);
+    const res = await call(runsRoute, member, { params: { runId: RUN_ID } });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { runs: ApiProcessRun[] };
+    expect(body.runs.map((r) => [r.is_test, r.requested_by])).toEqual([
+      [true, "kc-alice"],
+      [false, null],
+    ]);
+  });
+
+  it("404s the ledger, requester included, for a process outside the caller's groups", async () => {
+    vi.mocked(getProcess).mockResolvedValue(process({ group_id: OTHER }));
+    const res = await call(runsRoute, member, { params: { runId: RUN_ID } });
+    expect(res.status).toBe(404);
+    expect(listRuns).not.toHaveBeenCalled();
   });
 
   it("403s a member re-running", async () => {
