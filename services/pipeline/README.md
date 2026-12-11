@@ -199,8 +199,10 @@ poll → DISCOVER → GROUP → FETCH → EXTRACT → ITEMIZE → post-ingest
   out of the window remains in the catalog under retention alone.
 - **GROUP** (`ingest/group.py`) — `grouping.rule: none` itemizes each settled
   file immediately as its own item; `shared_basename` waits for sibling files
-  sharing a basename, up to `timeout_seconds`, then applies `on_timeout`
-  (`ingest_partial` | `discard`).
+  sharing a basename, plus sidecars named `<sibling's full name>.idx|.aux.xml|.sha256|.md5`
+  (`SIDECAR_SUFFIXES`), up to `timeout_seconds`, then applies `on_timeout`
+  (`ingest_partial` | `discard`). Appended sidecars are listed after the
+  primary.
 - **FETCH** (`ingest/fetch.py`) — copy-mode only: buffered `adapter.get` →
   `platform.put_object` into canonical storage at
   `assets/{collection}/{item}/{filename}`, sha256 checksum recorded, ledger
