@@ -72,6 +72,9 @@ export const POST: APIRoute = async ({ request, locals }) => {
       name,
       createdBy: auth.identity.sub,
     });
+    // #309: name the URL in the audit row, as the removal row does. It never
+    // carries credentials (normalizeCatalogUrl refuses userinfo).
+    locals.auditDetail = { url: catalog.url, name: catalog.name };
     return jsonResponse(created ? 201 : 200, catalog);
   } catch (err) {
     const message = err instanceof Error ? err.message : "Unknown error";

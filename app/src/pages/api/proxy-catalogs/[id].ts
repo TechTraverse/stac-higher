@@ -1,6 +1,7 @@
 /**
  * /api/proxy-catalogs/[id] — remove a registered catalog (#265). operator|admin
- * (the guard role-checks and audits; checked here too). The proxy stops
+ * (the guard role-checks and audits, with the removed
+ * URL and name in the row's detail (#309); checked here too). The proxy stops
  * accepting that catalog at once in this process and within the registry
  * cache TTL on other pods.
  */
@@ -31,8 +32,12 @@ export const DELETE: APIRoute = async ({ params, locals }) => {
     return jsonResponse(404, { error: "Catalog not found" });
   }
   try {
-    const deleted = await deleteProxyCatalog(params.id);
-    if (!deleted) return jsonResponse(404, { error: "Catalog not found" });
+    const removed = await deleteProxyCatalog(params.id);
+    if (!removed) return jsonResponse(404, { error: "Catalog not found" });
+    // #309: the row is gone after this, so the audit row is the only record
+    // of which catalog was removed. The URL never carries credentials
+    // (normalizeCatalogUrl refuses userinfo).
+    locals.auditDetail = { url: removed.url, name: removed.name };
     return jsonResponse(200, { deleted: true });
   } catch (err) {
     const message = err instanceof Error ? err.message : "Unknown error";
