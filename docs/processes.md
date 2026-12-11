@@ -816,6 +816,17 @@ container a triggered run uses. What to expect:
   by a one-minute pipeline job (`pipeline.process_check_drain`), which turns
   it into an ordinary run flagged as a test. The run appears in the runs
   list like any other.
+- **The run says who asked for it.** In the runs list a test run carries a
+  **Test run** badge and "requested by …": *you* for your own, otherwise the
+  requester's identity-provider subject id (the same id the audit log
+  records; the platform has no directory to turn it into a name).
+  `GET /api/processes/[id]/runs` returns it as `requested_by`, which is
+  `null` for triggered and cron runs. It is read from the test request, so
+  once the finished request is pruned (`PROCESS_CHECKS_RETENTION_DAYS`,
+  30 days) the run still shows **Test run** but no longer says who asked.
+  The audit log keeps the `test` entry on the process (who and when, not
+  which run). A re-run of a test run still names whoever clicked
+  **Run once**, not who re-ran it; the re-run has its own audit entry.
 - **It never publishes.** Whatever your code writes to its staging prefix
   stays there and is never added to the catalog, emitted or delivered; the
   staged files age out with the rest of staging. The result's `output_items`
