@@ -307,11 +307,11 @@ function SearchInner() {
                       />
                     </div>
                   ))}
-                  {error && (
+                  {error ? (
                     <p role="alert" className="text-xs text-destructive">
                       {searchErrorMessage(error, searchParams, "Loading more results failed")}
                     </p>
-                  )}
+                  ) : null}
                   {hasNextPage && (
                     <Button
                       variant="outline"
