@@ -51,6 +51,17 @@ describe("formatStacErrorDetail", () => {
 });
 
 describe("StacApiError", () => {
+  it("keeps the catalog's error code when given one (#312)", () => {
+    const err = new StacApiError(
+      "STAC API error: 500 Internal Server Error",
+      500,
+      "bad",
+      "DatatypeMismatchError",
+    );
+    expect(err.code).toBe("DatatypeMismatchError");
+    expect(new StacApiError("boom", 0).code).toBeUndefined();
+  });
+
   it("appends the formatted detail to the message and keeps the raw detail", () => {
     const raw = [{ loc: ["body", "id"], msg: "already exists" }];
     const err = new StacApiError("STAC API error: 400 Bad Request", 400, raw);

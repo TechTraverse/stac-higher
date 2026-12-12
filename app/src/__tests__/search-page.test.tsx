@@ -56,6 +56,7 @@ vi.mock("@stac-higher/shared", async (orig) => ({
   ),
 }));
 
+import { StacApiError } from "@stac-higher/shared";
 import { SearchPageComponent } from "@/components/search/SearchPage";
 
 const feature = (id: string) => ({
@@ -157,5 +158,31 @@ describe("SearchPage", () => {
     expect(searchNextPage.mock.calls[0][2]).toBe("http://one.example");
     expect(screen.getByTestId("footprints").textContent).toBe("3");
     expect(screen.queryByRole("button", { name: "Load more" })).toBeNull();
+  });
+
+  it("shows a filter the catalog rejects as a sentence and sends it once (#312)", async () => {
+    searchItems.mockRejectedValue(
+      new StacApiError(
+        "STAC API error: 500 Internal Server Error",
+        500,
+        "argument of AND must be type boolean, not type text",
+        "DatatypeMismatchError",
+      ),
+    );
+    render(<SearchPageComponent />);
+    fireEvent.click(screen.getAllByRole("checkbox")[1]); // CQL2 "Enable" (bbox is first)
+    fireEvent.change(screen.getByPlaceholderText(/eo:cloud_cover/), {
+      target: { value: "id LIKE" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /^Search$/ }));
+    // The error panel only appears after the last attempt fails, so with a
+    // retry this either times out (1 s retry delay) or sees two calls.
+    expect(
+      await screen.findByText(
+        "The catalog could not run this filter: argument of AND must be type boolean, not type text.",
+      ),
+    ).toBeTruthy();
+    expect(searchItems).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText(/STAC API error/)).toBeNull();
   });
 });

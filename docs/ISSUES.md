@@ -34,6 +34,10 @@ Saving **Edit product** re-reads the stored collection and three-way merges the 
 - Mitigated by: the next commit's publish, and the hourly maintenance republish (Z-6), which always rewrite the pipeline-owned keys of an enabled cube sink's collection.
 - Tracked in: `app/src/lib/stac-api/collectionEdit.ts` (`mergeCollectionEdit`); `CollectionForm.tsx` (`onSubmit`).
 
+### I-203 · A catalog-explained 500 on a filtered search is treated as a filter fault 🟡
+Search does not retry a 400/422, or a 500 that carries the catalog's own error `code`, when the search had a filter (#312). A 400/422 reads "The filter is invalid: <description>."; a 500 reads "The catalog could not run this filter: <description>.", because that 500 is how stac-fastapi-pgstac answers a filter that parses but cannot run (`id LIKE`), but it can equally be a statement timeout or a dropped database connection, and the wording must not claim the filter is invalid then. Such a 500 is not retried automatically, so a transient one costs the user a click: **Try Again** re-sends. The catalog's description, which is shown, names the real cause. Telling a filter fault from a transient one needs driver-specific exception names (`QueryCanceledError`, `ConnectionDoesNotExistError`, ...), which are brittle across catalogs. A 400 caused by another parameter (a hand-typed inverted bbox) also gets the filter wording, with the catalog's description naming the real field.
+- Tracked in: `app/src/lib/stac-api/search.ts` (`isFilterRejection`, `searchErrorMessage`); `app/src/lib/query/search.ts` (`searchRetry`).
+
 ### I-205 · A test run's requester is forgotten when its request is pruned 🟡
 The runs list and `GET /api/processes/[id]/runs` name who requested a test
 run by reading the `process_checks` row the #55 drain links to the run
