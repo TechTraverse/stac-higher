@@ -24,6 +24,7 @@ from pipeline.queue.interface import (
     QueueError,
     RetrySpec,
 )
+from pipeline.queue.slots import SlotTracker
 from pipeline.queue.timeouts import with_timeout
 
 
@@ -61,6 +62,9 @@ class InMemoryQueue(QueueBackend):
     #: timeout by task or periodic name, None = exempt (#224; assertions)
     timeouts: dict[str, float | None] = field(default_factory=dict)
     jobs: list[Job] = field(default_factory=list)
+    #: #329: a tracker of its own, so tests never share slot state; a health
+    #: test calls ``slots.configure`` itself (nothing sizes pools in-memory)
+    slots: SlotTracker = field(default_factory=SlotTracker)
     _next_id: int = 1
 
     def register_task(
@@ -75,8 +79,9 @@ class InMemoryQueue(QueueBackend):
         if name in self.tasks or name in self.periodic:
             raise QueueError(f"task already registered: {name}")
         # The real timeout wrapper, so unit tests exercise cancellation (#224).
-        self.tasks[name] = with_timeout(func, name, timeout_seconds)
+        self.tasks[name] = self.slots.holding(with_timeout(func, name, timeout_seconds), queue)
         self.timeouts[name] = timeout_seconds
+        self.slots.note_timeout(queue, timeout_seconds)
         if retry is not None:
             self.retry_specs[name] = retry
         self.queues[name] = queue
@@ -86,10 +91,13 @@ class InMemoryQueue(QueueBackend):
     ) -> None:
         if name in self.tasks or name in self.periodic:
             raise QueueError(f"task already registered: {name}")
+        # Periodics run on the default queue, as in Procrastinate (#329).
         self.periodic[name] = PeriodicSpec(
-            func=with_timeout(func, name, timeout_seconds), cron=cron
+            func=self.slots.holding(with_timeout(func, name, timeout_seconds), QUEUE_DEFAULT),
+            cron=cron,
         )
         self.timeouts[name] = timeout_seconds
+        self.slots.note_timeout(QUEUE_DEFAULT, timeout_seconds)
 
     async def enqueue(
         self,

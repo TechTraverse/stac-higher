@@ -106,3 +106,36 @@ def test_a_non_positive_timeout_is_refused(bad):
 
     with pytest.raises(QueueError, match=r"must be > 0"):
         with_timeout(handler, "jobs.bad", bad)
+
+
+# --- #329: the in-memory backend tracks slots like the real one --------------
+
+
+async def test_the_memory_backend_holds_a_slot_while_a_handler_runs():
+    from pipeline.queue.interface import QUEUE_BYTES, QUEUE_DEFAULT
+
+    queue = InMemoryQueue()
+    seen: dict[str, dict[str, int]] = {}
+
+    def in_flight() -> dict[str, int]:
+        return {q: s.in_flight for q, s in queue.slots.saturated(0.0, grace_seconds=0).items()}
+
+    async def heavy() -> None:
+        seen["heavy"] = in_flight()
+
+    async def tick(timestamp: int) -> None:
+        seen["tick"] = in_flight()
+
+    queue.register_task(heavy, name="jobs.heavy", queue=QUEUE_BYTES, timeout_seconds=1500)
+    queue.register_periodic(tick, name="jobs.tick", cron="* * * * *", timeout_seconds=600)
+    await queue.enqueue("jobs.heavy")
+    await queue.run_pending()
+    await queue.run_periodic("jobs.tick", timestamp=1)
+    assert seen["heavy"] == {QUEUE_BYTES: 1, QUEUE_DEFAULT: 0}
+    assert seen["tick"] == {QUEUE_BYTES: 0, QUEUE_DEFAULT: 1}
+    report = queue.slots.saturated(0.0, grace_seconds=300)
+    assert (report[QUEUE_BYTES].window, report[QUEUE_DEFAULT].window) == (1800, 900)
+
+
+def test_each_memory_queue_has_its_own_tracker():
+    assert InMemoryQueue().slots is not InMemoryQueue().slots
