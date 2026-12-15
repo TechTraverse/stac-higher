@@ -69,6 +69,11 @@ import {
 } from "@/lib/processes/storage";
 import { migrationEntry } from "./helpers/migration-source";
 import {
+  DEAD_LETTER_PARTS,
+  DEAD_LETTER_REASONS,
+  DEAD_LETTER_RESOLUTIONS,
+} from "@/lib/dispatch/dead-letters";
+import {
   ALERT_COUNTED_INGEST_STATUSES,
   INGEST_FILE_MOVES,
   INGEST_FILE_STATUSES,
@@ -398,6 +403,13 @@ describe("alert kind enum (tests/contract-fixtures/alert-kinds.json)", () => {
     for (const kind of fixture.kinds) {
       expect(ALERT_KIND_LABEL[kind], `label for ${kind}`).toBeTruthy();
     }
+  });
+
+  it("dispatch_dead is a monitor-owned kind (#252)", () => {
+    // Observed from open dispatch_dead_letters rows, so it auto-resolves
+    // when a collection has none left.
+    expect(fixture.monitor_kinds).toContain("dispatch_dead");
+    expect(ALERT_KIND_LABEL.dispatch_dead).toBe("catalog changes given up on");
   });
 
   it("process_image_flagged is written by the image alerts module (C-4)", () => {
@@ -853,6 +865,33 @@ describe("ingest-file-status.json (#75)", () => {
   it("migration 034's CHECK lists exactly the fixture's statuses", () => {
     const list = fx.statuses.map((s) => `'${s}'`).join(", ");
     expect(migrationEntry("034_ingest_abandoned")).toContain(`CHECK (status IN (${list}))`);
+  });
+});
+
+describe("dispatch-dead-letters.json (#252)", () => {
+  const fx = JSON.parse(
+    readFileSync(
+      fileURLToPath(
+        new URL("../../../tests/contract-fixtures/dispatch-dead-letters.json", import.meta.url),
+      ),
+      "utf8",
+    ),
+  ) as { style: string; reasons: string[]; parts: string[]; resolutions: string[] };
+  const sql = migrationEntry("036_dispatch_dead_letters");
+  const quoted = (values: string[]) => values.map((v) => `'${v}'`).join(", ");
+
+  it("is a pinned enum", () => {
+    expect(fx.style).toBe("pinned-enum");
+  });
+  it("the app's vocabulary is the fixture's, in order", () => {
+    expect([...DEAD_LETTER_REASONS]).toEqual(fx.reasons);
+    expect([...DEAD_LETTER_PARTS]).toEqual(fx.parts);
+    expect([...DEAD_LETTER_RESOLUTIONS]).toEqual(fx.resolutions);
+  });
+  it("migration 036's CHECKs list exactly the fixture's values", () => {
+    expect(sql).toContain(`CHECK (reason IN (${quoted(fx.reasons)}))`);
+    expect(sql).toContain(`parts <@ ARRAY[${quoted(fx.parts)}]::text[]`);
+    expect(sql).toContain(`CHECK (resolution IN (${quoted(fx.resolutions)}))`);
   });
 });
 

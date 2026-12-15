@@ -17,6 +17,10 @@ describe.skipIf(!helmReady())("chart pipeline workload", () => {
   it("the pipeline is a single Recreate replica on the Kubernetes executor", () => {
     const docs = render();
     const d = dep(docs);
+    // One replica is also what the liveness probe assumes (#329): /livez
+    // fails on a stale in-process heartbeat, and with N replicas the tick
+    // runs on one of them, so the others would be restarted. Before lifting
+    // this pin, read the docstring of services/pipeline/src/pipeline/health.py.
     expect(d.spec.replicas).toBe(1);
     expect(d.spec.strategy).toEqual({ type: "Recreate" });
     expect(d.spec.template.spec.terminationGracePeriodSeconds).toBeGreaterThanOrEqual(30);
@@ -73,12 +77,19 @@ describe.skipIf(!helmReady())("chart pipeline workload", () => {
     expect(off.securityContext.allowPrivilegeEscalation).toBe(false);
   });
 
-  it("probes: ready on /health, alive on the port", () => {
+  it("probes: ready on /health, alive on /livez", () => {
     const c = container(render());
     expect(c.ports).toEqual([{ name: "http", containerPort: 8083, protocol: "TCP" }]);
     expect(c.readinessProbe.httpGet).toEqual({ path: "/health", port: "http" });
-    expect(c.livenessProbe.tcpSocket.port).toBe("http");
-    expect(c.livenessProbe.httpGet).toBeUndefined();
+    // #329: liveness is never /health, which is 503 during a database outage
+    // (a restart would not help); /livez fails only for stuck workers.
+    expect(c.livenessProbe).toEqual({
+      httpGet: { path: "/livez", port: "http" },
+      initialDelaySeconds: 30,
+      periodSeconds: 20,
+      timeoutSeconds: 5,
+      failureThreshold: 3,
+    });
     const svc = find(render(), "Service", "stac-higher-pipeline");
     expect(svc.spec.ports).toEqual([{ name: "http", port: 8083, targetPort: "http", protocol: "TCP" }]);
     expect(svc.spec.selector).toEqual(dep(render()).spec.selector.matchLabels);

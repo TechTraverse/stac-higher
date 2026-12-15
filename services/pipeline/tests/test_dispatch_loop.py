@@ -4,7 +4,7 @@ import pytest
 # rootdir-insertion import mode puts `tests/` itself on sys.path, so sibling
 # modules import bare (`_dispatch_fake`), matching the established pattern in
 # test_ingest_fetch.py — not as `tests._dispatch_fake`.
-from _dispatch_fake import FakeDispatchRepo
+from _dispatch_fake import GIVE_UP_ATTEMPTS, FakeDispatchRepo
 from pipeline.delivery.matcher import DeliverAssociation
 from pipeline.dispatcher.loop import (
     MAX_VISIBILITY_ATTEMPTS,
@@ -535,8 +535,8 @@ async def test_delete_gc_mark_failure_defers_not_drains():
 
 
 async def test_delete_gc_mark_failure_drains_at_attempt_cap():
-    """At the bounded-retry cap the delete event drains with a loud log —
-    the outbox must not wedge on a permanently failing mark."""
+    """Once the retry budget is spent the delete event drains with a loud log
+    and a stored row (#252) — the outbox must not wedge on a failing mark."""
 
     async def _always_fails(collection_id, item_id):
         raise RuntimeError("db down for good")
@@ -548,7 +548,7 @@ async def test_delete_gc_mark_failure_drains_at_attempt_cap():
                 collection_id="c",
                 item_id="gone",
                 op="delete",
-                dispatch_attempts=MAX_VISIBILITY_ATTEMPTS,
+                dispatch_attempts=GIVE_UP_ATTEMPTS,
             )
         ],
     )
@@ -560,6 +560,7 @@ async def test_delete_gc_mark_failure_drains_at_attempt_cap():
     assert result.claimed == 1
     assert repo.processed == [2]
     assert repo.released == []
+    assert [d.event_id for d in repo.open_dead_letters()] == [2]
 
 
 # --------------------------------------------------------------------------- #
@@ -655,7 +656,7 @@ async def test_temporary_error_drains_at_attempt_cap_and_logs_error(caplog):
                 collection_id="c",
                 item_id="flaky",
                 op="insert",
-                dispatch_attempts=MAX_VISIBILITY_ATTEMPTS,
+                dispatch_attempts=GIVE_UP_ATTEMPTS,
             )
         ],
     )
@@ -668,7 +669,8 @@ async def test_temporary_error_drains_at_attempt_cap_and_logs_error(caplog):
     rec = next(r for r in caplog.records if r.levelname == "ERROR")
     assert rec.event_id == 1 and rec.item_id == "flaky" and rec.collection_id == "c"
     assert "final handling" in rec.getMessage()
-    assert rec.dispatch_attempts == MAX_VISIBILITY_ATTEMPTS
+    assert rec.dispatch_attempts == GIVE_UP_ATTEMPTS
+    assert [d.reason for d in repo.open_dead_letters()] == ["retry_cap"]
 
 
 async def test_bad_data_event_drains_with_error_log_and_no_release(caplog):
@@ -710,7 +712,7 @@ async def test_every_failed_part_logs_its_own_traceback_at_final_handling(caplog
                 collection_id="c",
                 item_id="i1",
                 op="insert",
-                dispatch_attempts=MAX_VISIBILITY_ATTEMPTS,
+                dispatch_attempts=GIVE_UP_ATTEMPTS,
             )
         ],
         items={("c", "i1"): _item("i1")},
@@ -729,3 +731,4 @@ async def test_every_failed_part_logs_its_own_traceback_at_final_handling(caplog
     assert all(r.exc_info for r in recs)
     assert {str(r.exc_info[1]) for r in recs} == {"sources timeout", "assoc timeout"}
     assert all(r.dispatched_parts == [] for r in recs)
+    assert [d.parts for d in repo.open_dead_letters()] == [("deliveries", "process_runs")]

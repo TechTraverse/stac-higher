@@ -434,6 +434,9 @@ services:
       - GC_COLLECT_TICK_BUDGET_SECONDS=${GC_COLLECT_TICK_BUDGET_SECONDS:-240}
       - GC_BACKLOG_ALERT_MARKS=${GC_BACKLOG_ALERT_MARKS:-1000}
       - GC_BACKLOG_ALERT_SECONDS=${GC_BACKLOG_ALERT_SECONDS:-3600}
+      # #252: how long the dispatcher retries a failing catalog change before
+      # it stores it in dispatch_dead_letters (docs/monitoring.md).
+      - DISPATCH_GIVE_UP_SECONDS=${DISPATCH_GIVE_UP_SECONDS:-3600}
       # Z-6: hourly cube maintenance — snapshot retention (at least 300) and
       # the repository size that raises attention `repo_size` (docs/monitoring.md).
       - CUBE_SNAPSHOT_RETENTION_SECONDS=${CUBE_SNAPSHOT_RETENTION_SECONDS:-3600}

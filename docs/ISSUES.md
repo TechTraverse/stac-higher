@@ -51,6 +51,30 @@ migration number), and the read path then coalesces the column with the
 current lookup.
 - Tracked in: `app/src/lib/processes/storage.ts` (`requesterColumn`); `docs/processes.md` "Test runs".
 
+### I-208 · Given-up catalog changes have no UI panel, no retention, and can be many 🟡
+A catalog change the dispatcher gives up on is stored in
+`stac_higher.dispatch_dead_letters` and raises `dispatch_dead` (#252). Three
+limits were accepted with it:
+- **No panel.** The alert shows in the alerts card, but listing, replaying
+  and dismissing the rows is API-only
+  (`/api/collections/[id]/dispatch-dead-letters`, `.../replay`, `.../dismiss`).
+- **Resolved rows are kept forever.** Nothing prunes the table. In normal
+  operation it holds a handful of rows.
+- **A schema mismatch can store one row per insert.** While the cube tables
+  are unusable with a "lossy" SQLSTATE (42703, 42704, 42501: pipeline newer
+  than the database), the dispatcher cannot tell which collections have a
+  cube sink, so every insert event's cube part is stored (`schema_error`), on
+  every collection. At 30 items/s that is about 100 000 rows an hour until
+  the migration is applied. Replaying them is cheap (`{ "all": true }`, 100
+  per claim; a collection without a sink resolves with no work), but it is one
+  request per collection.
+- An insert or update whose item never became visible (I-38) still drains
+  with only a log line, by design: there is no item to dispatch.
+- Follow-up if wanted: a panel on the collection page (the
+  `IngestFailuresPanel` shape), and a leg in the hourly history sweep that
+  deletes rows resolved longer ago than `HISTORY_RETENTION_DAYS`.
+- Tracked in: `services/pipeline/src/pipeline/dispatcher/loop.py` (`give_up`, the store step); `app/src/lib/dispatch/dead-letters.ts`; `docs/monitoring.md` "Given-up catalog changes".
+
 ---
 
 ## Test & infra gaps

@@ -48,6 +48,8 @@ class FakeMonitorRepo(FlowMonitorRepo):
     #: M3-F: (collection_id, open marks past the age) and the ages queried.
     backlogged_marks: list[tuple[str, int]] = field(default_factory=list)
     backlog_queries: list[int] = field(default_factory=list)
+    #: #252: (collection_id, open dispatch_dead_letters rows).
+    open_dead_letters: list[tuple[str, int]] = field(default_factory=list)
     alerts: list[dict[str, Any]] = field(default_factory=list)
     #: "now" for the fake's lookback filter (tests pin time via monitor_tick's
     #: ``now=NOW`` — keep the two clocks identical).
@@ -66,6 +68,9 @@ class FakeMonitorRepo(FlowMonitorRepo):
     ) -> list[tuple[str, int]]:
         self.backlog_queries.append(older_than_seconds)
         return list(self.backlogged_marks)
+
+    async def count_open_dead_letters_by_collection(self) -> list[tuple[str, int]]:
+        return list(self.open_dead_letters)
 
     async def list_error_connections(self) -> list[ErrorConnection]:
         return list(self.error_connections)
@@ -223,6 +228,41 @@ async def test_asset_gc_backlog_auto_resolves_when_the_collector_catches_up():
     _, resolved = await _tick(repo)
     assert resolved == 1
     assert not [a for a in open_alerts(repo) if a["kind"] == "asset_gc_backlog"]
+
+
+# --------------------------------------------------------------------------- #
+# job_failure: dispatch_dead (#252)
+
+
+async def test_dispatch_dead_fires_per_collection_with_open_rows():
+    repo = FakeMonitorRepo(open_dead_letters=[("sentinel-2", 3), ("goes", 1)])
+    raised, _ = await _tick(repo)
+    assert raised == 2
+    alerts = sorted(
+        (a for a in open_alerts(repo) if a["kind"] == "dispatch_dead"),
+        key=lambda a: a["key"],
+    )
+    assert [a["key"] for a in alerts] == [
+        ("job_failure", "dispatch_dead", "", "", "goes"),
+        ("job_failure", "dispatch_dead", "", "", "sentinel-2"),
+    ]
+    assert alerts[0]["message"] == (
+        "1 catalog change the pipeline gave up on is waiting for replay or dismissal"
+    )
+    assert alerts[1]["message"].startswith("3 catalog changes the pipeline gave up on are")
+
+
+async def test_dispatch_dead_auto_resolves_when_every_row_is_replayed_or_dismissed():
+    repo = FakeMonitorRepo(open_dead_letters=[("sentinel-2", 2)])
+    await _tick(repo)
+    # One row left: the alert stays, re-observed, not re-raised.
+    repo.open_dead_letters = [("sentinel-2", 1)]
+    raised, resolved = await _tick(repo)
+    assert (raised, resolved) == (0, 0)
+    repo.open_dead_letters = []
+    _, resolved = await _tick(repo)
+    assert resolved == 1
+    assert not [a for a in open_alerts(repo) if a["kind"] == "dispatch_dead"]
 
 
 # --------------------------------------------------------------------------- #

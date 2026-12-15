@@ -46,6 +46,7 @@ over open rows (the `collection_id` anchor joined in Phase 7's migration 021).
 | `job_failure` | Dead deliveries, retry-cap ingest failures, latest-backfill-failed | per failure class |
 | `job_failure` (Phase 7) | Recent `rejected` `staged_uploads` rows for a collection (`PUSH_ALERT_LOOKBACK_SECONDS`, default 24 h; a resolved-at floor keeps a manual resolve stuck until a NEW rejection) — collection-anchored; group via `collection_settings.group_id` (unowned → admin-only) | `push_rejected` |
 | `job_failure` (M3-F) | Open `asset_gc` marks past `collect_after` for longer than `GC_BACKLOG_ALERT_SECONDS` (default 1 h), at least `GC_BACKLOG_ALERT_MARKS` (default 1000) per collection — the asset collector is behind or failing; collection-anchored, auto-resolves when the collector catches up. `pipeline_asset_gc_due_marks` is the matching gauge | `asset_gc_backlog` |
+| `job_failure` (#252) | Open `stac_higher.dispatch_dead_letters` rows for a collection: catalog changes the dispatcher gave up on that are neither replayed nor dismissed (see [Given-up catalog changes](#given-up-catalog-changes-252)). One is enough; there is no threshold. Collection-anchored; group via `collection_settings.group_id` (unowned → admin-only). Auto-resolves when the collection has no open row | `dispatch_dead` |
 | `health` (C-4) | A live, enabled process's CURRENT revision snapshots a user image that is `flagged`, `revoked`, gone or stale (not scanned inside the image policy's `scan_window_days`) — process-anchored; written by `pipeline/images/alerts.py` every minute from `pipeline.image_scan_drain` (before the drain), outside `MONITOR_KINDS` (`alert-kinds.json` `image_kinds`) | `process_image_flagged` (auto-resolved when the image is approved and fresh again or the process deploys off it) |
 | (notify) | A channel's webhook dead-letters — written by the notify sweep, outside `MONITOR_KINDS`, so the monitor never clobbers it | `webhook_failed` (channel-anchored; auto-resolved by the next successful delivery) |
 
@@ -61,6 +62,62 @@ Webhook payloads carry `process_id` for process-anchored alerts.
 Routes: `GET /api/alerts` (member+, own groups; admin all;
 `?state=firing|acknowledged|resolved|open`, `?limit`); operator+ audited
 `POST /api/alerts/[id]/ack` and `.../resolve`.
+
+## Given-up catalog changes (#252)
+
+The dispatcher turns each catalog change (an `item_events` row) into
+deliveries, process runs and cube appends. When it gives up on one, the change
+is written to `stac_higher.dispatch_dead_letters` (migration 036) **before**
+it leaves the outbox. If that write fails:
+
+- a change given up on whole stays in the outbox and is retried (5 min
+  cool-off) until the row can be written;
+- a change given up on in part is not held back. Its other parts dispatch,
+  it drains, and the failed parts are **not recorded**: the only trace is the
+  WARNING `dispatch: a partial give-up could not be stored` (`event_ids`,
+  `unrecorded_parts`) and `pipeline_dispatch_dropped_parts_total`. This is
+  what happens on a database where migration 036 is not applied yet.
+
+| `reason` | Stored when |
+|---|---|
+| `bad_data` | The change's own data cannot be handled: a malformed `staging://` href, or an item whose shape raises `TypeError`, `AttributeError`, `KeyError` or `IndexError`. Stored on the first handling; retrying cannot help |
+| `retry_cap` | An unexpected error (pool timeout, failover) outlasted the retry budget. The cool-off doubles from 15 s to 5 min, and the dispatcher gives up once the cool-offs add up to `DISPATCH_GIVE_UP_SECONDS` (default 3600: 16 retries, a little over an hour) |
+| `schema_error` | A cube append was skipped because the cube tables are unusable (SQLSTATE 42703, 42704, 42501; or any of the permanent ones while recording). The change's other parts were dispatched |
+
+`parts` says what is still owed: `process_runs`, `deliveries`, `cube_appends`,
+or null for the whole change. Parts that were dispatched on the final handling
+are not listed, and a replay does not send them again. `error` holds the
+exception class and SQLSTATE; the traceback is in the pipeline log under
+`event_id`. An insert or update whose item never became visible (I-38) is not
+stored: there is no item to dispatch.
+
+Each collection with open rows has one `dispatch_dead` alert. To clear it:
+
+- **Replay** — `POST /api/collections/[id]/dispatch-dead-letters/replay`
+  (operator+, audited `replay`), body `{ "ids": [...] }` or `{ "all": true }`.
+  The pipeline's minute poll (`pipeline.dispatch_poll`) handles the flagged
+  changes again. A replay that works resolves the row as `replayed`; one that
+  fails again leaves it open with the new reason, error and attempt count,
+  and can be requested again. If the item has since been deleted, nothing is
+  owed and the row resolves. A replay is resolved only by the claim that ran
+  it (matched on `replay_claimed_at`), so a row flagged again while an
+  earlier, failed replay is finishing is not closed by mistake.
+- **Dismiss** — `POST .../dispatch-dead-letters/dismiss` (operator+, audited
+  `dismiss`), same body. For a change that will never succeed.
+
+A row can also close on its own, with resolution `dispatched`: the row is
+written before the change's jobs are queued, so if queueing then fails or the
+pipeline dies, the outbox event is handled again after the 10-minute stale-claim
+window. When that handling dispatches everything, it closes the row. If it
+fails again instead, the row (even one already `replayed` or `dispatched`) is
+reopened; a `dismissed` row never is.
+
+`GET /api/collections/[id]/dispatch-dead-letters` lists them (member+ under
+the collection's group rule; `?state=open|resolved`, `?limit`). There is no
+UI panel yet (I-208). Fix the cause before replaying a `retry_cap` or
+`schema_error` row: replay does not wait out another retry budget.
+`pipeline_dispatch_dropped_parts_total{part,reason}` counts the same events
+per part.
 
 ## Notification channels (M2-C, ADR 0010)
 

@@ -161,6 +161,13 @@ class FlowMonitorRepo(abc.ABC):
         collector's quiet failure (S-B: 18x short, no error) made visible."""
 
     @abc.abstractmethod
+    async def count_open_dead_letters_by_collection(self) -> list[tuple[str, int]]:
+        """#252: open (unresolved) ``dispatch_dead_letters`` rows per
+        collection: catalog changes the dispatcher gave up on that nobody
+        has replayed or dismissed yet. A row with a replay requested still
+        counts until the replay resolves it."""
+
+    @abc.abstractmethod
     async def list_rate_deferred_processes(self) -> list[tuple[str, int]]:
         """(process_id, count) of runs the §7 ceiling is currently holding.
 
@@ -398,6 +405,19 @@ class PgFlowMonitorRepo(FlowMonitorRepo):
                 "   AND collect_after <= now() - make_interval(secs => %s)"
                 " GROUP BY collection_id",
                 (older_than_seconds,),
+            )
+            rows = await cur.fetchall()
+        return [(str(r[0]), int(r[1])) for r in rows]
+
+    async def count_open_dead_letters_by_collection(  # pragma: no cover
+        self,
+    ) -> list[tuple[str, int]]:
+        async with await self._connect() as conn:
+            cur = await conn.execute(
+                "SELECT collection_id, count(*)::int"
+                "  FROM stac_higher.dispatch_dead_letters"
+                " WHERE resolved_at IS NULL"
+                " GROUP BY collection_id"
             )
             rows = await cur.fetchall()
         return [(str(r[0]), int(r[1])) for r in rows]

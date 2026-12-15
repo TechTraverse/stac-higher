@@ -61,6 +61,65 @@ def test_register_wires_dispatch_poll_and_deliver_task():
     assert queue.queues[JOB_DELIVER] == QUEUE_BYTES
 
 
+async def test_the_poll_replays_flagged_given_up_changes_and_the_notify_wake_does_not(
+    monkeypatch,
+):
+    """#252: the stored rows an operator flagged go back through the drain on
+    the minute poll, with the configured retry budget."""
+    from _dispatch_fake import GIVE_UP_ATTEMPTS, FakeDispatchRepo
+    from pipeline.delivery.matcher import DeliverAssociation
+    from pipeline.dispatcher.repo import ItemEvent
+
+    class _Flaky(FakeDispatchRepo):
+        healthy = False
+
+        async def get_item(self, collection_id, item_id):
+            if not self.healthy:
+                raise TimeoutError("pool timeout")
+            return await super().get_item(collection_id, item_id)
+
+    repo = _Flaky(
+        events=[
+            ItemEvent(
+                id=1, collection_id="c", item_id="a", op="insert",
+                dispatch_attempts=GIVE_UP_ATTEMPTS,
+            ),
+            # Spent under the 60 s budget configured below, not the default.
+            ItemEvent(id=2, collection_id="c", item_id="b", op="insert", dispatch_attempts=3),
+        ],
+        associations={"c": [DeliverAssociation("a1", "c", {"path_template": "{filename}"})]},
+        items={
+            ("c", "a"): {"id": "a", "collection": "c", "properties": {}, "assets": {"d": {}}},
+            ("c", "b"): {"id": "b", "collection": "c", "properties": {}, "assets": {"d": {}}},
+        },
+    )
+    monkeypatch.setattr(dispatch, "PgDispatchRepo", lambda _url: repo)
+    monkeypatch.setattr(dispatch, "PgGcRepo", lambda _url: object())
+    monkeypatch.setattr(dispatch, "PgCubeRepo", lambda _url: None)
+    queue = InMemoryQueue()
+    settings = Settings.from_env(env={"DISPATCH_GIVE_UP_SECONDS": "60"})
+    dispatch.register(queue, settings)
+    run = dispatch.build_dispatch_drain(queue, settings)
+
+    await queue.periodic[JOB_DISPATCH_POLL].func(timestamp=0)
+    assert sorted(d.event_id for d in repo.open_dead_letters()) == [1, 2]
+    assert [j for j in queue.jobs if j.name == JOB_DELIVER] == []
+
+    repo.healthy = True
+    repo.request_replay([1, 2])
+    await run(dispatch.WAKE_NOTIFY)
+    assert len(repo.open_dead_letters()) == 2  # the NOTIFY wake leaves replays alone
+    await queue.periodic[JOB_DISPATCH_POLL].func(timestamp=0)
+    assert repo.open_dead_letters() == []
+    delivered = [
+        i["item_id"]
+        for j in queue.jobs
+        if j.name == JOB_DELIVER
+        for i in j.payload["items"]
+    ]
+    assert sorted(delivered) == ["a", "b"]
+
+
 def test_build_queue_includes_deliver_task():
     queue = build_queue(Settings.from_env(env={}))
     assert JOB_DELIVER in set(queue.app.tasks)

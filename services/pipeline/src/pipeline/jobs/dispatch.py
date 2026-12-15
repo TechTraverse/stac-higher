@@ -10,7 +10,9 @@ Two wake paths
 share that drain (overlap is safe — the outbox claim is atomic, I-40):
 ``build_notify_listener`` returns the LISTEN-woken primary loop (run by
 main.py alongside the worker), and ``dispatch_poll`` keeps the minute cron as
-fallback for dropped notifications / listener downtime.
+fallback for dropped notifications / listener downtime. The poll also runs
+the replay drain (#252): stored given-up changes an operator flagged in the
+app go back through the same ``dispatch_until_empty``.
 
 The ``deliver`` handler pre-records a ``delivery_log`` row per item (M2-0,
 ISSUES I-56) before anything fallible, then loads the destination connection,
@@ -42,6 +44,7 @@ from pipeline.delivery.transfer import can_server_side_copy
 from pipeline.delivery.worker import deliver_item, retry_delay_seconds
 from pipeline.dispatcher.listener import run_dispatch_listener
 from pipeline.dispatcher.loop import dispatch_until_empty
+from pipeline.dispatcher.replay import ReplayDispatchRepo
 from pipeline.dispatcher.repo import PgDispatchRepo
 from pipeline.gc.repo import PgGcRepo
 from pipeline.gc.sweep import item_prefix
@@ -58,6 +61,10 @@ JOB_DISPATCH_POLL = "pipeline.dispatch_poll"
 JOB_DELIVER = "pipeline.deliver"
 JOB_RETRY_SWEEP = "pipeline.delivery_retry_sweep"
 CRON = "* * * * *"
+#: ``wake_path`` values. Only the poll runs the replay drain: a replay is
+#: operator-paced, so the NOTIFY path stays one claim query per wake.
+WAKE_NOTIFY = "notify"
+WAKE_POLL = "poll"
 #: rows per sweep tick — bounds one tick's fan-out; the next tick drains more.
 RETRY_SWEEP_BATCH = 500
 #: Queue-level retry (ISSUES I-55): a transient fault BEFORE `deliver_item`'s
@@ -133,19 +140,28 @@ def build_dispatch_drain(
                 grace,
             )
 
-        matches = await dispatch_until_empty(
-            repo,
-            _enqueue,
-            enqueue_finalize=_enqueue_finalize,
-            mark_delete_gc=_mark_delete_gc,
-            enqueue_process_runs=_enqueue_process_runs,
-            cube_repo=cube_repo,
-            enqueue_cube_appends=cube_append_enqueuer(queue),
-        )
+        hooks: dict[str, Any] = {
+            "enqueue_finalize": _enqueue_finalize,
+            "mark_delete_gc": _mark_delete_gc,
+            "enqueue_process_runs": _enqueue_process_runs,
+            "cube_repo": cube_repo,
+            "enqueue_cube_appends": cube_append_enqueuer(queue),
+            "give_up_seconds": settings.dispatch_give_up_seconds,
+        }
+        matches = await dispatch_until_empty(repo, _enqueue, **hooks)
         if matches:
             logger.info(
                 "dispatch enqueued delivery batches",
                 extra={"matches": matches, "wake_path": wake_path},
+            )
+        if wake_path != WAKE_POLL:
+            return
+        # #252: replay the stored given-up changes an operator flagged.
+        replayed = await dispatch_until_empty(ReplayDispatchRepo(repo), _enqueue, **hooks)
+        if replayed:
+            logger.info(
+                "dispatch replay enqueued delivery batches",
+                extra={"matches": replayed, "wake_path": wake_path},
             )
 
     return run_dispatch
@@ -157,7 +173,7 @@ def build_notify_listener(queue: QueueBackend, settings: Settings) -> Any:
     run_dispatch = build_dispatch_drain(queue, settings)
 
     async def _on_wake() -> None:
-        await run_dispatch("notify")
+        await run_dispatch(WAKE_NOTIFY)
 
     return run_dispatch_listener(settings.database_url, _on_wake)
 
@@ -166,7 +182,7 @@ def register(queue: QueueBackend, settings: Settings) -> None:
     run_dispatch = build_dispatch_drain(queue, settings)
 
     async def dispatch_poll(timestamp: int) -> None:
-        await run_dispatch("poll")
+        await run_dispatch(WAKE_POLL)
 
     async def deliver(association_id: str, items: list[dict[str, Any]]) -> None:
         repo = PgDeliveryRepo(settings.database_url)

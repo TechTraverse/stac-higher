@@ -99,11 +99,13 @@ DISPATCH_DROPPED_PARTS = Counter(
     "drained without them. Counts cube appends skipped because the sink lookup "
     "hit an unusable column/object/privilege (reason=permanent; per affected "
     "insert event, not counted when the cube tables are simply absent) and "
-    "parts still failing after the retry budget (reason=final_handling). "
-    "Dropped cube appends are not captured durably yet (#252).",
+    "parts still failing after the retry budget (reason=final_handling) or "
+    "failing on the item's own data (reason=bad_data). Each is also stored in "
+    "dispatch_dead_letters for replay (#252).",
     # part: process_runs | deliveries | cube_appends
     # reason: permanent (schema/object missing, skipped at once) |
-    #         final_handling (still failing after the retry budget)
+    #         final_handling (still failing after the retry budget) |
+    #         bad_data (a data-shape error, given up on at once)
     ["part", "reason"],
     registry=REGISTRY,
 )
