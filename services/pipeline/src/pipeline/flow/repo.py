@@ -19,6 +19,8 @@ import datetime as dt
 from dataclasses import dataclass, field
 from typing import Any
 
+from pipeline.ingest.repo import LATEST_VERSION_SQL
+
 
 @dataclass
 class FlowCandidate:
@@ -196,6 +198,72 @@ class FlowMonitorRepo(abc.ABC):
         touched. Returns ``(newly_raised, auto_resolved)``."""
 
 
+
+# ---------------------------------------------------------------------------
+# The monitor's every-minute reads of the two record tables (#226). Module
+# constants so `pipeline.loadgen.index_probe` EXPLAINs the text the repo runs
+# and tests/test_integration_record_tables.py can check each still fits its
+# migration-037 index.
+# ---------------------------------------------------------------------------
+
+#: (association_id, window_seconds). delivery_log_outstanding_idx: the status
+#: list and the COALESCE are that index's predicate and second column, so
+#: this is one probe however long the link's history is. Change them together.
+HAS_BREACHING_DELIVERY_SQL = (
+    "SELECT EXISTS ("
+    "  SELECT 1 FROM stac_higher.delivery_log"
+    "  WHERE association_id = %s"
+    "  AND status IN ('pending', 'delivering', 'failed')"
+    "  AND COALESCE(item_created_at, created_at)"
+    "      < now() - make_interval(secs => %s))"
+)
+
+#: delivery_log_dead_idx.
+LIST_DEAD_DELIVERY_COUNTS_SQL = (
+    "SELECT dl.association_id, count(*)"
+    " FROM stac_higher.delivery_log dl"
+    " JOIN stac_higher.collection_connections cc ON cc.id = dl.association_id"
+    " WHERE dl.status = 'dead'"
+    " AND cc.enabled = true AND cc.deleted_at IS NULL"
+    " GROUP BY dl.association_id"
+)
+
+#: (max_retries). Latest version per (association, source_path) only: a
+#: failed row superseded by a re-ingested newer version is history, not a
+#: standing failure. Starts from the failed rows (ingest_files_link_status_idx
+#: or ingest_files_stalled_idx) and drops the superseded ones; it used to
+#: take the latest version of every file of every link first (#226).
+LIST_TERMINAL_INGEST_FAILURES_SQL = (
+    "SELECT f.association_id, count(*)"
+    " FROM stac_higher.ingest_files f"
+    " JOIN stac_higher.collection_connections cc ON cc.id = f.association_id"
+    " WHERE f.status = 'failed' AND f.retries >= %s"
+    f" AND {LATEST_VERSION_SQL}"
+    " AND cc.enabled = true AND cc.deleted_at IS NULL"
+    " GROUP BY f.association_id"
+)
+
+#: Starts from the latest-version failed files, the set
+#: LIST_TERMINAL_INGEST_FAILURES_SQL reads each tick, so no index on
+#: extract_run_id is needed (#75).
+LIST_DEAD_PROCESS_RUNS_SQL = (
+    "WITH still_failed AS ("
+    "  SELECT f.extract_run_id"
+    "  FROM stac_higher.ingest_files f"
+    "  JOIN stac_higher.collection_connections cc ON cc.id = f.association_id"
+    "  WHERE f.status = 'failed' AND f.extract_run_id IS NOT NULL"
+    f"    AND {LATEST_VERSION_SQL}"
+    "    AND cc.enabled = true AND cc.deleted_at IS NULL"
+    ")"
+    " SELECT r.process_id, count(*)::int"
+    "  FROM stac_higher.process_runs r"
+    "  JOIN stac_higher.processes p ON p.id = r.process_id"
+    " WHERE r.status = 'dead' AND p.deleted_at IS NULL"
+    "   AND (p.kind <> 'extractor'"
+    "        OR r.id IN (SELECT extract_run_id FROM still_failed))"
+    " GROUP BY r.process_id"
+)
+
 @dataclass
 class PgFlowMonitorRepo(FlowMonitorRepo):
     database_url: str
@@ -240,13 +308,7 @@ class PgFlowMonitorRepo(FlowMonitorRepo):
     ) -> bool:
         async with await self._connect() as conn:
             cur = await conn.execute(
-                "SELECT EXISTS ("
-                "  SELECT 1 FROM stac_higher.delivery_log"
-                "  WHERE association_id = %s"
-                "  AND status IN ('pending', 'delivering', 'failed')"
-                "  AND COALESCE(item_created_at, created_at)"
-                "      < now() - make_interval(secs => %s))",
-                (association_id, window_seconds),
+                HAS_BREACHING_DELIVERY_SQL, (association_id, window_seconds)
             )
             row = await cur.fetchone()
         return bool(row and row[0])
@@ -262,14 +324,7 @@ class PgFlowMonitorRepo(FlowMonitorRepo):
 
     async def list_dead_delivery_counts(self) -> list[tuple[str, int]]:  # pragma: no cover
         async with await self._connect() as conn:
-            cur = await conn.execute(
-                "SELECT dl.association_id, count(*)"
-                " FROM stac_higher.delivery_log dl"
-                " JOIN stac_higher.collection_connections cc ON cc.id = dl.association_id"
-                " WHERE dl.status = 'dead'"
-                " AND cc.enabled = true AND cc.deleted_at IS NULL"
-                " GROUP BY dl.association_id"
-            )
+            cur = await conn.execute(LIST_DEAD_DELIVERY_COUNTS_SQL)
             rows = await cur.fetchall()
         return [(str(r[0]), int(r[1])) for r in rows]
 
@@ -277,21 +332,8 @@ class PgFlowMonitorRepo(FlowMonitorRepo):
         self, max_retries: int
     ) -> list[tuple[str, int]]:
         async with await self._connect() as conn:
-            # Latest version per (association, source_path) only: a failed row
-            # superseded by a re-ingested newer version is history, not a
-            # standing failure.
             cur = await conn.execute(
-                "SELECT f.association_id, count(*) FROM ("
-                "  SELECT DISTINCT ON (association_id, source_path)"
-                "         association_id, status, retries"
-                "  FROM stac_higher.ingest_files"
-                "  ORDER BY association_id, source_path, version DESC"
-                ") f"
-                " JOIN stac_higher.collection_connections cc ON cc.id = f.association_id"
-                " WHERE f.status = 'failed' AND f.retries >= %s"
-                " AND cc.enabled = true AND cc.deleted_at IS NULL"
-                " GROUP BY f.association_id",
-                (max_retries,),
+                LIST_TERMINAL_INGEST_FAILURES_SQL, (max_retries,)
             )
             rows = await cur.fetchall()
         return [(str(r[0]), int(r[1])) for r in rows]
@@ -342,29 +384,7 @@ class PgFlowMonitorRepo(FlowMonitorRepo):
 
     async def list_dead_process_runs(self) -> list[tuple[str, int]]:  # pragma: no cover
         async with await self._connect() as conn:
-            # Starts from the latest-version failed files, the set
-            # list_terminal_ingest_failures already scans each tick, so no
-            # index on extract_run_id is needed (#75).
-            cur = await conn.execute(
-                "WITH still_failed AS ("
-                "  SELECT f.extract_run_id FROM ("
-                "    SELECT DISTINCT ON (association_id, source_path)"
-                "           association_id, status, extract_run_id"
-                "    FROM stac_higher.ingest_files"
-                "    ORDER BY association_id, source_path, version DESC"
-                "  ) f"
-                "  JOIN stac_higher.collection_connections cc ON cc.id = f.association_id"
-                "  WHERE f.status = 'failed' AND f.extract_run_id IS NOT NULL"
-                "    AND cc.enabled = true AND cc.deleted_at IS NULL"
-                ")"
-                " SELECT r.process_id, count(*)::int"
-                "  FROM stac_higher.process_runs r"
-                "  JOIN stac_higher.processes p ON p.id = r.process_id"
-                " WHERE r.status = 'dead' AND p.deleted_at IS NULL"
-                "   AND (p.kind <> 'extractor'"
-                "        OR r.id IN (SELECT extract_run_id FROM still_failed))"
-                " GROUP BY r.process_id"
-            )
+            cur = await conn.execute(LIST_DEAD_PROCESS_RUNS_SQL)
             rows = await cur.fetchall()
         return [(str(r[0]), int(r[1])) for r in rows]
 

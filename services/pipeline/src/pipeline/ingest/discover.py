@@ -157,7 +157,7 @@ async def discover_stage(
     # G-3: whether a first sighting is already settled, decided once per tick
     # from the config and the source protocol.
     immediate = effective_settle(config, adapter.protocol) == "immediate"
-    candidates: list[_Candidate] = []
+    passed: list[tuple[str, FileEntry, str]] = []
     for entry in entries:
         result.listed += 1
         if entry.is_dir:
@@ -190,8 +190,19 @@ async def discover_stage(
                 extra={"association_id": association.id, "source_path": relpath},
             )
             continue
-        latest = await repo.get_latest_ledger(association.id, relpath)
-        candidates.append(_Candidate(relpath, entry, fingerprint, latest))
+        passed.append((relpath, entry, fingerprint))
+
+    # #226: one ledger read for the whole listing, not one per file. Every
+    # read still happens before any write below, as it did per file.
+    known = (
+        await repo.get_latest_ledger_many(association.id, [relpath for relpath, _, _ in passed])
+        if passed
+        else {}
+    )
+    candidates = [
+        _Candidate(relpath, entry, fingerprint, known.get(relpath))
+        for relpath, entry, fingerprint in passed
+    ]
 
     # W-1: oldest first, so a backfill advances forward in time and the ledger
     # shows it progressing. Only NEW files count against the cap — a steady

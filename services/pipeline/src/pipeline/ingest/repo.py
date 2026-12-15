@@ -114,6 +114,15 @@ class IngestRepo(abc.ABC):
         or ``None`` if the file has never been seen."""
 
     @abc.abstractmethod
+    async def get_latest_ledger_many(
+        self, association_id: str, source_paths: Sequence[str]
+    ) -> dict[str, LedgerEntry]:
+        """``get_latest_ledger`` for a whole listing at once (#226): the
+        highest-``version`` row of each path that has one, keyed by path. A
+        path never seen is absent; duplicates are harmless; an empty input
+        returns ``{}`` without touching the database."""
+
+    @abc.abstractmethod
     async def list_ledger_by_status(
         self, association_id: str, status: str
     ) -> list[LedgerEntry]:
@@ -263,6 +272,116 @@ _LEDGER_COLUMNS = (
     " status, item_id, source_href, reason, extract_run_id, source_mtime,"
     " created_at, updated_at"
 )
+
+
+def _ledger_columns(alias: str) -> str:
+    """``_LEDGER_COLUMNS`` qualified with a table alias."""
+    return ", ".join(f"{alias}.{col.strip()}" for col in _LEDGER_COLUMNS.split(","))
+
+
+#: #226: paths per statement in ``get_latest_ledger_many``. Bounds one
+#: statement's array parameter on a very large listing (a first poll of a big
+#: prefix); a steady-state tick is a single statement.
+LATEST_LEDGER_BATCH = 1000
+
+# ---------------------------------------------------------------------------
+# The statements that run on every poll or every minute (#226). They are
+# module constants so `pipeline.loadgen.index_probe` EXPLAINs the text the
+# repo runs, and so tests/test_integration_record_tables.py can check each
+# still fits its migration-037 index. Placeholders are psycopg's.
+# ---------------------------------------------------------------------------
+
+#: `f` is the latest version of its (association, source_path). The same
+#: predicate as the app's LATEST_VERSION (app/src/lib/associations/
+#: ingest-files.ts): one probe of the UNIQUE (association_id, source_path,
+#: version) index per candidate row, instead of a DISTINCT ON over history.
+LATEST_VERSION_SQL = (
+    "NOT EXISTS ("
+    " SELECT 1 FROM stac_higher.ingest_files n"
+    " WHERE n.association_id = f.association_id"
+    " AND n.source_path = f.source_path"
+    " AND n.version > f.version)"
+)
+
+#: (source_paths text[], association_id). One backward probe of the unique
+#: index per array element: the per-file `get_latest_ledger` query, run for
+#: a whole batch in one round trip. LATERAL ... LIMIT 1 (rather than
+#: `= ANY(...)` + DISTINCT ON) so the plan cannot become a sort of a link's
+#: history on a bad row estimate.
+LATEST_LEDGER_MANY_SQL = (
+    f"SELECT {_ledger_columns('l')}"
+    " FROM unnest(%s::text[]) AS p(source_path)"
+    " CROSS JOIN LATERAL ("
+    f"  SELECT {_LEDGER_COLUMNS} FROM stac_higher.ingest_files f"
+    "   WHERE f.association_id = %s AND f.source_path = p.source_path"
+    "   ORDER BY f.version DESC LIMIT 1) l"
+)
+
+#: (association_id, status). Starts from the rows IN the status (migration
+#: 037's ingest_files_link_status_idx for `settled` / `failed`) and keeps the
+#: ones no newer version supersedes, so a superseded historical row can
+#: never re-enter a stage. Returns exactly what "latest version per path,
+#: then filter by status" returns.
+LIST_LEDGER_BY_STATUS_SQL = (
+    f"SELECT {_ledger_columns('f')}"
+    " FROM stac_higher.ingest_files f"
+    " WHERE f.association_id = %s AND f.status = %s"
+    f" AND {LATEST_VERSION_SQL}"
+    " ORDER BY f.created_at"
+)
+
+#: (older_than_seconds). ingest_files_stalled_idx.
+SWEEP_STUCK_FETCHING_SQL = (
+    "UPDATE stac_higher.ingest_files"
+    " SET status = 'settled', updated_at = now()"
+    " WHERE status = 'fetching'"
+    " AND updated_at < now() - make_interval(secs => %s)"
+)
+
+#: (max_retries, older_than_seconds). ingest_files_stalled_idx.
+SWEEP_FAILED_FOR_RETRY_SQL = (
+    "UPDATE stac_higher.ingest_files"
+    " SET status = 'settled', retries = retries + 1, reason = NULL,"
+    # #75: the next ITEMIZE stamps the run that handles it next; a
+    # stale stamp would blame a dead extractor run for a later
+    # fetch failure (and keep its process_failed alert firing).
+    " extract_run_id = NULL,"
+    "     updated_at = now()"
+    " WHERE status = 'failed' AND retries < %s"
+    " AND updated_at < now() - make_interval(secs => %s)"
+)
+
+#: (max_retries, max_retries, older_than_seconds). ingest_files_stalled_idx.
+#: One statement for both transitions (the sweep runs every minute): rows
+#: with budget re-settle, capped rows dead-end to 'failed'.
+SWEEP_STUCK_STORED_SQL = (
+    "UPDATE stac_higher.ingest_files"
+    " SET status = CASE WHEN retries < %s THEN 'settled' ELSE 'failed' END,"
+    "     retries = retries + (retries < %s)::int,"
+    "     updated_at = now()"
+    " WHERE status = 'stored'"
+    " AND updated_at < now() - make_interval(secs => %s)"
+    " RETURNING status"
+)
+
+#: (older_than_seconds). ingest_files_stalled_idx.
+SWEEP_STUCK_EXTRACTING_SQL = (
+    "UPDATE stac_higher.ingest_files f"
+    "   SET status = 'failed',"
+    "       reason = CASE WHEN f.extract_run_id IS NULL"
+    "                     THEN 'extractor run was never queued'"
+    "                     ELSE 'extractor run ' || f.extract_run_id"
+    "                          || ' is gone or closed'"
+    "                END,"
+    "       updated_at = now()"
+    " WHERE f.status = 'extracting'"
+    "   AND f.updated_at < now() - make_interval(secs => %s)"
+    "   AND NOT EXISTS ("
+    "     SELECT 1 FROM stac_higher.process_runs r"
+    "      WHERE r.id = f.extract_run_id"
+    "        AND r.status IN ('queued', 'running', 'failed'))"
+)
+
 #: mutable ledger columns settable through set_ledger_fields (guards SQL building).
 _LEDGER_MUTABLE = frozenset(
     {"status", "size", "fingerprint", "checksum", "item_id", "source_href", "reason"}
@@ -376,19 +495,30 @@ class PgIngestRepo(IngestRepo):
             row = await cur.fetchone()
         return _to_ledger_entry(row) if row else None
 
+    async def get_latest_ledger_many(  # pragma: no cover
+        self, association_id: str, source_paths: Sequence[str]
+    ) -> dict[str, LedgerEntry]:
+        paths = list(dict.fromkeys(source_paths))
+        if not paths:
+            return {}
+        found: dict[str, LedgerEntry] = {}
+        async with await self._connect() as conn:
+            for start in range(0, len(paths), LATEST_LEDGER_BATCH):
+                cur = await conn.execute(
+                    LATEST_LEDGER_MANY_SQL,
+                    (paths[start : start + LATEST_LEDGER_BATCH], association_id),
+                )
+                for row in await cur.fetchall():
+                    entry = _to_ledger_entry(row)
+                    found[entry.source_path] = entry
+        return found
+
     async def list_ledger_by_status(  # pragma: no cover
         self, association_id: str, status: str
     ) -> list[LedgerEntry]:
-        # DISTINCT ON keeps only the current (highest) version per source_path so
-        # a superseded historical row can never re-enter a stage.
         async with await self._connect() as conn:
             cur = await conn.execute(
-                f"SELECT {_LEDGER_COLUMNS} FROM ("
-                f"  SELECT DISTINCT ON (source_path) {_LEDGER_COLUMNS}"
-                "   FROM stac_higher.ingest_files WHERE association_id = %s"
-                "   ORDER BY source_path, version DESC"
-                ") latest WHERE status = %s ORDER BY created_at",
-                (association_id, status),
+                LIST_LEDGER_BY_STATUS_SQL, (association_id, status)
             )
             rows = await cur.fetchall()
         return [_to_ledger_entry(r) for r in rows]
@@ -461,11 +591,7 @@ class PgIngestRepo(IngestRepo):
     async def sweep_stuck_fetching(self, older_than_seconds: int) -> int:  # pragma: no cover
         async with await self._connect() as conn:
             cur = await conn.execute(
-                "UPDATE stac_higher.ingest_files"
-                " SET status = 'settled', updated_at = now()"
-                " WHERE status = 'fetching'"
-                " AND updated_at < now() - make_interval(secs => %s)",
-                (older_than_seconds,),
+                SWEEP_STUCK_FETCHING_SQL, (older_than_seconds,)
             )
             count = cur.rowcount or 0
             await conn.commit()
@@ -476,16 +602,7 @@ class PgIngestRepo(IngestRepo):
     ) -> int:
         async with await self._connect() as conn:
             cur = await conn.execute(
-                "UPDATE stac_higher.ingest_files"
-                " SET status = 'settled', retries = retries + 1, reason = NULL,"
-                # #75: the next ITEMIZE stamps the run that handles it next; a
-                # stale stamp would blame a dead extractor run for a later
-                # fetch failure (and keep its process_failed alert firing).
-                " extract_run_id = NULL,"
-                "     updated_at = now()"
-                " WHERE status = 'failed' AND retries < %s"
-                " AND updated_at < now() - make_interval(secs => %s)",
-                (max_retries, older_than_seconds),
+                SWEEP_FAILED_FOR_RETRY_SQL, (max_retries, older_than_seconds)
             )
             count = cur.rowcount or 0
             await conn.commit()
@@ -494,18 +611,9 @@ class PgIngestRepo(IngestRepo):
     async def sweep_stuck_stored(  # pragma: no cover
         self, max_retries: int, older_than_seconds: int
     ) -> tuple[int, int]:
-        # One statement for both transitions (single scan of the ledger; the
-        # sweep runs every minute): rows with budget re-settle, capped rows
-        # dead-end to 'failed'.
         async with await self._connect() as conn:
             cur = await conn.execute(
-                "UPDATE stac_higher.ingest_files"
-                " SET status = CASE WHEN retries < %s THEN 'settled' ELSE 'failed' END,"
-                "     retries = retries + (retries < %s)::int,"
-                "     updated_at = now()"
-                " WHERE status = 'stored'"
-                " AND updated_at < now() - make_interval(secs => %s)"
-                " RETURNING status",
+                SWEEP_STUCK_STORED_SQL,
                 (max_retries, max_retries, older_than_seconds),
             )
             statuses = [row[0] for row in await cur.fetchall()]
@@ -583,21 +691,7 @@ class PgIngestRepo(IngestRepo):
     ) -> int:
         async with await self._connect() as conn:
             cur = await conn.execute(
-                "UPDATE stac_higher.ingest_files f"
-                "   SET status = 'failed',"
-                "       reason = CASE WHEN f.extract_run_id IS NULL"
-                "                     THEN 'extractor run was never queued'"
-                "                     ELSE 'extractor run ' || f.extract_run_id"
-                "                          || ' is gone or closed'"
-                "                END,"
-                "       updated_at = now()"
-                " WHERE f.status = 'extracting'"
-                "   AND f.updated_at < now() - make_interval(secs => %s)"
-                "   AND NOT EXISTS ("
-                "     SELECT 1 FROM stac_higher.process_runs r"
-                "      WHERE r.id = f.extract_run_id"
-                "        AND r.status IN ('queued', 'running', 'failed'))",
-                (older_than_seconds,),
+                SWEEP_STUCK_EXTRACTING_SQL, (older_than_seconds,)
             )
             count = cur.rowcount or 0
             await conn.commit()
