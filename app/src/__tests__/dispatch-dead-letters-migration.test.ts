@@ -45,6 +45,10 @@ describe("migration 036 (dispatch dead letters)", () => {
     }
     // resolved_at and resolution are set together.
     expect(sql).toContain("CHECK ((resolved_at IS NULL) = (resolution IS NULL))");
+    // Postgres names the column's own CHECK `<table>_resolution_check`; a
+    // table constraint of that name fails the CREATE TABLE (42710), and with
+    // it every pending migration.
+    expect(sql).not.toContain("CONSTRAINT dispatch_dead_letters_resolution_check");
   });
 
   it("indexes the open rows per collection and the flagged rows", () => {

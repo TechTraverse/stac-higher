@@ -1878,7 +1878,7 @@ const MIGRATIONS = [
         replay_claimed_at timestamptz,
         resolved_at timestamptz,
         resolution text CHECK (resolution IN ('replayed', 'dismissed', 'dispatched')),
-        CONSTRAINT dispatch_dead_letters_resolution_check
+        CONSTRAINT dispatch_dead_letters_resolved_pair_check
           CHECK ((resolved_at IS NULL) = (resolution IS NULL))
       );
 
