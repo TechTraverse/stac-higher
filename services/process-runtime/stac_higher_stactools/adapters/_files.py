@@ -90,7 +90,17 @@ def rebuild_tree(
         head = href[: at + len(marker)]
         root_name = head.rsplit("/", 1)[-1]
         relative = href[at + len(marker) + 1 :]
-        if not relative or ".." in relative.split("/"):
+        # The path comes from the SOURCE (an object key, a remote directory),
+        # so it is not trusted: an empty segment would make ``relative``
+        # absolute (``X.SAFE//etc/x`` → ``/etc/x``, which ``Path /`` lets
+        # REPLACE the left side), and ``..`` would climb out of the product.
+        segments = relative.split("/")
+        if (
+            not relative
+            or "\\" in relative
+            or any(seg in ("", ".", "..") for seg in segments)
+            or root_name in ("", ".", "..")
+        ):
             raise AdapterInputError(
                 f"asset {key!r} has an unusable path inside {root_name}: {relative!r}"
             )
@@ -98,7 +108,11 @@ def rebuild_tree(
         if root is not None and candidate != root:
             raise AdapterInputError(f"the group spans two products: {root.name} and {root_name}")
         root = candidate
-        target = candidate / relative
+        target = candidate.joinpath(*segments)
+        if not target.resolve().is_relative_to(candidate.resolve()):
+            raise AdapterInputError(
+                f"asset {key!r} has an unusable path inside {root_name}: {relative!r}"
+            )
         target.parent.mkdir(parents=True, exist_ok=True)
         if not target.exists():
             os.symlink(local, target)

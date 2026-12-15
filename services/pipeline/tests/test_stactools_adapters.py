@@ -311,6 +311,33 @@ def test_safe_rebuild_refuses_hrefs_without_the_product_directory(tmp_path):
         sentinel2.create(paths, located_draft(draft, {}))
 
 
+@pytest.mark.parametrize(
+    "inside",
+    [
+        "/etc/escaped",  # an empty segment: the remainder would be an absolute path
+        "../escaped",
+        "a/../../escaped",
+        "a/./b",
+        "a\\b",
+        "",
+    ],
+)
+def test_safe_rebuild_refuses_a_source_path_that_leaves_the_product(tmp_path, inside):
+    """The tree is rebuilt from SOURCE paths (object keys the platform does
+    not control), so nothing may be linked outside the product directory."""
+    staged = tmp_path / "staged"
+    staged.mkdir()
+    (staged / "f.xml").write_text("<x/>")
+    paths = {"f": staged / "f.xml"}
+    draft = {"assets": {"f": {"href": f"https://x/P.SAFE/{inside}"}}}
+    into = tmp_path / "into"
+    into.mkdir()
+    with pytest.raises(_files.AdapterInputError, match="unusable path"):
+        _files.rebuild_tree(paths, draft, ".SAFE", into)
+    assert not (tmp_path / "escaped").exists()
+    assert not any(p.is_symlink() for p in into.rglob("*"))
+
+
 def test_sentinel1_names_grd_and_hands_it_the_rebuilt_tree(tmp_path, monkeypatch):
     import pystac
     from stactools.sentinel1.grd import stac as grd_stac
