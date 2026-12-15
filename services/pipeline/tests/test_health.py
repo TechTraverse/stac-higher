@@ -219,6 +219,7 @@ async def test_a_stale_heartbeat_fails_both_checks_until_it_ticks_again():
     assert statuses(client) == (200, 200)
     assert client.get("/health").json()["liveness"]["heartbeat"] == {
         "stale": False,
+        "waiting_for_slot": False,
         "age_seconds": 41,
         "threshold_seconds": 300,
     }
@@ -244,11 +245,43 @@ def test_no_tick_yet_is_healthy_within_the_start_up_grace_and_not_after():
     assert statuses(client) == (200, 200)
     assert client.get("/livez").json()["liveness"]["heartbeat"] == {
         "stale": False,
+        "waiting_for_slot": False,
         "age_seconds": None,
         "threshold_seconds": 300,
     }
     clock.now += 1
     assert statuses(client) == (503, 503)
+
+
+async def test_a_heartbeat_waiting_behind_a_full_default_queue_is_busy_not_dead():
+    """Eight long process runs fill the default queue, so the tick cannot run.
+    That is healthy until the queue's own window says nothing is turning over."""
+    clock, queue, _state, client = make_stack()
+
+    async def process_run() -> None:
+        await asyncio.Event().wait()
+
+    queue.register_task(process_run, name="jobs.process_run", timeout_seconds=3000)
+    tasks = []
+    for _ in range(8):
+        await queue.enqueue("jobs.process_run")
+        tasks.append(asyncio.create_task(queue.run_pending()))
+        await asyncio.sleep(0)
+
+    clock.now += 400  # past the heartbeat threshold, no tick
+    assert statuses(client) == (200, 200)
+    beat = client.get("/livez").json()["liveness"]["heartbeat"]
+    assert (beat["stale"], beat["waiting_for_slot"]) == (True, True)
+
+    clock.now += 2901  # 3301 s: past default's window (3000 s + 300 s)
+    assert statuses(client) == (503, 503)
+    assert client.get("/livez").json()["liveness"]["queues"][QUEUE_DEFAULT]["stuck"] is True
+
+    await release(tasks)
+    # A slot is free and still no tick: now the stale heartbeat counts.
+    assert statuses(client) == (503, 503)
+    beat = client.get("/livez").json()["liveness"]["heartbeat"]
+    assert (beat["stale"], beat["waiting_for_slot"]) == (True, False)
 
 
 async def test_every_bytes_slot_stuck_fails_both_checks_while_the_heartbeat_ticks():

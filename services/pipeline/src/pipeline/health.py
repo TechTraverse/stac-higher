@@ -14,8 +14,10 @@ restart fixes. Two conditions, reported by both endpoints under ``liveness``:
   database call, so it fails ``/livez`` whatever the database does.
 - **A stale heartbeat**: no tick of the every-minute heartbeat job for
   ``HEALTH_HEARTBEAT_STALE_SECONDS`` (counted from process start until the
-  first tick). It fails ``/livez`` only while the queue database is
-  reachable: during an outage the tick cannot run, a restart would not bring
+  first tick). It does not count while every ``default`` slot is busy
+  (``waiting_for_slot``): the tick runs on that queue, so a full queue of
+  long jobs delays it, and the stuck-queue rule covers a queue that never
+  frees. It fails ``/livez`` only while the queue database is reachable: during an outage the tick cannot run, a restart would not bring
   it back, and restarting would turn the outage into a restart loop. So with
   the database gone ``/livez`` answers 200 with ``database: unreachable``,
   while ``/health`` is 503.
@@ -53,7 +55,7 @@ from pipeline.db.pool import pool_stats
 from pipeline.images.policy import ImagePolicyError, image_policy_path, load_image_policy
 from pipeline.jobs.heartbeat import STATE, HeartbeatState
 from pipeline.metrics import METRICS_CONTENT_TYPE, render_metrics
-from pipeline.queue.interface import QueueBackend, QueueConnectionError
+from pipeline.queue.interface import QUEUE_DEFAULT, QueueBackend, QueueConnectionError
 from pipeline.queue.slots import SLOTS, SlotTracker
 
 logger = logging.getLogger(__name__)
@@ -91,21 +93,34 @@ def create_health_app(
     app = FastAPI(title="stac-higher-pipeline", version=__version__, docs_url=None)
 
     def liveness() -> tuple[dict[str, Any], bool, list[str]]:
-        """The ``liveness`` block, whether the heartbeat is stale, and the
-        stuck queues' names (#329)."""
+        """The ``liveness`` block, whether the heartbeat fails the check, and
+        the stuck queues' names (#329)."""
         now = clock()
         stale = heartbeat_state.stale(now, heartbeat_stale_seconds)
         age = heartbeat_state.age_seconds(now)
         queues = slots.saturated(now, grace_seconds=slot_grace_seconds)
+        # The tick runs on the default queue. While every default slot is
+        # busy it cannot run, and that is a busy pipeline, not a dead one:
+        # jobs there may run for most of an hour. The stuck-queue rule owns
+        # that case (it fails once no slot has turned over in the window).
+        default = queues.get(QUEUE_DEFAULT)
+        waiting = (
+            stale
+            and default is not None
+            and default.capacity is not None
+            and default.in_flight >= default.capacity
+        )
         block = {
             "heartbeat": {
                 "stale": stale,
+                "waiting_for_slot": waiting,
                 "age_seconds": None if age is None else int(age),
                 "threshold_seconds": heartbeat_stale_seconds,
             },
             "queues": {name: report.as_dict() for name, report in queues.items()},
         }
-        return block, stale, [name for name, report in queues.items() if report.stuck]
+        failing = stale and not waiting
+        return block, failing, [name for name, report in queues.items() if report.stuck]
 
     def warn(endpoint: str, block: dict[str, Any], stuck: list[str], reachable: bool) -> None:
         # One line per failing probe: after the restart this is the only
@@ -115,6 +130,7 @@ def create_health_app(
             extra={
                 "endpoint": endpoint,
                 "heartbeat_stale": block["heartbeat"]["stale"],
+                "heartbeat_waiting_for_slot": block["heartbeat"]["waiting_for_slot"],
                 "stuck_queues": stuck,
                 "database": "reachable" if reachable else "unreachable",
                 "liveness": block,

@@ -505,7 +505,7 @@ reachable and the workers are not stuck (`liveness`, below), `503` otherwise:
   "queue": { "backend": "procrastinate", "reachable": true, "error": null },
   "heartbeat": { "count": 3, "last_run_at": "2026-07-14T12:00:00+00:00" },
   "liveness": {
-    "heartbeat": { "stale": false, "age_seconds": 41, "threshold_seconds": 300 },
+    "heartbeat": { "stale": false, "waiting_for_slot": false, "age_seconds": 41, "threshold_seconds": 300 },
     "queues": {
       "default": { "capacity": 8, "in_flight": 3, "youngest_age_seconds": 2, "window_seconds": 3300, "stuck": false },
       "bytes": { "capacity": 4, "in_flight": 4, "youngest_age_seconds": 12, "window_seconds": 1800, "stuck": false }
@@ -529,6 +529,10 @@ Either one makes `/health` a 503:
   `HEALTH_HEARTBEAT_STALE_SECONDS` (counted from process start until its
   first tick). The `default` queue is not taking jobs, or the periodic
   deferrer has stopped.
+  It does not count while `heartbeat.waiting_for_slot` is true: every
+  `default` slot is busy, so the tick (which runs on that queue) is waiting
+  behind long jobs. That is a busy pipeline; `queues.default.stuck` fails it
+  if no slot ever frees.
 - **`queues.<name>.stuck`**: every slot of the queue is busy and the youngest
   running job started longer ago than `window_seconds` (the queue's longest
   job timeout plus `HEALTH_SLOT_GRACE_SECONDS`), so no slot has turned over
