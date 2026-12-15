@@ -29,6 +29,12 @@ Env contract (documented in README.md):
   run. Each must stay
   ``JOB_TIMEOUT_MARGIN_SECONDS`` below the stall window that re-drives the
   same work, or start-up fails (``check_job_timeouts``).
+- ``HEALTH_HEARTBEAT_STALE_SECONDS`` — how long without a heartbeat tick (one
+  a minute) before ``/health`` and ``/livez`` fail (#329, default 300, at
+  least 120). Also the start-up grace before the first tick.
+- ``HEALTH_SLOT_GRACE_SECONDS`` — added to a queue's longest job timeout to
+  give the window after which a queue with every slot busy is reported stuck
+  (#329, default 300, at least 60).
 - ``FLOW_STATS_FLUSH_SECONDS`` — how long ITEMIZE's per-item flow_stats deltas
   are summed in memory before one rollup write per association (default 2.0).
 - ``QUEUE_DELETE_JOBS`` — the workers' per-job deletion policy (M3-G): ``never`` |
@@ -406,6 +412,17 @@ DEFAULT_PROCESS_JOB_TIMEOUT_SECONDS = 3000
 #: sweeps run every minute) plus clock skew between worker and database.
 JOB_TIMEOUT_MARGIN_SECONDS = 120
 
+# --- Stuck-worker health check (#329) ---
+#: No heartbeat tick (every minute) for this long fails /health and /livez:
+#: five missed ticks. The floor keeps one late tick from tripping it.
+DEFAULT_HEALTH_HEARTBEAT_STALE_SECONDS = 300
+MIN_HEALTH_HEARTBEAT_STALE_SECONDS = 120
+#: A queue's saturation window is its longest job timeout plus this, so the
+#: window can never sit below a timeout: a job cancelled at its timeout has
+#: this long to give its slot back before the queue is called stuck.
+DEFAULT_HEALTH_SLOT_GRACE_SECONDS = 300
+MIN_HEALTH_SLOT_GRACE_SECONDS = 60
+
 # --- Queue-table retention (M3-G, spec §3 / S-F) ---
 # Procrastinate keeps every finished job and its ~3 events forever unless told
 # otherwise: ~660 B/job, ~7 GB/day at the M3 budget, on the catalog's instance.
@@ -748,6 +765,16 @@ def _parse_positive_int(name: str, raw: str | None, default: int) -> int:
     return int(value)
 
 
+def _parse_int_at_least(name: str, raw: str | None, default: int, floor: int) -> int:
+    """A whole number >= ``floor``; blank means the default."""
+    value = _optional(raw)
+    if value is None:
+        return default
+    if not _SECONDS.fullmatch(value) or int(value) < floor:
+        raise ValueError(f"{name} must be a whole number >= {floor}, got {raw!r}")
+    return int(value)
+
+
 def _parse_extract_max_running(raw: str | None) -> int:
     """K-4 A3: a whole number >= 1; blank means the default. Zero or a sign
     is refused rather than read as "unbounded" -- an unbounded exempt pool is
@@ -900,6 +927,9 @@ class Settings:
     job_timeout_seconds: int = DEFAULT_JOB_TIMEOUT_SECONDS
     transfer_job_timeout_seconds: int = DEFAULT_TRANSFER_JOB_TIMEOUT_SECONDS
     process_job_timeout_seconds: int = DEFAULT_PROCESS_JOB_TIMEOUT_SECONDS
+    #: Stuck-worker health check (#329).
+    health_heartbeat_stale_seconds: int = DEFAULT_HEALTH_HEARTBEAT_STALE_SECONDS
+    health_slot_grace_seconds: int = DEFAULT_HEALTH_SLOT_GRACE_SECONDS
     #: Queue-table retention (M3-G) — see the DEFAULT_QUEUE_* constants.
     queue_delete_jobs: str = DEFAULT_QUEUE_DELETE_JOBS
     queue_retention_hours: int = DEFAULT_QUEUE_RETENTION_HOURS
@@ -1139,6 +1169,18 @@ class Settings:
                 "PROCESS_JOB_TIMEOUT_SECONDS",
                 env.get("PROCESS_JOB_TIMEOUT_SECONDS"),
                 DEFAULT_PROCESS_JOB_TIMEOUT_SECONDS,
+            ),
+            health_heartbeat_stale_seconds=_parse_int_at_least(
+                "HEALTH_HEARTBEAT_STALE_SECONDS",
+                env.get("HEALTH_HEARTBEAT_STALE_SECONDS"),
+                DEFAULT_HEALTH_HEARTBEAT_STALE_SECONDS,
+                MIN_HEALTH_HEARTBEAT_STALE_SECONDS,
+            ),
+            health_slot_grace_seconds=_parse_int_at_least(
+                "HEALTH_SLOT_GRACE_SECONDS",
+                env.get("HEALTH_SLOT_GRACE_SECONDS"),
+                DEFAULT_HEALTH_SLOT_GRACE_SECONDS,
+                MIN_HEALTH_SLOT_GRACE_SECONDS,
             ),
         )
         check_job_timeouts(settings)

@@ -47,6 +47,8 @@ backend lands in Phase 8 as a second implementation of the same ABC.
 |---|---|---|
 | `DATABASE_URL` | `postgresql://username:password@localhost:5433/postgis` | Postgres for the job queue **and** `stac_higher.connections`/`connection_checks` (compose-internal value: `postgresql://username:password@database:5432/postgis`) |
 | `HEALTH_PORT` | `8083` | Port for the `/health` HTTP server |
+| `HEALTH_HEARTBEAT_STALE_SECONDS` | `300` | No heartbeat tick (one a minute) for this long fails `/health`, and `/livez` while the queue database is reachable (#329). Also the start-up grace before the first tick. At least `120`, so one late tick cannot trip it. |
+| `HEALTH_SLOT_GRACE_SECONDS` | `300` | Added to a queue's longest job timeout to give its saturation window: a queue with every slot busy and none turned over in that window fails `/health` and `/livez` (#329). With the default timeouts: `bytes` 1500 + 300 = 1800 s, `default` 3000 + 300 = 3300 s. At least `60`. |
 | `QUEUE_SCHEMA` | `procrastinate` | PostgreSQL schema owned by Procrastinate |
 | `LOG_LEVEL` | `INFO` | Root log level |
 | `CREDENTIALS_MASTER_KEY` | _(unset)_ | base64-encoded 32-byte AES-256-GCM key, **identical to the app's**. Decrypts connection credentials. Absent at startup is tolerated — the connection drain/health-sweep ticks fail loudly (logged) instead of killing the process. |
@@ -493,7 +495,7 @@ DATABASE_URL=postgresql://username:password@localhost:5433/postgis uv run pytest
 ## Health endpoint
 
 `GET /health` on `HEALTH_PORT` returns `200` when the queue backend is
-reachable, `503` otherwise:
+reachable and the workers are not stuck (`liveness`, below), `503` otherwise:
 
 ```json
 {
@@ -502,6 +504,13 @@ reachable, `503` otherwise:
   "status": "ok",
   "queue": { "backend": "procrastinate", "reachable": true, "error": null },
   "heartbeat": { "count": 3, "last_run_at": "2026-07-14T12:00:00+00:00" },
+  "liveness": {
+    "heartbeat": { "stale": false, "waiting_for_slot": false, "age_seconds": 41, "threshold_seconds": 300 },
+    "queues": {
+      "default": { "capacity": 8, "in_flight": 3, "youngest_age_seconds": 2, "window_seconds": 3300, "stuck": false },
+      "bytes": { "capacity": 4, "in_flight": 4, "youngest_age_seconds": 12, "window_seconds": 1800, "stuck": false }
+    }
+  },
   "db_pool": {
     "database:5432/postgis": {
       "pool_min": 2, "pool_max": 16, "pool_size": 4,
@@ -512,6 +521,37 @@ reachable, `503` otherwise:
   "executor": { "name": "kubernetes", "reachable": true, "error": null }
 }
 ```
+
+`liveness` (#329) holds the two conditions that mean the workers are stuck.
+Either one makes `/health` a 503:
+
+- **`heartbeat.stale`**: the every-minute heartbeat job has not run for
+  `HEALTH_HEARTBEAT_STALE_SECONDS` (counted from process start until its
+  first tick). The `default` queue is not taking jobs, or the periodic
+  deferrer has stopped.
+  It does not count while `heartbeat.waiting_for_slot` is true: every
+  `default` slot is busy, so the tick (which runs on that queue) is waiting
+  behind long jobs. That is a busy pipeline; `queues.default.stuck` fails it
+  if no slot ever frees.
+- **`queues.<name>.stuck`**: every slot of the queue is busy and the youngest
+  running job started longer ago than `window_seconds` (the queue's longest
+  job timeout plus `HEALTH_SLOT_GRACE_SECONDS`), so no slot has turned over
+  in that time. A job cannot legitimately outlive its timeout, so this means
+  cancellation is not working. A full queue whose jobs keep finishing is
+  healthy. The numbers come from this process's own record of its running
+  jobs (`queue/slots.py`), not from the database.
+
+`GET /livez` is the Kubernetes liveness probe: `503` only for what a restart
+fixes. It returns the same `liveness` block with `status` (`ok` | `stuck`)
+and `database` (`reachable` | `unreachable`). A stuck queue always fails it.
+A stale heartbeat fails it only while the queue database is reachable: during
+a database outage the tick cannot run and a restart would not help, so
+`/livez` stays `200` (and `/health` is `503`). A failing check logs one
+WARNING (`liveness check failed`) with the numbers, so the reason survives the
+restart. A restart drains for 25 s, then aborts the jobs still running;
+Procrastinate requeues those per their retry settings and transfers come back
+through their stall sweeps. The heartbeat check assumes **one pipeline
+replica** (the chart pins it): see the module docstring of `health.py`.
 
 `db_pool` (M3-B) reports `psycopg_pool` stats per database, keyed by a
 redacted DSN identity (`host:port/dbname` — never the user or password). It is

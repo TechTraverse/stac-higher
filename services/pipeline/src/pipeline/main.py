@@ -176,7 +176,12 @@ async def run(settings: Settings) -> None:
 
         server = uvicorn.Server(
             uvicorn.Config(
-                create_health_app(queue, executor_status=ExecutorProbe(settings)),
+                create_health_app(
+                    queue,
+                    executor_status=ExecutorProbe(settings),
+                    heartbeat_stale_seconds=settings.health_heartbeat_stale_seconds,
+                    slot_grace_seconds=settings.health_slot_grace_seconds,
+                ),
                 host="0.0.0.0",  # container-internal bind
                 port=settings.health_port,
                 log_config=None,  # propagate uvicorn logs to our JSON handler
