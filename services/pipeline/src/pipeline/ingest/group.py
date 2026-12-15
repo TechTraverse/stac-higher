@@ -181,7 +181,6 @@ async def _group_shared_basename(
         ordered = [m for m in members if m.source_path not in appended] + [
             m for m in members if m.source_path in appended
         ]
-        result.ready.append(ReadyGroup(
-                item_id=_item_id(directory, stem, config.grouping.item_id), members=ordered
-            ))
+        item_id = _item_id(directory, stem, config.grouping.item_id)
+        result.ready.append(ReadyGroup(item_id=item_id, members=ordered))
     return result
