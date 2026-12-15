@@ -184,6 +184,35 @@ No workload needs the IRSA toggle for a library gap. The toggle remains for the 
 
 **Migrations as a command**: `node app/dist/server/migrate.mjs` in the app image (`npm run migrate --workspace app` locally after a build) applies `runMigrations()` and exits 0/1. It is used by the chart's app-migrate Job. The first-request path stays (advisory-locked, so both can race safely).
 
+**Migration 037 on a large database.** 037 adds five partial indexes to `ingest_files` and `delivery_log` (#226). Migrations run in one transaction, so they are built with a plain `CREATE INDEX`: reads continue, but every write to the table waits until the migration commits, and each build reads its whole table once. That is milliseconds on a small table and minutes at tens of millions of rows. On a database that size, build them by hand **before** deploying the release that carries 037, one statement at a time, outside a transaction:
+
+```sql
+CREATE INDEX CONCURRENTLY IF NOT EXISTS ingest_files_stalled_idx
+  ON stac_higher.ingest_files (status, updated_at)
+  WHERE status IN ('fetching', 'stored', 'extracting', 'failed');
+CREATE INDEX CONCURRENTLY IF NOT EXISTS ingest_files_link_status_idx
+  ON stac_higher.ingest_files (association_id, status)
+  WHERE status IN ('settled', 'failed');
+CREATE INDEX CONCURRENTLY IF NOT EXISTS delivery_log_stalled_idx
+  ON stac_higher.delivery_log (updated_at)
+  WHERE status IN ('pending', 'delivering');
+CREATE INDEX CONCURRENTLY IF NOT EXISTS delivery_log_outstanding_idx
+  ON stac_higher.delivery_log (association_id, (COALESCE(item_created_at, created_at)))
+  WHERE status IN ('pending', 'delivering', 'failed');
+CREATE INDEX CONCURRENTLY IF NOT EXISTS delivery_log_dead_idx
+  ON stac_higher.delivery_log (association_id)
+  WHERE status = 'dead';
+```
+
+The migration's `IF NOT EXISTS` then finds them and does nothing. A concurrent build that fails leaves an **invalid** index under the same name, which `IF NOT EXISTS` also accepts: check, and drop and rebuild any row this returns.
+
+```sql
+SELECT c.relname FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+ WHERE NOT i.indisvalid AND i.indrelid IN ('stac_higher.ingest_files'::regclass, 'stac_higher.delivery_log'::regclass);
+```
+
+These statements must stay identical to the migration's (`record-table-indexes-migration.test.ts` pins the migration's text).
+
 ## Deployment: process runs on a cluster (K-5)
 
 On a cluster there is no socket proxy. `PROCESS_EXECUTOR=kubernetes` (set by

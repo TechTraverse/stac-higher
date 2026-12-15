@@ -128,6 +128,65 @@ delivery needs real items, i.e. a `setup --deliver` plus a `feed`.
   since process start, so a lifetime mean hides exactly the improvement a load
   run is trying to see.
 
+## Record-table index probe (#226)
+
+`pipeline.loadgen.index_probe` answers one question: with a few million rows
+in `ingest_files` and `delivery_log`, does each statement the pipeline runs
+every minute still find its rows through an index? It needs no object store
+and no running pipeline, only a database.
+
+**Use a scratch database**, not the stack's. The seeded rows look like live
+work, and a pipeline attached to the same database would sweep the stalled
+ones and alert on the failed ones within a minute. `seed` refuses a database
+that holds other enabled associations (`--force` overrides). A scratch
+database on the compose Postgres server:
+
+```sh
+# repo root: create it and give it the app's schema (ADR 0001)
+psql postgresql://username:password@localhost:5433/postgis -c 'CREATE DATABASE idxprobe'
+DATABASE_URL=postgresql://username:password@localhost:5433/idxprobe npm run db:migrate
+
+cd services/pipeline
+export DATABASE_URL=postgresql://username:password@localhost:5433/idxprobe
+
+# seed 3,000,000 rows per table, EXPLAIN (ANALYZE, BUFFERS) every statement
+# with and without migration 037's indexes, then delete the rows
+uv run python -m pipeline.loadgen.index_probe --label p1 run --baseline | tee idxprobe.txt
+
+# afterwards, from the repo root
+psql postgresql://username:password@localhost:5433/postgis -c 'DROP DATABASE idxprobe'
+```
+
+`seed`, `explain` and `teardown` are also separate subcommands (`run --keep`
+leaves the rows for another `explain`). `--rows` and `--links` size the seed;
+`--summary-only` drops the plans and prints just the table. Keep `--rows` at
+a million or more: on a small table a sequential scan is the right plan for
+some of these statements (at 100,000 rows the delivery stall sweep's join
+back to the table is one), and the probe reports it as a failure.
+
+What it seeds, per table: rows spaced as if they arrived at 30 a second,
+almost all finished (`itemized` / `delivered`); the newest few thousand in
+flight; a few old rows stuck in each in-flight status; standing failures and
+dead letters; and, in the ledger, 2 % of paths with a superseded version 1.
+
+What it prints: each plan, then one line per statement with its execution
+time, the pages it touched, the indexes it used and `ok` or `FAIL`. It exits
+1 if a statement reads either table with a sequential scan or misses the
+index it is meant to use. The statements are the repos' own SQL constants
+(`ingest/repo.py`, `delivery/repo.py`, `flow/repo.py`), so the probe cannot
+drift from what runs; the `UPDATE`s run for real inside a savepoint that is
+rolled back.
+
+`--baseline` first repeats the run inside a transaction that drops the five
+indexes and is rolled back. That holds an exclusive lock on both tables for
+the whole baseline: one more reason for a scratch database.
+
+`W1` / `W2` time a batch of status changes by primary key, to show what the
+extra indexes cost a writer. Read them loosely: a freshly seeded table has
+full pages, so neither run gets heap-only updates, which is where the real
+difference is. The pipeline's own throughput (`feed` + `watch`, above) on a
+branch with and without 037 is the measure of that.
+
 ## What the harness does NOT do
 
 - It does not create the `stac_higher` schema (the app owns that DDL).

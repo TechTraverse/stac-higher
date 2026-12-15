@@ -77,7 +77,7 @@ measurement (below) is the evidence for the PR.
 | I5 | `list_ledger_by_status` (`:379`), called by GROUP (`ingest/group.py:107`) with `settled` | per due link, every poll (≥ 1 min) | latest version per path of one link, in one status | reads + sorts the link's whole history | ✎ `ingest_files_link_status_idx`, then the unique index per row |
 | I6 | `list_terminal_ingest_failures` (`flow/repo.py:277`) | every minute (monitor) | latest version, `failed`, `retries >= max`, enabled live link | reads every row of the table | ✎ `ingest_files_link_status_idx` (or `…_stalled_idx`), then the unique index |
 | I7 | `list_dead_process_runs` (`flow/repo.py:341`) | every minute (monitor) | latest version, `failed`, `extract_run_id IS NOT NULL` | reads every row of the table | ✎ same as I6 |
-| I8 | `get_latest_ledger` in discovery (`ingest/discover.py:193`) | per listed file, every poll | `association_id = … AND source_path = … ORDER BY version DESC LIMIT 1` | unique index, one round trip per file | ✎ unique index, one round trip per 1,000 files (`get_latest_ledger_many`) |
+| I8 | `get_latest_ledger` in discovery (`ingest/discover.py:193`) | per listed file, every poll | `association_id = … AND source_path = … ORDER BY version DESC LIMIT 1` | unique index (or its `(association_id, source_path)` prefix index), one round trip per file | ✎ same index probes, one round trip per 1,000 files (`get_latest_ledger_many`) |
 | I9 | `get_latest_ledger` in FETCH / ITEMIZE (`fetch.py:83,194`, `itemize.py:316`) | per job | as I8 | unique index | unchanged |
 | I10 | `listIngestFiles` (app, `ingest-files.ts:158`) | every 30 s while the failed-files panel is open | one link, one status (`failed` / `abandoned`), latest version, newest first | link index, filter on the heap | `failed`: `ingest_files_link_status_idx`. `abandoned`: unchanged (not in flight; see "Not changed") |
 | I11 | item lookups by `item_id` (`delivery/repo.py:333`, `process/repo.py:1408–1460`, app `storage/reference.ts`) | per delivery / per run / per asset request | `item_id = …` | `ingest_files_item_idx` | unchanged |
@@ -288,7 +288,7 @@ wants its own plan evidence). Follow-up text is in the report.
     equal fakes and compare ledgers and counters);
   - an empty listing (and a listing where everything is filtered out) makes
     the batched call with nothing, or not at all, and writes nothing.
-- `tests/test_ingest_repo_fake.py` or the existing fake suite:
+- `tests/test_ingest_discover.py` also: the fake's
   `get_latest_ledger_many` equals `{p: get_latest_ledger(p)}` for: empty
   input, unknown paths (absent), several versions (highest wins), another
   link's rows with the same path (ignored), duplicate inputs.
@@ -301,14 +301,16 @@ wants its own plan evidence). Follow-up text is in the report.
   - `list_terminal_ingest_failures` / `list_dead_process_runs` keep their
     #75 semantics (the existing `test_integration_dead_extractor_runs.py`
     covers the second; add the superseded-failure case for the first);
-  - with `enable_seqscan = off`, the plan of each every-minute statement
-    names its 037 index (proves the partial-index predicates match the real
-    SQL, on a table too small for the planner to choose them by cost).
+  - each every-minute statement, planned against an empty temporary copy
+    of its table that carries only the index it is meant to use (definitions
+    read from the migrated database) with `enable_seqscan = off`, uses that
+    index. This proves the partial-index predicates match the real SQL
+    without depending on table size and without touching a live table.
 - `tests/test_loadgen_index_probe.py` (fakes only): the probe's query list
   covers every statement constant; the seed plan's row arithmetic; a plan
   with a sequential scan on either table fails the check.
 - `app/src/__tests__/record-table-indexes-migration.test.ts` (new): 037
-  exists and is the last entry; the five indexes with their columns and
+  exists after 035; the five indexes with their columns and
   predicates; `IF NOT EXISTS` on each; no `CONCURRENTLY`; `lock_timeout` set
   first and reset last; every status named in a predicate is in the
   `ingest-file-status.json` fixture (ingest) or 008's CHECK (delivery).
