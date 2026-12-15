@@ -76,6 +76,9 @@ class FakeIngestRepo(IngestRepo):
     now: dt.datetime = EPOCH
     _next_id: int = 1
     set_ledger_status_many_calls: int = 0
+    #: #226: how DISCOVER reads the ledger (one batched call, not one per file).
+    get_latest_ledger_calls: int = 0
+    get_latest_ledger_many_calls: list[list[str]] = field(default_factory=list)
     #: per-row bounded-retry counters (mirrors ingest_files.retries, I-52).
     retries: dict[str, int] = field(default_factory=dict)
     #: per-association flow_stats rollup, same pure math as PgIngestRepo (M2-A).
@@ -103,8 +106,23 @@ class FakeIngestRepo(IngestRepo):
     async def get_latest_ledger(
         self, association_id: str, source_path: str
     ) -> LedgerEntry | None:
+        self.get_latest_ledger_calls += 1
         versions = self._versions(association_id, source_path)
         return max(versions, key=lambda r: r.version) if versions else None
+
+    async def get_latest_ledger_many(
+        self, association_id: str, source_paths: Sequence[str]
+    ) -> dict[str, LedgerEntry]:
+        self.get_latest_ledger_many_calls.append(list(source_paths))
+        wanted = set(source_paths)
+        latest: dict[str, LedgerEntry] = {}
+        for r in self.rows.values():
+            if r.association_id != association_id or r.source_path not in wanted:
+                continue
+            cur = latest.get(r.source_path)
+            if cur is None or r.version > cur.version:
+                latest[r.source_path] = r
+        return latest
 
     async def list_ledger_by_status(
         self, association_id: str, status: str

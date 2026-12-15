@@ -1890,6 +1890,62 @@ const MIGRATIONS = [
         WHERE replay_requested_at IS NOT NULL AND resolved_at IS NULL;
     `,
   },
+  {
+    // #226: the pipeline's every-minute reads of the two record tables find
+    // their rows through an index sized by the work in flight, not by the
+    // history kept. Each index is PARTIAL on the statuses its queries ask
+    // for; `itemized` and `delivered`, where nearly every row ends, are in
+    // none of them. The queries (constants in the pipeline's ingest/repo.py,
+    // delivery/repo.py and flow/repo.py; plans checked by
+    // tests/test_integration_record_tables.py):
+    //
+    //   ingest_files_stalled_idx      the four recovery sweeps: one status,
+    //                                 rows older than a stall window
+    //   ingest_files_link_status_idx  GROUP's `settled` files of one link;
+    //                                 the monitor's and the app's `failed`
+    //                                 files per link
+    //   delivery_log_stalled_idx      the delivery stall sweep, oldest first
+    //   delivery_log_outstanding_idx  the monitor's "is anything for this
+    //                                 link outstanding past its window";
+    //                                 the expression is that query's
+    //   delivery_log_dead_idx         the monitor's dead-letter count per link
+    //
+    // A query's status list and an index's WHERE have to agree, or the
+    // planner cannot use the index: change them together.
+    //
+    // Locking and cost: all pending migrations share one transaction, so
+    // CREATE INDEX CONCURRENTLY is not available here. A plain CREATE INDEX
+    // takes SHARE on its table: reads go on, every write waits until the
+    // migration transaction COMMITs. lock_timeout (the 029 pattern, reset
+    // before the entry ends) bounds the wait to GET that lock behind a
+    // pipeline transaction; it does not bound the build. Each statement reads
+    // its whole table once (two passes over ingest_files, three over
+    // delivery_log): milliseconds on a small table, minutes at tens of
+    // millions of rows, with ingest and delivery writes queued meanwhile.
+    // On a large live database, build the five by hand first with
+    // CREATE INDEX CONCURRENTLY IF NOT EXISTS (docs/backend.md, "Migration
+    // 037 on a large database"); IF NOT EXISTS then makes this entry a no-op.
+    name: "037_record_table_status_indexes",
+    sql: `
+      SET LOCAL lock_timeout = '10s';
+      CREATE INDEX IF NOT EXISTS ingest_files_stalled_idx
+        ON stac_higher.ingest_files (status, updated_at)
+        WHERE status IN ('fetching', 'stored', 'extracting', 'failed');
+      CREATE INDEX IF NOT EXISTS ingest_files_link_status_idx
+        ON stac_higher.ingest_files (association_id, status)
+        WHERE status IN ('settled', 'failed');
+      CREATE INDEX IF NOT EXISTS delivery_log_stalled_idx
+        ON stac_higher.delivery_log (updated_at)
+        WHERE status IN ('pending', 'delivering');
+      CREATE INDEX IF NOT EXISTS delivery_log_outstanding_idx
+        ON stac_higher.delivery_log (association_id, (COALESCE(item_created_at, created_at)))
+        WHERE status IN ('pending', 'delivering', 'failed');
+      CREATE INDEX IF NOT EXISTS delivery_log_dead_idx
+        ON stac_higher.delivery_log (association_id)
+        WHERE status = 'dead';
+      SET LOCAL lock_timeout TO DEFAULT;
+    `,
+  },
 ];
 
 // Idempotent reconcile: attach the outbox trigger to pgstac.items whenever that
