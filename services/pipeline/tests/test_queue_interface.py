@@ -235,3 +235,21 @@ async def test_retry_stalled_skips_live_jobs_and_other_tasks(queue: InMemoryQueu
     await queue.run_pending()
     assert seen == [0]  # neither itself (live) nor another task's stranded job
     assert [j.status for j in queue.jobs] == ["running", "done"]
+
+
+async def test_retry_stalled_without_a_name_recovers_every_task(queue: InMemoryQueue):
+    """#227: the minute recovery asks for every task, not one name."""
+    ran: list[str] = []
+    queue.register_task(
+        lambda: ran.append("trigger"), name="jobs.trigger", timeout_seconds=None
+    )
+    queue.register_task(
+        lambda: ran.append("finalize"), name="jobs.finalize", timeout_seconds=None
+    )
+    trigger = await queue.enqueue("jobs.trigger", {})
+    finalize = await queue.enqueue("jobs.finalize", {})
+    queue.strand(trigger.job_id)
+    queue.strand(finalize.job_id)
+    assert await queue.retry_stalled() == 2
+    await queue.run_pending()
+    assert sorted(ran) == ["finalize", "trigger"]

@@ -145,9 +145,10 @@ class QueueBackend(abc.ABC):
         """Enqueue many jobs of the same task in one backend round trip."""
 
     @abc.abstractmethod
-    async def retry_stalled(self, job_name: str) -> int:
-        """Hand ``job_name`` jobs that a dead worker left running back to the
-        queue; returns how many were handled.
+    async def retry_stalled(self, job_name: str | None = None) -> int:
+        """Hand jobs that a dead worker left running back to the queue --
+        every task's when ``job_name`` is None, else that task's only;
+        returns how many were handled.
 
         A dead worker's job keeps its ``lock`` forever otherwise, so every
         later same-lock job waits behind it. If a waiting job already holds
@@ -157,7 +158,8 @@ class QueueBackend(abc.ABC):
 
         Recovery of one job is capped: the Procrastinate backend closes a
         stalled job failed instead of requeueing it once it has been
-        recovered ``MAX_STALLED_ATTEMPTS`` (3) times. That bounds requeues of
+        recovered ``MAX_STALLED_ATTEMPTS`` (3) times (the same ``attempts``
+        budget ``RetrySpec`` retries and timeouts spend). That bounds requeues of
         that job only; it does not stop a crash loop when the caller
         re-enqueues the same work as a fresh job, so crash-loop protection
         belongs on the work's own ledger. A job that cannot be touched (it
