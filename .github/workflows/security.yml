@@ -63,7 +63,20 @@ jobs:
       - name: pip-audit against uv.lock
         run: |
           uv export --format requirements-txt --no-dev --no-emit-project -o /tmp/requirements.txt
-          uvx pip-audit -r /tmp/requirements.txt --disable-pip
+          # #318 (docs/ISSUES.md I-204): three orjson advisories with no fixed
+          # release (unfixed upstream as of 3.13.0; every older version carries
+          # at least two). orjson arrives through pypgstac and is on the
+          # catalog write path, so this is an accepted, dated risk, not a
+          # dismissal. The ignore lapses by itself: after ORJSON_IGNORE_UNTIL
+          # the audit runs without it and fails again unless orjson was fixed
+          # and the lock bumped. Do not extend the date without re-reading #318.
+          ORJSON_IGNORE_UNTIL=2026-12-31
+          ignores=()
+          if [[ "$(date -u +%F)" < "$ORJSON_IGNORE_UNTIL" || "$(date -u +%F)" == "$ORJSON_IGNORE_UNTIL" ]]; then
+            ignores=(--ignore-vuln PYSEC-2026-4403 --ignore-vuln PYSEC-2026-4405 --ignore-vuln PYSEC-2026-4406)
+            echo "::warning title=orjson advisories ignored until $ORJSON_IGNORE_UNTIL::PYSEC-2026-4403, -4405, -4406 have no fixed release. See issue 318."
+          fi
+          uvx pip-audit -r /tmp/requirements.txt --disable-pip "${ignores[@]}"
       - name: pip-audit against infra/cube-server's uv.lock (Z-7)
         working-directory: infra/cube-server
         run: |

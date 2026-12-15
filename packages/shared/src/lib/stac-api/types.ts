@@ -132,12 +132,16 @@ export class StacApiError extends Error {
   /**
    * `detail` is the server's explanation, as sent: a string, a validation
    * list, other JSON or absent. Its readable form is appended to `message`, so
-   * every toast and error panel that shows `err.message` includes it.
+   * every toast and error panel that shows `err.message` includes it. `code`
+   * is the catalog's own error code, when it sent one.
    */
   constructor(
     message: string,
     public status: number,
     public detail?: unknown,
+    /** The catalog's machine-readable error code, when its body carried one
+     * (stac-fastapi: `{ code, description }`). */
+    public code?: string,
   ) {
     const readable = formatStacErrorDetail(detail);
     super(readable && !message.includes(readable) ? `${message}: ${readable}` : message);

@@ -44,7 +44,9 @@ class _FakeSFTP:
     async def makedirs(self, path, exist_ok=False):
         self.log.append(("makedirs", path, exist_ok))
 
-    def open(self, path, mode):
+    async def open(self, path, mode):
+        # asyncssh's open is awaitable as well as an async context manager;
+        # the adapter awaits it so the open alone can be bounded (#224).
         self.log.append(("open", path, mode))
         return _FakeFile(self.log)
 

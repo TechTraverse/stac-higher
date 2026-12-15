@@ -22,8 +22,21 @@ Env contract (documented in README.md):
   queue (ingest FETCH/ITEMIZE, deliver — the jobs that hold object bytes or a
   GDAL cache; default 4). The ``default`` queue runs everything else with the
   remainder. At least 1, and less than ``WORKER_CONCURRENCY``.
+- ``JOB_TIMEOUT_SECONDS`` / ``TRANSFER_JOB_TIMEOUT_SECONDS`` /
+  ``PROCESS_JOB_TIMEOUT_SECONDS`` — how long one job attempt may run before it
+  is cancelled (#224): most jobs / the jobs that move whole objects (FETCH,
+  ITEMIZE, deliver, both finalize jobs) / the process run tick and immediate
+  run. Each must stay
+  ``JOB_TIMEOUT_MARGIN_SECONDS`` below the stall window that re-drives the
+  same work, or start-up fails (``check_job_timeouts``).
 - ``FLOW_STATS_FLUSH_SECONDS`` — how long ITEMIZE's per-item flow_stats deltas
   are summed in memory before one rollup write per association (default 2.0).
+- ``QUEUE_DELETE_JOBS`` — the workers' per-job deletion policy (M3-G): ``never`` |
+  ``successful`` (default) | ``always``.
+- ``QUEUE_RETENTION_HOURS`` — the hourly retention job prunes succeeded /
+  cancelled / aborted jobs older than this (M3-G, default 24).
+- ``QUEUE_FAILED_RETENTION_HOURS`` — failed jobs older than this are pruned
+  (default 720 = 30 days); ``0`` keeps failed jobs forever.
 - ``GDAL_CACHEMAX`` — GDAL block-cache ceiling in MB for EXTRACT's raster reads
   (M3-C, default 64). GDAL reads this variable natively; the pipeline also
   passes it into every ``rasterio.Env``.
@@ -366,6 +379,45 @@ DEFAULT_WORKER_BYTES_CONCURRENCY = 4
 #: ~2 ms behind the others — a serialization point, not a throughput ceiling.
 DEFAULT_FLOW_STATS_FLUSH_SECONDS = 2.0
 
+# --- Job timeouts (#224) ------------------------------------------------------
+#: One attempt of a job is cancelled past its timeout (queue/timeouts.py).
+#: Without one, a handler awaiting a dead socket holds its slot for good:
+#: Procrastinate's stalled-job recovery only sees dead WORKERS, and the
+#: ledger sweeps re-drive the work while the hung job still runs. Each value
+#: must sit at least the margin below the stall window that re-drives the same
+#: rows, so the job is gone before its work comes back (check_job_timeouts).
+#:
+#: Every job not listed below: the periodic ticks, the cheap `default`-queue
+#: tasks and webhook_notify (bounded by WEBHOOK_STALL_SECONDS, 900 s).
+DEFAULT_JOB_TIMEOUT_SECONDS = 600
+#: Jobs that move whole objects: the `bytes` queue (FETCH, ITEMIZE, deliver)
+#: and both finalize jobs (push and process-run publish, staging → canonical).
+#: Bounded by INGEST_FETCH_STALL_SECONDS, INGEST_STORED_STALL_SECONDS,
+#: DELIVERY_STALL_SECONDS and FINALIZE_STALE_SECONDS (1800 s each); those
+#: sweeps measure from a stamp the job writes after it starts, so a job past
+#: this is dead before its rows are re-driven. Raise it together with them
+#: for very large single transfers.
+DEFAULT_TRANSFER_JOB_TIMEOUT_SECONDS = 1500
+#: process_run_tick / process_run_now: submit-and-return (K-4), but on the way
+#: they stage inputs and may pull an image (up to 900 s), for up to RUN_BATCH
+#: runs. Bounded by PROCESS_RUN_STALL_SECONDS (3600 s).
+DEFAULT_PROCESS_JOB_TIMEOUT_SECONDS = 3000
+#: How far below its stall window a timeout must sit: one sweep tick (the
+#: sweeps run every minute) plus clock skew between worker and database.
+JOB_TIMEOUT_MARGIN_SECONDS = 120
+
+# --- Queue-table retention (M3-G, spec §3 / S-F) ---
+# Procrastinate keeps every finished job and its ~3 events forever unless told
+# otherwise: ~660 B/job, ~7 GB/day at the M3 budget, on the catalog's instance.
+# The worker deletes SUCCEEDED jobs as they finish; the hourly retention job
+# prunes stragglers and, after a long window, failed jobs (an operator's
+# debugging history — kept, but not forever).
+QUEUE_DELETE_JOB_CONDITIONS = ("never", "successful", "always")
+DEFAULT_QUEUE_DELETE_JOBS = "successful"
+DEFAULT_QUEUE_RETENTION_HOURS = 24
+#: 0 = never prune failed jobs.
+DEFAULT_QUEUE_FAILED_RETENTION_HOURS = 720
+
 
 def _parse_bool(raw: str | None, default: bool) -> bool:
     if raw is None:
@@ -605,6 +657,15 @@ def _parse_worker_concurrency(env: dict[str, str]) -> tuple[int, int]:
     return total, bytes_slots
 
 
+def _parse_queue_delete_jobs(raw: str) -> str:
+    value = raw.strip().lower()
+    if value not in QUEUE_DELETE_JOB_CONDITIONS:
+        raise ValueError(
+            f"QUEUE_DELETE_JOBS must be one of {QUEUE_DELETE_JOB_CONDITIONS}, got {raw!r}"
+        )
+    return value
+
+
 def _parse_flush_seconds(raw: str | None) -> float:
     value = float(raw) if raw is not None else DEFAULT_FLOW_STATS_FLUSH_SECONDS
     if value <= 0:
@@ -835,6 +896,15 @@ class Settings:
     worker_concurrency: int = DEFAULT_WORKER_CONCURRENCY
     worker_bytes_concurrency: int = DEFAULT_WORKER_BYTES_CONCURRENCY
     flow_stats_flush_seconds: float = DEFAULT_FLOW_STATS_FLUSH_SECONDS
+    #: Job timeouts (#224) — see the DEFAULT_*JOB_TIMEOUT_SECONDS constants.
+    job_timeout_seconds: int = DEFAULT_JOB_TIMEOUT_SECONDS
+    transfer_job_timeout_seconds: int = DEFAULT_TRANSFER_JOB_TIMEOUT_SECONDS
+    process_job_timeout_seconds: int = DEFAULT_PROCESS_JOB_TIMEOUT_SECONDS
+    #: Queue-table retention (M3-G) — see the DEFAULT_QUEUE_* constants.
+    queue_delete_jobs: str = DEFAULT_QUEUE_DELETE_JOBS
+    queue_retention_hours: int = DEFAULT_QUEUE_RETENTION_HOURS
+    #: 0 = never prune failed jobs.
+    queue_failed_retention_hours: int = DEFAULT_QUEUE_FAILED_RETENTION_HOURS
     #: Memory envelope (M3-C) — see the DEFAULT_GDAL_CACHEMAX_MB /
     #: DEFAULT_FETCH_* constants.
     gdal_cachemax_mb: int = DEFAULT_GDAL_CACHEMAX_MB
@@ -852,7 +922,7 @@ class Settings:
         worker_concurrency, worker_bytes_concurrency = _parse_worker_concurrency(env)
         process_executor = _parse_process_executor(env.get("PROCESS_EXECUTOR"))
         staging_access_key, staging_secret_key = _parse_staging_keys(env)
-        return cls(
+        settings = cls(
             database_url=env.get("DATABASE_URL", DEFAULT_DATABASE_URL),
             health_port=int(env.get("HEALTH_PORT", str(DEFAULT_HEALTH_PORT))),
             queue_schema=env.get("QUEUE_SCHEMA", DEFAULT_QUEUE_SCHEMA),
@@ -1039,12 +1109,81 @@ class Settings:
             worker_concurrency=worker_concurrency,
             worker_bytes_concurrency=worker_bytes_concurrency,
             flow_stats_flush_seconds=_parse_flush_seconds(env.get("FLOW_STATS_FLUSH_SECONDS")),
+            queue_delete_jobs=_parse_queue_delete_jobs(
+                env.get("QUEUE_DELETE_JOBS", DEFAULT_QUEUE_DELETE_JOBS)
+            ),
+            queue_retention_hours=int(
+                env.get("QUEUE_RETENTION_HOURS", str(DEFAULT_QUEUE_RETENTION_HOURS))
+            ),
+            queue_failed_retention_hours=int(
+                env.get(
+                    "QUEUE_FAILED_RETENTION_HOURS", str(DEFAULT_QUEUE_FAILED_RETENTION_HOURS)
+                )
+            ),
             gdal_cachemax_mb=int(env.get("GDAL_CACHEMAX", str(DEFAULT_GDAL_CACHEMAX_MB))),
             fetch_chunk_bytes=int(env.get("FETCH_CHUNK_BYTES", str(DEFAULT_FETCH_CHUNK_BYTES))),
             fetch_transfer_concurrency=int(
                 env.get("FETCH_TRANSFER_CONCURRENCY", str(DEFAULT_FETCH_TRANSFER_CONCURRENCY))
             ),
+            job_timeout_seconds=_parse_positive_int(
+                "JOB_TIMEOUT_SECONDS",
+                env.get("JOB_TIMEOUT_SECONDS"),
+                DEFAULT_JOB_TIMEOUT_SECONDS,
+            ),
+            transfer_job_timeout_seconds=_parse_positive_int(
+                "TRANSFER_JOB_TIMEOUT_SECONDS",
+                env.get("TRANSFER_JOB_TIMEOUT_SECONDS"),
+                DEFAULT_TRANSFER_JOB_TIMEOUT_SECONDS,
+            ),
+            process_job_timeout_seconds=_parse_positive_int(
+                "PROCESS_JOB_TIMEOUT_SECONDS",
+                env.get("PROCESS_JOB_TIMEOUT_SECONDS"),
+                DEFAULT_PROCESS_JOB_TIMEOUT_SECONDS,
+            ),
         )
+        check_job_timeouts(settings)
+        return settings
+
+
+def job_timeout_bounds(settings: Settings) -> list[tuple[str, int, str, int]]:
+    """Every (timeout setting, value, stall setting, value) pair where the
+    timeout must sit JOB_TIMEOUT_MARGIN_SECONDS below the stall window (#224).
+
+    One table, read by ``check_job_timeouts`` at start-up and by the guard test
+    that checks every registered job against it.
+    """
+    return [
+        ("JOB_TIMEOUT_SECONDS", settings.job_timeout_seconds,
+         "WEBHOOK_STALL_SECONDS", settings.webhook_stall_seconds),
+        ("TRANSFER_JOB_TIMEOUT_SECONDS", settings.transfer_job_timeout_seconds,
+         "INGEST_FETCH_STALL_SECONDS", settings.ingest_fetch_stall_seconds),
+        ("TRANSFER_JOB_TIMEOUT_SECONDS", settings.transfer_job_timeout_seconds,
+         "INGEST_STORED_STALL_SECONDS", settings.ingest_stored_stall_seconds),
+        ("TRANSFER_JOB_TIMEOUT_SECONDS", settings.transfer_job_timeout_seconds,
+         "DELIVERY_STALL_SECONDS", settings.delivery_stall_seconds),
+        ("TRANSFER_JOB_TIMEOUT_SECONDS", settings.transfer_job_timeout_seconds,
+         "FINALIZE_STALE_SECONDS", settings.finalize_stale_seconds),
+        ("PROCESS_JOB_TIMEOUT_SECONDS", settings.process_job_timeout_seconds,
+         "PROCESS_RUN_STALL_SECONDS", settings.process_run_stall_seconds),
+    ]
+
+
+def check_job_timeouts(settings: Settings) -> None:
+    """Refuse a job timeout that a ledger sweep would overtake (#224).
+
+    A sweep re-drives rows older than its stall window. If the job that owns
+    them can still be running then, the same work runs twice. Raised at
+    start-up, like the other cross-setting checks, so widening one setting
+    without the other fails loudly instead of under load.
+    """
+    for timeout_name, timeout, stall_name, stall in job_timeout_bounds(settings):
+        if timeout > stall - JOB_TIMEOUT_MARGIN_SECONDS:
+            raise ValueError(
+                f"{timeout_name} ({timeout}) must be at least"
+                f" {JOB_TIMEOUT_MARGIN_SECONDS} s below {stall_name} ({stall}),"
+                f" or the sweep re-drives work that is still running;"
+                f" lower {timeout_name} or raise {stall_name}"
+            )
 
 
 class SizingWarning(NamedTuple):

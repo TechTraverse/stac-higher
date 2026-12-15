@@ -247,9 +247,41 @@ def register(
                 },
             )
 
-    queue.register_periodic(poll, name=JOB_POLL, cron=CRON)
-    queue.register_periodic(recovery_sweep, name=JOB_RECOVERY_SWEEP, cron=CRON)
-    queue.register_task(discover, name=JOB_DISCOVER, retry=STAGE_RETRY)
-    queue.register_task(group, name=JOB_GROUP, retry=STAGE_RETRY)
-    queue.register_task(fetch, name=JOB_FETCH, retry=STAGE_RETRY, queue=QUEUE_BYTES)
-    queue.register_task(itemize, name=JOB_ITEMIZE, retry=STAGE_RETRY, queue=QUEUE_BYTES)
+    queue.register_periodic(
+        poll,
+        name=JOB_POLL,
+        cron=CRON,
+        timeout_seconds=settings.job_timeout_seconds,
+    )
+    queue.register_periodic(
+        recovery_sweep,
+        name=JOB_RECOVERY_SWEEP,
+        cron=CRON,
+        timeout_seconds=settings.job_timeout_seconds,
+    )
+    queue.register_task(
+        discover,
+        name=JOB_DISCOVER,
+        retry=STAGE_RETRY,
+        timeout_seconds=settings.job_timeout_seconds,
+    )
+    queue.register_task(
+        group,
+        name=JOB_GROUP,
+        retry=STAGE_RETRY,
+        timeout_seconds=settings.job_timeout_seconds,
+    )
+    queue.register_task(
+        fetch,
+        name=JOB_FETCH,
+        retry=STAGE_RETRY,
+        queue=QUEUE_BYTES,
+        timeout_seconds=settings.transfer_job_timeout_seconds,
+    )
+    queue.register_task(
+        itemize,
+        name=JOB_ITEMIZE,
+        retry=STAGE_RETRY,
+        queue=QUEUE_BYTES,
+        timeout_seconds=settings.transfer_job_timeout_seconds,
+    )

@@ -34,6 +34,23 @@ Saving **Edit product** re-reads the stored collection and three-way merges the 
 - Mitigated by: the next commit's publish, and the hourly maintenance republish (Z-6), which always rewrite the pipeline-owned keys of an enabled cube sink's collection.
 - Tracked in: `app/src/lib/stac-api/collectionEdit.ts` (`mergeCollectionEdit`); `CollectionForm.tsx` (`onSubmit`).
 
+### I-203 · A catalog-explained 500 on a filtered search is treated as a filter fault 🟡
+Search does not retry a 400/422, or a 500 that carries the catalog's own error `code`, when the search had a filter (#312). A 400/422 reads "The filter is invalid: <description>."; a 500 reads "The catalog could not run this filter: <description>.", because that 500 is how stac-fastapi-pgstac answers a filter that parses but cannot run (`id LIKE`), but it can equally be a statement timeout or a dropped database connection, and the wording must not claim the filter is invalid then. Such a 500 is not retried automatically, so a transient one costs the user a click: **Try Again** re-sends. The catalog's description, which is shown, names the real cause. Telling a filter fault from a transient one needs driver-specific exception names (`QueryCanceledError`, `ConnectionDoesNotExistError`, ...), which are brittle across catalogs. A 400 caused by another parameter (a hand-typed inverted bbox) also gets the filter wording, with the catalog's description naming the real field.
+- Tracked in: `app/src/lib/stac-api/search.ts` (`isFilterRejection`, `searchErrorMessage`); `app/src/lib/query/search.ts` (`searchRetry`).
+
+### I-205 · A test run's requester is forgotten when its request is pruned 🟡
+The runs list and `GET /api/processes/[id]/runs` name who requested a test
+run by reading the `process_checks` row the #55 drain links to the run
+(#256). The hourly history sweep deletes finished checks after
+`PROCESS_CHECKS_RETENTION_DAYS` (30), and from then on the run shows
+**Test run** with no requester. The audit log's `test` entry on the process
+keeps who and when, but not which run. Accepted: "who started this test
+run?" is asked about recent runs. If the requester must outlive the check,
+the drain can write a `process_runs.requested_by` column (needs a reserved
+migration number), and the read path then coalesces the column with the
+current lookup.
+- Tracked in: `app/src/lib/processes/storage.ts` (`requesterColumn`); `docs/processes.md` "Test runs".
+
 ---
 
 ## Test & infra gaps
@@ -334,6 +351,22 @@ green first run); the one behavioral catch was Astro 7 auto-daemonizing
 in the Playwright webServer env. I-8 amended (root check no longer OOMs but
 stays app-scoped-only).
 - Tracked in: `.github/workflows/security.yml` (npm-deps job).
+
+### I-204 · Three orjson advisories are ignored by `pip-audit` until 2026-12-31 🔴
+`orjson` has three advisories with **no fixed release** (unfixed upstream as of 3.13.0; every older version carries at least two): PYSEC-2026-4403 (`loads()` reuses a cached object key on a hash match, so a colliding key can land a value in the wrong field), PYSEC-2026-4405 (`loads()` on a released memoryview) and PYSEC-2026-4406 (heap overflow in `dumps()` when closing nested arrays). The pipeline does not import orjson itself; it arrives through `pypgstac`, whose loader serializes every item with `orjson.dumps` and registers `orjson.loads` as psycopg's JSON loader, so the catalog write path (`pipeline/stac/pgstac_writer.py`) runs caller-supplied item content, nested geometry arrays included, through it. Whether real items can trigger the overflow is not established. `.github/workflows/security.yml` ignores the three IDs in the pipeline audit until 2026-12-31; after that date the audit runs without the ignore and fails again unless the lock has moved to a fixed orjson.
+- Tracked in: GitHub #318.
+- Close by: bumping `services/pipeline/uv.lock` to a fixed orjson and deleting the ignore block.
+
+### I-206 · setuptools stays below 81 for the `stactools` extra, so two advisories are dismissed 🟡
+The pipeline's `stactools` extra pins `setuptools<81` (`services/pipeline/pyproject.toml`), matching `services/process-runtime/Dockerfile.stactools`, because eight of the eleven stactools packages still import `pkg_resources`, which setuptools 81 removed. The fixes are in 83.0.0 (PYSEC-2026-3447 / GHSA-h35f-9h28-mq5c) and 84.1.0 (GHSA-xmj3-9gf7-h52w), so the lock stays on 80.10.2 and both Dependabot alerts are dismissed as tolerable risk. setuptools is present only for those packages' imports at run time; nothing in the pipeline or the process-runtime image builds or installs packages from untrusted sources with it.
+- Close by: raising the pin once the stactools packages stop importing `pkg_resources`, or dropping the ones that still do.
+
+### I-207 · css-what (via svgo) and glob/minimatch (via Storybook) stay on vulnerable versions 🟢
+Two transitive chains have no fixed release in range, so their Dependabot alerts are dismissed:
+- **css-what < 8.1.0** (GHSA-2xp8-p559-r942, GHSA-9j36-46c5-8qff: stack exhaustion on deeply nested selectors; GHSA-4x64-245j-54h4: raw CSS delimiters re-emitted when serializing) arrives through `astro` → `svgo` 4.1.0 → `css-select` 6, and svgo's latest release still requires css-what ^7. svgo runs only at build time, on the repo's own SVGs; no user input reaches it. An npm `overrides` entry was tried and dropped: npm ignores a new override on an existing lockfile in a workspaces project, and forcing css-select 7 under svgo is untested upstream.
+- **glob ≤ 14.0.5 and minimatch < 11.0.8** (GHSA-qxr8-q827-836c, GHSA-c6wh-w8c3-cv3g, GHSA-g3hv-75wg-m249, GHSA-c859-jr93-m5j4: brace-expansion and pattern-amplification DoS, an `ignore` bypass, and `escape()` mismatches) arrive only through `@storybook/react-vite` 10 → `@joshwooding/vite-plugin-react-docgen-typescript` 0.7.0. This is dev-only: it runs in the Storybook build over the repo's own sources. It never calls `minimatch.escape`, and its `globSync` `ignore` list is Storybook's relative exclude patterns, whereas the glob bypass needs an absolute ignore pattern and braces in the working-directory path.
+- Close by: an svgo release on css-what 8, and the Storybook 11 upgrade (which drops the docgen plugin).
+
 
 ---
 
@@ -912,6 +945,13 @@ longer read. Residual risk, accepted for now:
 - **Cache:** each app pod caches the list for 15 s and drops it on its own
   register/delete only, so a removed catalog stays reachable through another
   pod for up to 15 s.
+- **Removal (#309):** `/catalogs` lists the registered catalogs and offers
+  Remove to operators and admins. It is a hard delete; the audit row (`delete`
+  `proxy_catalog`) names the removed `url` and `name`, and so does the register
+  row. A browser that still has the catalog with the proxy on gets the
+  not-registered message, and saving a catalog with the proxy on registers it
+  again. Operators see the audit row only if they share a group with whoever
+  removed it; admins see all.
 - **Names:** registration refuses literal private/loopback hosts only; a name
   that resolves to private space is refused at fetch time by `safeFetch`.
 - **Existing browsers:** catalogs already saved with the proxy on in someone's
@@ -1436,6 +1476,13 @@ Both sites now take `FOR NO KEY UPDATE`, which does not conflict with `FOR KEY
 SHARE` (`flow_stats` is not a key column). The 140 deliveries those failed
 jobs carried were lost — that gap is #42.
 - Tracked in: GitHub #41 (fix), #42 (the loss).
+
+### I-202 · A timed-out transfer is retried by its stall sweep, up to 30 min later; threads run on after the timeout 🟡
+Every job now has a timeout (#224): one attempt is cancelled past it and fails with `JobTimedOut`. Two things a timeout does **not** do:
+- **For transfers, the queue's own retry is a no-op.** FETCH and `deliver` claim their ledger rows with a compare-and-set (`settled → fetching`, `mark_delivering`) and catch `Exception` per row. A cancellation is a `BaseException`, so it skips that handler and leaves the row `fetching` / `delivering`. The retried job then loses the compare-and-set and does nothing. The row comes back through its stall sweep (`INGEST_FETCH_STALL_SECONDS`, `DELIVERY_STALL_SECONDS`, `FINALIZE_STALE_SECONDS`: 30 min from the claim). The timeout's job is to free the slot and to be dead before that sweep, which start-up enforces (`check_job_timeouts`). Marking the row `failed` on cancellation would bring the retry down to the failed-retry cool-off, at the cost of awaiting a DB write inside a cancelled task. Not done.
+- **Work in a thread is not stopped.** `asyncio.to_thread` work (the S3 streamed upload in FETCH, GDAL reads in ITEMIZE) keeps running after its task is cancelled: the slot is freed, but the thread and its memory are held until the thread's own I/O timeouts end it (S3 `read_timeout`). `image_scan_drain` is exempt from the timeout for this reason (its scan waits in a thread, bounded by the image policy timeout; I-124).
+- Mitigated by: the stall sweeps, which already re-drive these rows; the start-up check that keeps every timeout 120 s below its sweep; `pipeline_job_runs_total{outcome="timeout"}`.
+- Tracked in: `services/pipeline/src/pipeline/queue/timeouts.py`; `config.py` (`check_job_timeouts`, `DEFAULT_*JOB_TIMEOUT_SECONDS`).
 
 ## Map page (V queue, 2026-09-07)
 

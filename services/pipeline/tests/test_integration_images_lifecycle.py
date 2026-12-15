@@ -423,42 +423,61 @@ async def test_kept_detach_and_prune_agree_on_thirteen_scans(conn):
                 log_ref=f"scans/{image_id}/s{i}/log",
             )
             scan_ids.append(scan_id)
-        newest_id = scan_ids[-1]  # i=12, the latest requested_at
-        oldest_three = scan_ids[:3]  # i=0,1,2, the three that fall outside top 10
+        # An in-flight scan ranked OUTSIDE the ten newest: its requested_at
+        # predates every done scan, so it is rank 14. 'running' (not 'pending')
+        # so a live drain cannot claim it; started_at is recent so the stalled
+        # reaper leaves it alone.
+        running_id = await _insert_scan(
+            conn,
+            image_id,
+            status="running",
+            requested_at=base - dt.timedelta(days=1),
+        )
+        await conn.execute(
+            "UPDATE stac_higher.image_scans SET started_at = now() WHERE id = %s::uuid",
+            (running_id,),
+        )
+        # last_scan_id pins the OLDEST done scan (rank 13), so the
+        # `s.id = i.last_scan_id` / `IS DISTINCT FROM i.last_scan_id` clauses
+        # are the only thing keeping it from the sweeps.
+        pinned_id = scan_ids[0]  # i=0
+        unpinned_outside = scan_ids[1:3]  # i=1,2: outside the top 10, not pinned
         await conn.execute(
             "UPDATE stac_higher.container_images SET last_scan_id = %s::uuid WHERE id = %s::uuid",
-            (newest_id, image_id),
+            (pinned_id, image_id),
         )
 
         repo = PgScanRetentionRepo(DATABASE_URL)
         kept = await repo.list_kept_scans(keep=KEEP_SCANS_PER_IMAGE)
         kept_ids = {s.scan_id for s in kept if s.image_id == image_id}
-        assert kept_ids == set(scan_ids[3:])  # the ten newest
+        # the ten newest (i=3..12), plus the pinned oldest and the running scan
+        assert kept_ids == set(scan_ids[3:]) | {pinned_id, running_id}
 
         detached = await repo.detach_pruned_refs(keep=KEEP_SCANS_PER_IMAGE)
-        assert detached == 3
+        assert detached == 2  # i=1,2; the pinned i=0 and the running scan are spared
         cur = await conn.execute(
             "SELECT id::text, findings_ref, log_ref FROM stac_higher.image_scans"
             " WHERE image_id = %s::uuid",
             (image_id,),
         )
         rows = {r[0]: (r[1], r[2]) for r in await cur.fetchall()}
-        for scan_id in oldest_three:
+        for scan_id in unpinned_outside:
             assert rows[scan_id] == (None, None)
-        for scan_id in scan_ids[3:]:
+        for scan_id in [pinned_id, *scan_ids[3:]]:
             assert rows[scan_id] != (None, None)
 
         pruned = await repo.prune_scan_rows(
             older_than=dt.datetime.now(dt.UTC), keep=KEEP_SCANS_PER_IMAGE
         )
-        assert pruned == 3
+        assert pruned == 2  # i=1,2; terminal rows only, last_scan_id excluded
         cur = await conn.execute(
             "SELECT id::text FROM stac_higher.image_scans WHERE image_id = %s::uuid",
             (image_id,),
         )
         remaining = {r[0] for r in await cur.fetchall()}
-        assert remaining == set(scan_ids[3:])  # the three oldest are gone
-        assert newest_id in remaining  # last_scan_id survives regardless of rank
+        # i=1,2 are gone; the pinned i=0 survives despite rank 13, and the
+        # in-flight running scan survives despite rank 14 (never terminal).
+        assert remaining == set(scan_ids[3:]) | {pinned_id, running_id}
     finally:
         await conn.execute(
             "DELETE FROM stac_higher.container_images WHERE reference = %s", (reference,)

@@ -33,6 +33,7 @@ from pipeline.queue.interface import (
     QueueConnectionError,
     RetrySpec,
 )
+from pipeline.queue.timeouts import with_timeout
 
 logger = logging.getLogger(__name__)
 
@@ -78,12 +79,19 @@ class ProcrastinateQueue(QueueBackend):
         # second pool); build_queue overrides max_size from the real settings.
         pool_min_size: int = 2,
         pool_max_size: int = DEFAULT_WORKER_CONCURRENCY + 4,
+        # M3-G: a ``procrastinate.jobs.DeleteJobCondition`` name — "never" |
+        # "successful" | "always". Failed jobs are kept by default.
+        delete_jobs: str = "successful",
     ) -> None:
         if not schema.isidentifier():
             raise ValueError(f"invalid schema name: {schema!r}")
         self.database_url = database_url
         self.schema = schema
+        self.delete_jobs = delete_jobs
         self._opened = False
+        #: #224: each registered job's timeout (None = exempt), for the
+        #: start-up guard test and for #329's health thresholds.
+        self.timeouts: dict[str, float | None] = {}
         self.app = procrastinate.App(
             connector=procrastinate.PsycopgConnector(
                 conninfo=database_url,
@@ -100,6 +108,7 @@ class ProcrastinateQueue(QueueBackend):
         func: JobHandler,
         *,
         name: str,
+        timeout_seconds: float | None,
         retry: RetrySpec | None = None,
         queue: str = QUEUE_DEFAULT,
     ) -> None:
@@ -112,13 +121,20 @@ class ProcrastinateQueue(QueueBackend):
             if retry is not None
             else False
         )
-        # M2-H: run/duration/outcome metrics for every task, centrally.
-        self.app.task(instrument_handler(func, name), name=name, retry=strategy, queue=queue)
+        # M2-H: run/duration/outcome metrics for every task, centrally. The
+        # timeout (#224) sits inside them, so a timeout is counted as one.
+        handler = instrument_handler(with_timeout(func, name, timeout_seconds), name)
+        self.timeouts[name] = timeout_seconds
+        self.app.task(handler, name=name, retry=strategy, queue=queue)
 
-    def register_periodic(self, func: JobHandler, *, name: str, cron: str) -> None:
+    def register_periodic(
+        self, func: JobHandler, *, name: str, cron: str, timeout_seconds: float | None
+    ) -> None:
         # queueing_lock: if a previous tick is still waiting, skip instead of
         # piling up (procrastinate's periodic deferrer handles the skip).
-        task = self.app.task(instrument_handler(func, name), name=name, queueing_lock=name)
+        handler = instrument_handler(with_timeout(func, name, timeout_seconds), name)
+        self.timeouts[name] = timeout_seconds
+        task = self.app.task(handler, name=name, queueing_lock=name)
         self.app.periodic(cron=cron)(task)
 
     async def _ensure_open(self) -> None:
@@ -164,6 +180,25 @@ class ProcrastinateQueue(QueueBackend):
         await self._ensure_open()
         job_ids = await self.app.tasks[job_name].batch_defer_async(*[dict(p) for p in payloads])
         return [str(job_id) for job_id in job_ids]
+
+    async def delete_old_jobs(self, *, nb_hours: int, include_failed: bool) -> None:
+        await self._ensure_open()
+        await self.app.job_manager.delete_old_jobs(
+            nb_hours=nb_hours,
+            queue=None,
+            include_failed=include_failed,
+            include_cancelled=True,
+            include_aborted=True,
+        )
+
+    async def count_jobs_by_status(self) -> dict[str, int]:
+        await self._ensure_open()
+        # schema is validated as an identifier in __init__, so the f-string is safe.
+        rows = await self.app.job_manager.connector.execute_query_all_async(
+            f"SELECT status::text AS status, count(*) AS n "  # type: ignore[arg-type]
+            f"FROM {self.schema}.procrastinate_jobs GROUP BY status"
+        )
+        return {str(r["status"]): int(r["n"]) for r in rows}
 
     async def retry_stalled(self, job_name: str) -> int:
         await self._ensure_open()
@@ -332,6 +367,7 @@ class ProcrastinateQueue(QueueBackend):
                     install_signal_handlers=False,
                     shutdown_graceful_timeout=SHUTDOWN_GRACEFUL_TIMEOUT_SECONDS,
                     stalled_worker_timeout=STALLED_WORKER_SECONDS,
+                    delete_jobs=self.delete_jobs,
                 )
             )
             bytes_task = asyncio.create_task(
@@ -342,6 +378,7 @@ class ProcrastinateQueue(QueueBackend):
                     install_signal_handlers=False,
                     shutdown_graceful_timeout=SHUTDOWN_GRACEFUL_TIMEOUT_SECONDS,
                     stalled_worker_timeout=STALLED_WORKER_SECONDS,
+                    delete_jobs=self.delete_jobs,
                 )
             )
 

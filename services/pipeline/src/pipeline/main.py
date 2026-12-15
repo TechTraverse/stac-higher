@@ -42,6 +42,7 @@ from pipeline.jobs import (
     pgstac_drain,
     process,
     process_checks,
+    queue_retention,
     staging_cleanup,
 )
 from pipeline.log import configure_logging
@@ -60,6 +61,7 @@ def build_queue(settings: Settings) -> ProcrastinateQueue:
         settings.database_url,
         schema=settings.queue_schema,
         pool_max_size=settings.worker_concurrency + 4,
+        delete_jobs=settings.queue_delete_jobs,
     )
     heartbeat.register(queue)
     # Phase 2 connection bridge (ADR 0004): drain user-requested tests + sweep.
@@ -86,6 +88,9 @@ def build_queue(settings: Settings) -> ProcrastinateQueue:
     # M2-G: §6 hygiene — hourly retention sweeps for the UNIQUE-keyed history
     # tables (partitioning covers item_events/audit_log — ADR 0012).
     history.register(queue, settings)
+    # M3-G: prune Procrastinate's own tables (hourly :41), keeping failures
+    # for QUEUE_FAILED_RETENTION_HOURS; sets the pipeline_queue_jobs_rows gauge.
+    queue_retention.register(queue, settings)
     # Phase 7 (P7-E): push-ingest finalize — staged items move staging →
     # canonical through the ADR 0014 seam; plus the §6.4 recovery sweep.
     finalize.register(queue, settings)

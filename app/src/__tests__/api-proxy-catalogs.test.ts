@@ -60,7 +60,7 @@ function call(
 beforeEach(() => {
   mockList.mockReset().mockResolvedValue([cat]);
   mockRegister.mockReset().mockResolvedValue({ catalog: cat, created: true });
-  mockDelete.mockReset().mockResolvedValue(true);
+  mockDelete.mockReset().mockResolvedValue({ url: cat.url, name: cat.name });
 });
 
 describe("GET /api/proxy-catalogs", () => {
@@ -130,24 +130,95 @@ describe("POST /api/proxy-catalogs", () => {
   });
 });
 
+describe("POST /api/proxy-catalogs audit detail (#309)", () => {
+  async function register(auth: AuthContext, body: unknown) {
+    const locals: { auth: AuthContext; auditDetail?: Record<string, unknown> } = { auth };
+    const url = new URL("http://localhost:4321/api/proxy-catalogs");
+    const res = await POST({
+      url,
+      locals,
+      request: new Request(url, { method: "POST", body: JSON.stringify(body) }),
+    } as never);
+    return { res, locals };
+  }
+
+  it("hands the normalized URL and name to the audit row", async () => {
+    const { res, locals } = await register(authed(["operator"]), {
+      url: "HTTPS://Stac.Example.org/api/",
+      name: " Example ",
+    });
+    expect(res.status).toBe(201);
+    expect(locals.auditDetail).toEqual({ url: "https://stac.example.org/api", name: "Example" });
+  });
+
+  it("also names the URL when it was already registered (200)", async () => {
+    mockRegister.mockResolvedValue({ catalog: cat, created: false });
+    const { res, locals } = await register(authed(["admin"]), { url: cat.url });
+    expect(res.status).toBe(200);
+    expect(locals.auditDetail).toEqual({ url: cat.url, name: cat.name });
+  });
+
+  it("sets no audit detail for a refused or invalid request", async () => {
+    const member = await register(authed(["member"]), { url: cat.url });
+    expect(member.res.status).toBe(403);
+    expect(member.locals.auditDetail).toBeUndefined();
+    const bad = await register(authed(["operator"]), { url: "ftp://a.com" });
+    expect(bad.res.status).toBe(400);
+    expect(bad.locals.auditDetail).toBeUndefined();
+  });
+});
+
 describe("DELETE /api/proxy-catalogs/[id]", () => {
-  it("401s anonymous, 403s a member", async () => {
-    expect((await call(DELETE, anon)).status).toBe(401);
-    const res = await call(DELETE, authed(["member"]));
+  async function remove(auth: AuthContext, id = ID) {
+    const locals: { auth: AuthContext; auditDetail?: Record<string, unknown> } = { auth };
+    const url = new URL(`http://localhost:4321/api/proxy-catalogs/${id}`);
+    const res = await DELETE({
+      url,
+      locals,
+      params: { id },
+      request: new Request(url, { method: "DELETE" }),
+    } as never);
+    return { res, locals };
+  }
+
+  it("401s anonymous and 403s a member; removes nothing", async () => {
+    expect((await remove(anon)).res.status).toBe(401);
+    const { res, locals } = await remove(authed(["member"]));
     expect(res.status).toBe(403);
     expect((await res.json()).code).toBe("forbidden");
     expect(mockDelete).not.toHaveBeenCalled();
+    expect(locals.auditDetail).toBeUndefined();
   });
 
-  it("deletes for an operator", async () => {
-    const res = await call(DELETE, authed(["operator"]));
-    expect(res.status).toBe(200);
-    expect(mockDelete).toHaveBeenCalledWith(ID);
+  it.each<CanonicalRole>(["operator", "admin"])(
+    "removes for %s and hands the URL and name to the audit row",
+    async (role) => {
+      const { res, locals } = await remove(authed([role]));
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ deleted: true });
+      expect(mockDelete).toHaveBeenCalledWith(ID);
+      expect(locals.auditDetail).toEqual({ url: cat.url, name: cat.name });
+    },
+  );
+
+  it("404s a malformed id without touching storage", async () => {
+    const { res } = await remove(authed(["operator"]), "x");
+    expect(res.status).toBe(404);
+    expect(mockDelete).not.toHaveBeenCalled();
   });
 
-  it("404s a malformed id or a missing row", async () => {
-    expect((await call(DELETE, authed(["operator"]), { id: "x" })).status).toBe(404);
-    mockDelete.mockResolvedValue(false);
-    expect((await call(DELETE, authed(["admin"]))).status).toBe(404);
+  it("404s a row that is already gone, with no audit detail", async () => {
+    mockDelete.mockResolvedValue(null);
+    const { res, locals } = await remove(authed(["admin"]));
+    expect(res.status).toBe(404);
+    expect(await res.json()).toEqual({ error: "Catalog not found" });
+    expect(locals.auditDetail).toBeUndefined();
+  });
+
+  it("500s with the error when storage fails", async () => {
+    mockDelete.mockRejectedValue(new Error("db down"));
+    const { res } = await remove(authed(["operator"]));
+    expect(res.status).toBe(500);
+    expect((await res.json()).error).toBe("db down");
   });
 });

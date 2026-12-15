@@ -176,7 +176,11 @@ def register(queue: QueueBackend, settings: Settings) -> None:
                 },
             )
 
-    queue.register_periodic(image_scan_drain, name=JOB_NAME, cron=CRON)
+    # Exempt from the job timeout (#224): the scan runs in a thread
+    # (run_to_exit), which cancellation cannot stop, and it is already bounded
+    # by the image policy's scan timeout (up to 24 h, an operator setting no
+    # fixed job timeout could sit above). Its held slot is ISSUES I-124.
+    queue.register_periodic(image_scan_drain, name=JOB_NAME, cron=CRON, timeout_seconds=None)
 
     async def image_rescan_tick(timestamp: int) -> None:  # pragma: no cover - needs a DB
         try:
@@ -203,4 +207,9 @@ def register(queue: QueueBackend, settings: Settings) -> None:
                 },
             )
 
-    queue.register_periodic(image_rescan_tick, name=RESCAN_JOB_NAME, cron=RESCAN_CRON)
+    queue.register_periodic(
+        image_rescan_tick,
+        name=RESCAN_JOB_NAME,
+        cron=RESCAN_CRON,
+        timeout_seconds=settings.job_timeout_seconds,
+    )

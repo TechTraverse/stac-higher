@@ -28,6 +28,7 @@ from dataclasses import dataclass, field
 from typing import Any, NamedTuple
 
 from pipeline.process.hardware import DEFAULT_HARDWARE_PROFILE
+from pipeline.process.inputs import source_location
 from pipeline.process.ledger import (
     CAPACITY_RETRY_SECONDS,
     TERMINAL_STATUSES,
@@ -532,6 +533,12 @@ class ProcessRepo(abc.ABC):
         asset route resolves them through this same ledger column
         (`storage/reference.ts`), and the run planner must do the same or it
         grants a key that does not exist."""
+
+    @abc.abstractmethod
+    async def source_locations(self, collection_id: str, item_id: str) -> dict[str, str]:
+        """filename -> where the file sits at its source, for every file of
+        the item the ingest ledger knows, in either storage mode
+        (``inputs.source_location``; #322). Empty for a manual item."""
 
     @abc.abstractmethod
     async def reset_stalled_runs(self, older_than: dt.datetime, limit: int) -> int:
@@ -1413,6 +1420,28 @@ class PgProcessRepo(ProcessRepo):
             )
             rows = await cur.fetchall()
         return {str(r[0]): str(r[1]) for r in rows}
+
+    async def source_locations(  # pragma: no cover
+        self, collection_id: str, item_id: str
+    ) -> dict[str, str]:
+        async with await self._connect() as conn:
+            cur = await conn.execute(
+                "SELECT DISTINCT ON (filename) filename, source_href, base_path, source_path"
+                "  FROM ("
+                "  SELECT regexp_replace(f.source_path, '^.*/', '') AS filename,"
+                "         CASE WHEN f.reference_removed_at IS NULL THEN f.source_href END"
+                "           AS source_href,"
+                "         cc.config->>'source_path' AS base_path, f.source_path, f.version"
+                "    FROM stac_higher.ingest_files f"
+                "    JOIN stac_higher.collection_connections cc ON cc.id = f.association_id"
+                "   WHERE cc.collection_id = %s AND f.item_id = %s"
+                ") x ORDER BY filename, version DESC",
+                (collection_id, item_id),
+            )
+            rows = await cur.fetchall()
+        return {
+            str(r[0]): source_location(r[1], r[2], str(r[3])) for r in rows
+        }
 
     async def reference_source_files(  # pragma: no cover
         self, collection_id: str, item_id: str

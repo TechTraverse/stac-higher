@@ -231,6 +231,7 @@ async def test_stall_sweep_leaves_a_fresh_in_flight_row_alone(monkeypatch):
 
 async def test_stall_window_is_configurable(monkeypatch):
     """Operators tune the window per deployment (long SFTP transfers need a
-    wider one than the 30-minute default)."""
-    settings = Settings.from_env(env={"DELIVERY_STALL_SECONDS": "60"})
-    assert settings.delivery_stall_seconds == 60
+    wider one than the 30-minute default). Narrower than the transfer job
+    timeout plus its margin is refused at start-up (#224)."""
+    settings = Settings.from_env(env={"DELIVERY_STALL_SECONDS": "7200"})
+    assert settings.delivery_stall_seconds == 7200

@@ -79,3 +79,66 @@ describe("400 with a detail list", () => {
     );
   });
 });
+
+function respond(body: unknown, status: number, statusText: string) {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn().mockResolvedValue(
+      new Response(JSON.stringify(body), {
+        status,
+        statusText,
+        headers: { "Content-Type": "application/json" },
+      }),
+    ),
+  );
+}
+
+async function caught(): Promise<StacApiError> {
+  try {
+    await stacFetch("/collections");
+  } catch (e) {
+    return e as StacApiError;
+  }
+  throw new Error("expected a throw");
+}
+
+describe("stac-fastapi {code, description} body (#312)", () => {
+  it("uses the description, not the raw JSON, and keeps the code", async () => {
+    respond(
+      {
+        code: "DatatypeMismatchError",
+        description: "argument of AND must be type boolean, not type text",
+      },
+      500,
+      "Internal Server Error",
+    );
+    const err = await caught();
+    expect(err).toBeInstanceOf(StacApiError);
+    expect(err.status).toBe(500);
+    expect(err.message).toBe(
+      "STAC API error: 500 Internal Server Error: argument of AND must be type boolean, not type text",
+    );
+    expect(err.code).toBe("DatatypeMismatchError");
+  });
+
+  it("still prefers detail and message over description", async () => {
+    respond({ detail: "Collection not found", code: "NotFoundError" }, 404, "Not Found");
+    expect((await caught()).message).toBe(
+      "STAC API error: 404 Not Found: Collection not found",
+    );
+    respond({ message: "nope" }, 400, "Bad Request");
+    expect((await caught()).message).toBe("STAC API error: 400 Bad Request: nope");
+  });
+
+  it("an object with a code but no explanation stays compact JSON", async () => {
+    respond({ code: "E1" }, 500, "Internal Server Error");
+    const err = await caught();
+    expect(err.message).toBe('STAC API error: 500 Internal Server Error: {"code":"E1"}');
+    expect(err.code).toBe("E1");
+  });
+
+  it("has no code when the body carries none", async () => {
+    respond({ detail: "x" }, 400, "Bad Request");
+    expect((await caught()).code).toBeUndefined();
+  });
+});

@@ -4,6 +4,7 @@ import {
   normalizeCatalogUrl,
   targetInCatalog,
 } from "@/lib/proxy/catalog-url";
+import { REGISTRY_CACHE_TTL_MS } from "@/lib/proxy/constants";
 
 describe("normalizeCatalogUrl", () => {
   it("lowercases host, drops default port and trailing slashes", () => {
@@ -98,4 +99,8 @@ describe("targetInCatalog", () => {
   it("path comparison is case-sensitive", () => {
     expect(targetInCatalog(t("https://a.com/API/x"), "https://a.com/api")).toBe(false);
   });
+});
+
+it("exposes the registry cache TTL to the browser bundle", () => {
+  expect(REGISTRY_CACHE_TTL_MS).toBe(15_000);
 });

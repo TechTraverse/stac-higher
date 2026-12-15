@@ -65,5 +65,14 @@ def register(queue: QueueBackend, settings: Settings) -> None:
                 extra={"delivery_id": delivery_id, "status": status},
             )
 
-    queue.register_periodic(notify_sweep, name=SWEEP_JOB_NAME, cron=SWEEP_CRON)
-    queue.register_task(webhook_notify, name=WEBHOOK_JOB_NAME)
+    queue.register_periodic(
+        notify_sweep,
+        name=SWEEP_JOB_NAME,
+        cron=SWEEP_CRON,
+        timeout_seconds=settings.job_timeout_seconds,
+    )
+    queue.register_task(
+        webhook_notify,
+        name=WEBHOOK_JOB_NAME,
+        timeout_seconds=settings.job_timeout_seconds,
+    )

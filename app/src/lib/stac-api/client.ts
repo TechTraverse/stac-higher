@@ -142,14 +142,21 @@ export async function stacFetch<T>(
     }
     // Read the body once as text, then try JSON: json() would consume the
     // stream and lose a non-JSON body. `detail` stays as sent (string, list,
-    // object); StacApiError formats it into the message.
+    // object); StacApiError formats it into the message. `description` is
+    // stac-fastapi's own error shape ({ code, description }), which it sends
+    // for every handled exception, database errors included (#312).
     let detail: unknown;
+    let code: string | undefined;
     const raw = await response.text().catch(() => undefined);
     if (raw) {
       try {
         const errorBody = JSON.parse(raw);
         detail =
-          errorBody?.detail ?? errorBody?.message ?? JSON.stringify(errorBody);
+          errorBody?.detail ??
+          errorBody?.message ??
+          errorBody?.description ??
+          JSON.stringify(errorBody);
+        if (typeof errorBody?.code === "string") code = errorBody.code;
       } catch {
         // A gateway's HTML error page is not an explanation; keep it out of
         // the message.
@@ -160,6 +167,7 @@ export async function stacFetch<T>(
       `STAC API error: ${response.status} ${response.statusText}`,
       response.status,
       detail,
+      code,
     );
   }
 

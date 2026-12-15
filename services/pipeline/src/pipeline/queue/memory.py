@@ -24,6 +24,7 @@ from pipeline.queue.interface import (
     QueueError,
     RetrySpec,
 )
+from pipeline.queue.timeouts import with_timeout
 
 
 @dataclass
@@ -57,6 +58,8 @@ class InMemoryQueue(QueueBackend):
     retry_specs: dict[str, RetrySpec] = field(default_factory=dict)
     #: queue name by task name (recorded for assertions; M3-D)
     queues: dict[str, str] = field(default_factory=dict)
+    #: timeout by task or periodic name, None = exempt (#224; assertions)
+    timeouts: dict[str, float | None] = field(default_factory=dict)
     jobs: list[Job] = field(default_factory=list)
     _next_id: int = 1
 
@@ -65,20 +68,28 @@ class InMemoryQueue(QueueBackend):
         func: JobHandler,
         *,
         name: str,
+        timeout_seconds: float | None,
         retry: RetrySpec | None = None,
         queue: str = QUEUE_DEFAULT,
     ) -> None:
         if name in self.tasks or name in self.periodic:
             raise QueueError(f"task already registered: {name}")
-        self.tasks[name] = func
+        # The real timeout wrapper, so unit tests exercise cancellation (#224).
+        self.tasks[name] = with_timeout(func, name, timeout_seconds)
+        self.timeouts[name] = timeout_seconds
         if retry is not None:
             self.retry_specs[name] = retry
         self.queues[name] = queue
 
-    def register_periodic(self, func: JobHandler, *, name: str, cron: str) -> None:
+    def register_periodic(
+        self, func: JobHandler, *, name: str, cron: str, timeout_seconds: float | None
+    ) -> None:
         if name in self.tasks or name in self.periodic:
             raise QueueError(f"task already registered: {name}")
-        self.periodic[name] = PeriodicSpec(func=func, cron=cron)
+        self.periodic[name] = PeriodicSpec(
+            func=with_timeout(func, name, timeout_seconds), cron=cron
+        )
+        self.timeouts[name] = timeout_seconds
 
     async def enqueue(
         self,

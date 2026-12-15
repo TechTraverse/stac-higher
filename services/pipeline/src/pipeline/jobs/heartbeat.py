@@ -11,6 +11,7 @@ import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
+from pipeline.config import DEFAULT_JOB_TIMEOUT_SECONDS
 from pipeline.queue.interface import QueueBackend
 
 logger = logging.getLogger(__name__)
@@ -47,4 +48,9 @@ def register(queue: QueueBackend, state: HeartbeatState = STATE) -> None:
             extra={"heartbeat_count": state.count, "scheduled_timestamp": timestamp},
         )
 
-    queue.register_periodic(heartbeat, name=JOB_NAME, cron=CRON)
+    queue.register_periodic(
+        heartbeat,
+        name=JOB_NAME,
+        cron=CRON,
+        timeout_seconds=DEFAULT_JOB_TIMEOUT_SECONDS,
+    )

@@ -236,6 +236,9 @@ async def run_one(
     # them through ingest_files.source_href at request time); the planner needs
     # the same resolution or it grants a key that does not exist (G-6 Task 9b).
     source_hrefs: dict[tuple[str, str], dict[str, str]] = {}
+    # #322: where each ledger-known file sits at its source, in either storage
+    # mode; it rides the manifest as the asset's `source` and decides nothing.
+    sources: dict[tuple[str, str], dict[str, str]] = {}
     for (coll, item_id), doc in documents.items():
         if any(
             parse_canonical_href(a.get("href"), settings.asset_href_base)
@@ -243,6 +246,7 @@ async def run_one(
             if isinstance(a, dict)
         ):
             source_hrefs[(coll, item_id)] = await repo.reference_source_hrefs(coll, item_id)
+            sources[(coll, item_id)] = await repo.source_locations(coll, item_id)
 
     try:
         plan = plan_inputs(
@@ -257,6 +261,7 @@ async def run_one(
             bucket=settings.staging_bucket,
             asset_href_base=settings.asset_href_base,
             source_hrefs=source_hrefs,
+            sources=sources,
         )
     except InputPlanError as err:
         await _finish(repo, run, "dead", None, f"unusable inputs: {err}", None, at, on_dead=on_dead)

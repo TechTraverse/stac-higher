@@ -36,6 +36,8 @@ from prometheus_client import (
     generate_latest,
 )
 
+from pipeline.queue.timeouts import JobTimedOut
+
 __all__ = [
     "ALERTS",
     "ASSET_GC_DUE_MARKS",
@@ -60,6 +62,8 @@ __all__ = [
     "PGSTAC_QUEUE_DRAIN_FAILURES",
     "PGSTAC_QUEUE_OLDEST_SECONDS",
     "PGSTAC_QUEUE_QUERIES",
+    "QUEUE_JOBS_PRUNED",
+    "QUEUE_JOBS_ROWS",
     "REGISTRY",
     "WEBHOOK_DELIVERIES",
     "instrument_handler",
@@ -71,7 +75,8 @@ REGISTRY = CollectorRegistry()
 JOB_RUNS = Counter(
     "pipeline_job_runs_total",
     "Queue task / periodic tick executions",
-    ["job", "outcome"],  # outcome: ok | error
+    # outcome: ok | error | timeout (#224: cancelled past its timeout_seconds)
+    ["job", "outcome"],
     registry=REGISTRY,
 )
 JOB_SECONDS = Histogram(
@@ -291,7 +296,8 @@ def instrument_handler(
 
     Returns an async callable either way (both backends accept async or sync
     handlers); errors are counted and re-raised so backend retry semantics
-    are untouched.
+    are untouched. A ``JobTimedOut`` from the timeout wrapper inside (#224)
+    counts as ``outcome="timeout"``, not ``error``.
     """
 
     @wraps(func)
@@ -303,6 +309,9 @@ def instrument_handler(
             result = func(*args, **kwargs)
             if inspect.isawaitable(result):
                 await result
+        except JobTimedOut:
+            JOB_RUNS.labels(job=name, outcome="timeout").inc()
+            raise
         except Exception:
             JOB_RUNS.labels(job=name, outcome="error").inc()
             raise
@@ -312,6 +321,20 @@ def instrument_handler(
         JOB_RUNS.labels(job=name, outcome="ok").inc()
 
     return wrapped
+
+# --- Queue-table retention (M3-G) ---
+QUEUE_JOBS_ROWS = Gauge(
+    "pipeline_queue_jobs_rows",
+    "Rows in procrastinate_jobs per status after the last retention tick (M3-G)",
+    ["status"],  # todo | doing | succeeded | failed | cancelled | aborted
+    registry=REGISTRY,
+)
+QUEUE_JOBS_PRUNED = Counter(
+    "pipeline_queue_jobs_pruned_total",
+    "procrastinate_jobs rows removed by the retention tick, per status (M3-G)",
+    ["status"],
+    registry=REGISTRY,
+)
 
 
 def render_metrics() -> bytes:

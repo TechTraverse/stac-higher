@@ -47,4 +47,9 @@ def register(queue: QueueBackend, settings: Settings) -> None:
                 },
             )
 
-    queue.register_periodic(flow_monitor, name=JOB_NAME, cron=CRON)
+    queue.register_periodic(
+        flow_monitor,
+        name=JOB_NAME,
+        cron=CRON,
+        timeout_seconds=settings.job_timeout_seconds,
+    )

@@ -395,6 +395,10 @@ services:
       - WORKER_CONCURRENCY=${WORKER_CONCURRENCY:-12}
       - WORKER_BYTES_CONCURRENCY=${WORKER_BYTES_CONCURRENCY:-4}
       - FLOW_STATS_FLUSH_SECONDS=${FLOW_STATS_FLUSH_SECONDS:-2.0}
+      # M3-G: queue-table retention (workers delete succeeded jobs; hourly prune).
+      - QUEUE_DELETE_JOBS=${QUEUE_DELETE_JOBS:-successful}
+      - QUEUE_RETENTION_HOURS=${QUEUE_RETENTION_HOURS:-24}
+      - QUEUE_FAILED_RETENTION_HOURS=${QUEUE_FAILED_RETENTION_HOURS:-720}
       # Same master key the app uses to seal credentials (docs/connections.md).
       # The pipeline decrypts connection credentials with it; the drain/health
       # jobs fail their tick loudly if it is unset.

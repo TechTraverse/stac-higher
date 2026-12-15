@@ -1,5 +1,5 @@
 """stactools-sentinel2: an L1C/L2A ``.SAFE`` product (``supports: grouped``),
-rebuilt from the flat group via the draft's hrefs (see ``sentinel1``)."""
+rebuilt from the flat group via the files' source paths (see ``sentinel1``)."""
 
 from __future__ import annotations
 

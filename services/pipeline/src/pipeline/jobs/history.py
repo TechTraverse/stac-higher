@@ -94,7 +94,12 @@ def register(queue: QueueBackend, settings: Settings) -> None:
                     },
                 )
 
-    queue.register_periodic(history_retention, name=JOB_NAME, cron=CRON)
+    queue.register_periodic(
+        history_retention,
+        name=JOB_NAME,
+        cron=CRON,
+        timeout_seconds=settings.job_timeout_seconds,
+    )
     # M5-E: the daily flow-stats history the lineage strip reads (P9-E).
     register_flow_stats_daily(queue, settings)
 
@@ -129,5 +134,6 @@ def register_flow_stats_daily(queue: QueueBackend, settings: Settings) -> None:
         )
 
     queue.register_periodic(
-        flow_stats_daily, name=JOB_FLOW_STATS_DAILY, cron=FLOW_STATS_DAILY_CRON
+        flow_stats_daily, name=JOB_FLOW_STATS_DAILY, cron=FLOW_STATS_DAILY_CRON,
+        timeout_seconds=settings.job_timeout_seconds,
     )

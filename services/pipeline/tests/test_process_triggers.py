@@ -1077,7 +1077,10 @@ async def test_an_extractor_run_stages_a_reference_mode_asset_from_its_source():
     static dict and cannot see that coupling — `test_ingest_itemize.py::
     test_parked_extracting_rows_keep_their_item_id` guards the other half.
     """
-    repo = FakeProcessRepo(source_hrefs={("c", "a"): {"a.nc": "https://src.example/a.nc"}})
+    repo = FakeProcessRepo(
+        source_hrefs={("c", "a"): {"a.nc": "https://src.example/a.nc"}},
+        source_locs={("c", "a"): {"a.nc": "https://src.example/a.nc"}},
+    )
     store = RecordingStore()
     seen: list[str] = []
 
@@ -1120,6 +1123,51 @@ async def test_an_extractor_run_stages_a_reference_mode_asset_from_its_source():
     assert asset["staged"] is True
     # The manifest keeps the CATALOG href, not the source URL.
     assert asset["href"] == "/api/assets/c/a/a.nc"
+    # #322: where the file sits at its source rides along as `source`.
+    assert asset["source"] == "https://src.example/a.nc"
+
+
+@pytest.mark.asyncio
+async def test_an_extractor_run_tells_a_copied_asset_where_it_came_from():
+    """#322: a copy-mode draft is read in place, and the ledger's source path
+    reaches the run as the asset's `source` — the only place the directory a
+    file was found in (an HRRR cycle date) survives."""
+    repo = FakeProcessRepo(
+        source_locs={("c", "a"): {"a.grib2": "/hrrr.20261213/conus/a.grib2"}},
+    )
+    store = RecordingStore()
+    run = queued(
+        source_id=None,
+        association_id=ASSOC,
+        input_items=[
+            {
+                "item_id": "a",
+                "collection_id": "c",
+                "op": "insert",
+                "ledger_ids": ["1"],
+                "draft": {
+                    "id": "a",
+                    "collection": "c",
+                    "assets": {"d": {"href": "/api/assets/c/a/a.grib2"}},
+                },
+            }
+        ],
+    )
+    result = await run_one(
+        run,
+        repo=repo,
+        executor=MemoryExecutor(default_states=[exited(0)]),
+        settings=Settings.from_env({}),
+        storage_client=store,
+        resolve_secret=lambda ref: "x",
+        now=NOW,
+        sts_client=FakeSts(),
+    )
+    assert result.status == "running"
+    manifest_key = next(k for k in store.objects if k.endswith("/manifest.json"))
+    asset = json.loads(store.objects[manifest_key])["items"][0]["assets"]["d"]
+    assert asset["staged"] is False
+    assert asset["source"] == "/hrrr.20261213/conus/a.grib2"
 
 
 @pytest.mark.asyncio
