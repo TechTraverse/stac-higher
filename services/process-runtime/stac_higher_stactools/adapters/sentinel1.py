@@ -3,7 +3,7 @@
 The package has no top-level entry point — ``grd``, ``rtc`` and ``slc`` are
 separate — and this adapter names GRD, the public product (spec §14). The
 ingest stages the product's files flat; the SAFE tree is rebuilt from the
-draft's hrefs before the package sees it.
+files' source paths (``runner.located_draft``) before the package sees it.
 """
 
 from __future__ import annotations

@@ -16,10 +16,17 @@ Two kinds of asset location, decided per asset:
 Anything else (a relative href, no href) is not a location the run can use
 and is omitted from ``assets`` — the item itself is still delivered, because
 its metadata may be the point.
+
+Each asset the ingest ledger knows also carries ``source``: where the file
+sits at ITS source (#322). A catalog href is canonical in both storage modes,
+so it says nothing about the directory the file was found in — and that
+directory is the only place some products keep their date, region or product
+layout (``hrrr.YYYYMMDD/``, ``/va/2021/``, ``….SAFE/``).
 """
 
 from __future__ import annotations
 
+import posixpath
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from typing import Any
@@ -50,6 +57,29 @@ class InputAsset:
     key: str
     staged: bool
     href: str
+    #: Where the file sits at its source (``source_location``); ``None`` when
+    #: the ingest ledger has no row for it. Left out of the manifest then.
+    source: str | None = None
+
+
+def _asset_entry(asset: InputAsset) -> dict[str, Any]:
+    entry = asdict(asset)
+    if entry["source"] is None:
+        del entry["source"]
+    return entry
+
+
+def source_location(source_href: str | None, base_path: str | None, relpath: str) -> str:
+    """Where an ingested file sits at its source, for the manifest's
+    ``source``. A reference-mode row has its stable URL (``source_href``). A
+    copy-mode row has only the ledger's ``relpath``, which is relative to the
+    association's ``source_path`` (``base_path``); the two are joined and
+    rooted with ``/`` so one path pattern (``/va/2021/``) matches a URL and a
+    path alike, first segment included."""
+    if source_href:
+        return source_href
+    joined = posixpath.join(base_path, relpath) if base_path else relpath
+    return "/" + joined.lstrip("/")
 
 
 @dataclass(frozen=True)
@@ -121,6 +151,7 @@ def plan_inputs(
     bucket: str,
     asset_href_base: str,
     source_hrefs: Mapping[tuple[str, str], Mapping[str, str]] | None = None,
+    sources: Mapping[tuple[str, str], Mapping[str, str]] | None = None,
 ) -> InputPlan:
     """Turn the run's ``input_items`` refs plus their pgstac documents into a
     manifest, the remote fetches the launcher must perform, and the read
@@ -136,6 +167,10 @@ def plan_inputs(
     ``source_hrefs`` maps (collection, item_id) to the ingest ledger's
     ``filename -> source_href`` for a reference-mode item, whose canonical
     href names bytes the platform never stored.
+
+    ``sources`` maps (collection, item_id) to ``filename -> source location``
+    (``source_location``) for every file the ledger knows, in either storage
+    mode; it becomes the asset's ``source`` and decides nothing else.
     """
     items: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
@@ -172,6 +207,7 @@ def plan_inputs(
             if canonical is not None:
                 c, i, f = canonical
                 source = (source_hrefs or {}).get((collection, item_id), {}).get(f)
+                located = (sources or {}).get((collection, item_id), {}).get(f) or source or None
                 if source:
                     # A reference-mode asset: the catalog href is canonical but
                     # the bytes live at the source (ingest_files.source_href).
@@ -180,15 +216,19 @@ def plan_inputs(
                     fetches.append(
                         RemoteFetch(href=source, key=key, item_id=item_id, asset_key=asset_key)
                     )
-                    assets[asset_key] = asdict(
-                        InputAsset(bucket=bucket, key=key, staged=True, href=href)
+                    assets[asset_key] = _asset_entry(
+                        InputAsset(bucket=bucket, key=key, staged=True, href=href, source=located)
                     )
                     continue
                 # parse_canonical_href already refused traversal/separators,
                 # so InvalidKeySegment here would be a bug, not an input.
-                assets[asset_key] = asdict(
+                assets[asset_key] = _asset_entry(
                     InputAsset(
-                        bucket=bucket, key=canonical_asset_key(c, i, f), staged=False, href=href
+                        bucket=bucket,
+                        key=canonical_asset_key(c, i, f),
+                        staged=False,
+                        href=href,
+                        source=located,
                     )
                 )
                 continue
@@ -197,7 +237,7 @@ def plan_inputs(
                 fetches.append(
                     RemoteFetch(href=href, key=key, item_id=item_id, asset_key=asset_key)
                 )
-                assets[asset_key] = asdict(
+                assets[asset_key] = _asset_entry(
                     InputAsset(bucket=bucket, key=key, staged=True, href=href)
                 )
             # relative / missing href: not a location the run can use — omitted.

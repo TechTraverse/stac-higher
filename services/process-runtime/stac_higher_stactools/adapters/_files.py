@@ -69,13 +69,13 @@ def rebuild_tree(
     """Recreate a product directory (a ``.SAFE``) the ingest flattened.
 
     The staged files carry only their basenames; the RELATIVE path inside
-    the product survives in the draft's asset hrefs (a reference-mode
-    association keeps the source URL). Every staged file is linked at
-    ``into/{root}/{relative}``, where ``root`` is the href segment ending
-    with ``marker`` and ``relative`` what follows it. Returns the root.
-    Fails clearly when an href does not carry the marker — a canonical-mode
-    ingest, whose hrefs are ``/api/assets/...`` — because no layout can be
-    recovered from a flat list.
+    the product survives in the hrefs the runner hands an adapter — each
+    file's source location (``runner.located_draft``). Every staged file is
+    linked at ``into/{root}/{relative}``, where ``root`` is the href segment
+    ending with ``marker`` and ``relative`` what follows it. Returns the root.
+    Fails clearly when an href does not carry the marker — a file the ingest
+    ledger does not know, whose href stays ``/api/assets/...`` — because no
+    layout can be recovered from a flat list.
     """
     root: Path | None = None
     for key, local in paths.items():
@@ -84,13 +84,23 @@ def rebuild_tree(
         at = lowered.find(marker.lower() + "/")
         if at < 0:
             raise AdapterInputError(
-                f"asset {key!r} href {href!r} carries no {marker} directory; the product "
-                "layout cannot be rebuilt from a flat group (use a reference-mode association)"
+                f"asset {key!r} at {href!r} carries no {marker} directory; the product "
+                "layout cannot be rebuilt from a flat group"
             )
         head = href[: at + len(marker)]
         root_name = head.rsplit("/", 1)[-1]
         relative = href[at + len(marker) + 1 :]
-        if not relative or ".." in relative.split("/"):
+        # The path comes from the SOURCE (an object key, a remote directory),
+        # so it is not trusted: an empty segment would make ``relative``
+        # absolute (``X.SAFE//etc/x`` → ``/etc/x``, which ``Path /`` lets
+        # REPLACE the left side), and ``..`` would climb out of the product.
+        segments = relative.split("/")
+        if (
+            not relative
+            or "\\" in relative
+            or any(seg in ("", ".", "..") for seg in segments)
+            or root_name in ("", ".", "..")
+        ):
             raise AdapterInputError(
                 f"asset {key!r} has an unusable path inside {root_name}: {relative!r}"
             )
@@ -98,7 +108,11 @@ def rebuild_tree(
         if root is not None and candidate != root:
             raise AdapterInputError(f"the group spans two products: {root.name} and {root_name}")
         root = candidate
-        target = candidate / relative
+        target = candidate.joinpath(*segments)
+        if not target.resolve().is_relative_to(candidate.resolve()):
+            raise AdapterInputError(
+                f"asset {key!r} has an unusable path inside {root_name}: {relative!r}"
+            )
         target.parent.mkdir(parents=True, exist_ok=True)
         if not target.exists():
             os.symlink(local, target)

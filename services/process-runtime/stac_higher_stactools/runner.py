@@ -99,6 +99,32 @@ def to_dict(item: Any) -> dict[str, Any]:
     return json.loads(json.dumps(raw, default=_jsonable))
 
 
+def located_draft(draft: Mapping[str, Any], entry_assets: Mapping[str, Any]) -> dict[str, Any]:
+    """The draft as an ADAPTER sees it: each asset's href replaced by the
+    manifest's ``source`` — where the file sits at its source — when the
+    manifest has one (#322).
+
+    A draft's own hrefs are canonical (``/api/assets/{c}/{i}/{f}``) in both
+    storage modes, so they never carry the directory a file was found in, and
+    that directory is where HRRR keeps its cycle date, NAIP its state, MRMS
+    its region and a ``.SAFE`` product its layout. Only the adapter gets this
+    copy: the merge and the finalize gate keep the real draft, so canonical
+    hrefs are what reach the catalog.
+    """
+    assets = draft.get("assets")
+    if not isinstance(assets, Mapping):
+        return dict(draft)
+    located: dict[str, Any] = {}
+    for key, asset in assets.items():
+        manifest_asset = entry_assets.get(key)
+        source = manifest_asset.get("source") if isinstance(manifest_asset, Mapping) else None
+        if isinstance(asset, Mapping) and isinstance(source, str) and source:
+            located[key] = {**asset, "href": source}
+        else:
+            located[key] = asset
+    return {**draft, "assets": located}
+
+
 def process_entry(
     s3: Any,
     adapter: Adapter,
@@ -111,10 +137,11 @@ def process_entry(
     item_id = draft["id"]
     with tempfile.TemporaryDirectory(prefix="stactools-") as tmp:
         directory = Path(tmp)
-        paths = stage_assets(s3, manifest_entry.get("assets") or {}, directory)
+        entry_assets = manifest_entry.get("assets") or {}
+        paths = stage_assets(s3, entry_assets, directory)
         if not paths:
             raise ValueError("the draft has no readable assets")
-        produced = adapter(paths, draft)
+        produced = adapter(paths, located_draft(draft, entry_assets))
         result = merge_item(draft, to_dict(produced), {k: str(p) for k, p in paths.items()})
     for line in result.dropped:
         _log(f"  {item_id}: dropped produced asset {line}")

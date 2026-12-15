@@ -121,7 +121,15 @@ and run appears under `skipped`, not `items`. A cron run has an empty
 href can still arrive `staged: true`: when its item is reference-mode, the
 bytes live at the connection's own source rather than the platform bucket, so
 the pipeline stages a copy from the ingest ledger's `source_href` instead of
-granting a read to a canonical key that does not exist. The manifest's
+granting a read to a canonical key that does not exist. An asset the
+platform ingested also carries `source`: where the file sits at its own
+source — the source URL for a reference-mode file, `/` plus the full path on
+the connection for a copied one (`/hrrr.20261213/conus/hrrr.t12z.wrfsfcf00.grib2`).
+`href` is canonical in both modes, so `source` is the only place the
+directory a file was found in survives; read a date, region or product
+layout that lives in the path from there. It is absent for a file the ingest
+ledger does not know (an item written through the catalog API, an asset with
+an external href). The manifest's
 top-level `kind` is `"transform"` for an ordinary process run or `"extract"`
 for an extractor run (see "Extractors" below).
 
@@ -543,6 +551,16 @@ named as before (`y.grib2.idx` → `y.grib2`). A file that settles after its
 product was emitted also becomes an item of its own, so set
 `timeout_seconds` above the gap between the files' arrival (gate B used
 60 s for HRRR).
+
+**Packages that read the source path.** Five built-in extractors take a
+parameter from the directory a file was found in, through the manifest's
+`source`: HRRR the cycle date (`hrrr.YYYYMMDD/`), NAIP the state
+(`/<state>/<year>/`), MRMS QPE the region (`/CONUS/`, `/ALASKA/`, …; CONUS
+when the path names none), and Sentinel-1/2 the `.SAFE/` product tree. It
+works in copy and in reference mode. The directory has to be part of what the
+platform sees: the association's `source_path` plus the path below it, so a
+`source_path` of `hrrr.20261213/conus/` or of the bucket root both carry the
+date.
 
 A minimal extractor:
 

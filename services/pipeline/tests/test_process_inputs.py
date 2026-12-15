@@ -14,6 +14,7 @@ from pipeline.process.inputs import (
     input_env,
     parse_canonical_href,
     plan_inputs,
+    source_location,
 )
 
 FIXTURES = Path(__file__).resolve().parents[3] / "tests" / "contract-fixtures"
@@ -29,6 +30,11 @@ def _source_hrefs(given):
     """`{collection}/{item_id}` → `{filename: source href}`, as the ledger
     reports it for reference-mode assets."""
     return {tuple(k.split("/", 1)): v for k, v in given.get("source_hrefs", {}).items()}
+
+
+def _sources(given):
+    """`{collection}/{item_id}` → `{filename: source location}` (#322)."""
+    return {tuple(k.split("/", 1)): v for k, v in given.get("sources", {}).items()}
 
 
 def _at(fixture, path: str):
@@ -80,11 +86,92 @@ def test_extract_plan_matches_the_golden_fixture():
         bucket=given["bucket"],
         asset_href_base=given["asset_href_base"],
         source_hrefs=_source_hrefs(given),
+        sources=_sources(given),
     )
     assert plan.manifest_key == expected["manifest_key"]
     assert list(plan.read_prefixes) == expected["read_prefixes"]
     assert [asdict(f) for f in plan.fetches] == expected["fetches"]
     assert plan.manifest == _resolve_refs(expected["manifest"], EXTRACT_FIXTURE)
+
+
+def _hrrr_plan(**kwargs):
+    draft = {
+        "id": "hrrr.t12z.wrfsfcf00",
+        "assets": {
+            "hrrr.t12z.wrfsfcf00": {
+                "href": "/api/assets/hrrr/hrrr.t12z.wrfsfcf00/hrrr.t12z.wrfsfcf00.grib2"
+            },
+            "hrrr.t12z.wrfsfcf00.grib2": {
+                "href": "/api/assets/hrrr/hrrr.t12z.wrfsfcf00/hrrr.t12z.wrfsfcf00.grib2.idx"
+            },
+        },
+    }
+    plan = plan_inputs(
+        run_id="r",
+        process_id="p",
+        batch_id="b",
+        kind="extract",
+        refs=[{"item_id": "hrrr.t12z.wrfsfcf00", "collection_id": "hrrr", "draft": draft}],
+        documents={},
+        source_collections=["hrrr"],
+        bucket="bkt",
+        asset_href_base="/api/assets",
+        **kwargs,
+    )
+    return plan, plan.manifest["items"][0]["assets"]
+
+
+def test_a_copied_file_carries_its_source_path_and_reads_in_place():
+    """#322: a copy-mode draft's hrefs are canonical, so the source directory
+    (the HRRR cycle date) reaches the run only as `source`. It changes
+    nothing else: the bytes are still read in place, nothing is fetched."""
+    key = ("hrrr", "hrrr.t12z.wrfsfcf00")
+    plan, assets = _hrrr_plan(
+        sources={
+            key: {
+                "hrrr.t12z.wrfsfcf00.grib2": "/hrrr.20261213/conus/hrrr.t12z.wrfsfcf00.grib2",
+                "hrrr.t12z.wrfsfcf00.grib2.idx": (
+                    "/hrrr.20261213/conus/hrrr.t12z.wrfsfcf00.grib2.idx"
+                ),
+            }
+        }
+    )
+    assert plan.fetches == ()
+    grib = assets["hrrr.t12z.wrfsfcf00"]
+    assert grib["source"] == "/hrrr.20261213/conus/hrrr.t12z.wrfsfcf00.grib2"
+    assert grib["staged"] is False
+    assert grib["key"] == "assets/hrrr/hrrr.t12z.wrfsfcf00/hrrr.t12z.wrfsfcf00.grib2"
+    assert assets["hrrr.t12z.wrfsfcf00.grib2"]["source"].endswith(".grib2.idx")
+
+
+def test_a_reference_file_falls_back_to_its_source_href():
+    """A reference-mode asset is located even if only `source_hrefs` knows it."""
+    key = ("hrrr", "hrrr.t12z.wrfsfcf00")
+    url = "https://noaa-hrrr-bdp-pds.s3.amazonaws.com/hrrr.20261213/conus/hrrr.t12z.wrfsfcf00.grib2"
+    _, assets = _hrrr_plan(source_hrefs={key: {"hrrr.t12z.wrfsfcf00.grib2": url}})
+    assert assets["hrrr.t12z.wrfsfcf00"]["source"] == url
+    assert assets["hrrr.t12z.wrfsfcf00"]["staged"] is True
+
+
+def test_a_file_the_ledger_does_not_know_has_no_source_key():
+    _, assets = _hrrr_plan()
+    assert all("source" not in a for a in assets.values())
+
+
+@pytest.mark.parametrize(
+    "source_href,base,relpath,expected",
+    [
+        ("https://b.s3.amazonaws.com/a/x.tif", "a/", "x.tif", "https://b.s3.amazonaws.com/a/x.tif"),
+        (None, "hrrr.20261213/conus/", "hrrr.t12z.wrfsfcf00.grib2",
+         "/hrrr.20261213/conus/hrrr.t12z.wrfsfcf00.grib2"),
+        (None, "va", "2021/60cm/m.tif", "/va/2021/60cm/m.tif"),
+        (None, "", "va/2021/m.tif", "/va/2021/m.tif"),
+        (None, None, "x.tif", "/x.tif"),
+        (None, "/incoming/", "x.tif", "/incoming/x.tif"),
+    ],
+)
+def test_source_location(source_href, base, relpath, expected):
+    assert source_location(source_href, base, relpath) == expected
 
 
 def test_a_draft_ref_needs_no_pgstac_document():

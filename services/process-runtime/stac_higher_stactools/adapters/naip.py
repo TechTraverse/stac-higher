@@ -33,8 +33,9 @@ def parameters(tif_name: str, hrefs: list[str]) -> tuple[str, str]:
     state = path_segment(hrefs, r"/([a-z]{2})/" + year + r"/")
     if state is None:
         raise AdapterInputError(
-            f"no /<state>/{year}/ segment in the draft's hrefs; NAIP needs the state and the "
-            "archive layout is the only place it is recorded (use a reference-mode association)"
+            f"no /<state>/{year}/ segment in the files' source paths; NAIP needs the state and "
+            "the archive layout is the only place it is recorded (the data flow's source must "
+            "keep the <state>/<year>/ directories)"
         )
     return state.group(1), year
 

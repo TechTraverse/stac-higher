@@ -4,7 +4,10 @@ X-queue spec §6/§10).
 Needs the ``stactools`` extra (``uv sync --extra dev --extra stactools``);
 skips without it. Every adapter is driven the way the wrapper drives it — a
 flat directory of staged files under their original basenames plus a draft
-whose hrefs carry the source path — and the result goes through the real
+whose hrefs are CANONICAL (`/api/assets/...`, as ITEMIZE writes them in both
+storage modes) and a manifest whose assets carry the file's `source`; the
+adapter sees the draft through `runner.located_draft`, exactly as
+`process_entry` hands it over (#322) — and the result goes through the real
 merge and the real finalize gate, so what is proved is not "the package
 works" but "the platform's call into the package yields an item the platform
 accepts". Fixture provenance: ``tests/data/stactools/README.md``.
@@ -36,7 +39,7 @@ from stac_higher_stactools.adapters import (
     sentinel2,
     viirs,
 )
-from stac_higher_stactools.runner import to_dict
+from stac_higher_stactools.runner import located_draft, to_dict
 
 from pipeline.finalize.extract_run import check_extract_output
 
@@ -58,7 +61,22 @@ def _stage(tmp_path: Path, files: list[Path]) -> dict[str, Path]:
     return paths
 
 
-def _draft(paths: dict[str, Path], href_base: str = "https://archive.example/bucket") -> dict:
+def _sources(paths: dict[str, Path], base: str) -> dict[str, dict]:
+    """The manifest's `assets` for a group found under ``base`` at its source:
+    a URL prefix (reference mode) or a rooted path (copy mode)."""
+    return {
+        key: {
+            "bucket": "stac-higher",
+            "key": f"assets/col/draft/{path.name}",
+            "staged": False,
+            "href": f"/api/assets/col/draft/{path.name}",
+            "source": f"{base}/{path.name}",
+        }
+        for key, path in paths.items()
+    }
+
+
+def _draft(paths: dict[str, Path]) -> dict:
     return {
         "type": "Feature",
         "stac_version": "1.0.0",
@@ -68,12 +86,16 @@ def _draft(paths: dict[str, Path], href_base: str = "https://archive.example/buc
         "bbox": None,
         "properties": {"datetime": None},
         "links": [],
-        "assets": {key: {"href": f"{href_base}/{path.name}"} for key, path in paths.items()},
+        "assets": {
+            key: {"href": f"/api/assets/col/draft/{path.name}"} for key, path in paths.items()
+        },
     }
 
 
-def _through_platform(adapter, paths: dict[str, Path], draft: dict) -> merge.MergeResult:
-    produced = to_dict(adapter.create(paths, draft))
+def _through_platform(
+    adapter, paths: dict[str, Path], draft: dict, sources: dict[str, dict] | None = None
+) -> merge.MergeResult:
+    produced = to_dict(adapter.create(paths, located_draft(draft, sources or {})))
     result = merge.merge_item(draft, produced, {k: str(p) for k, p in paths.items()})
     assert check_extract_output(draft, result.item) is None, check_extract_output(
         draft, result.item
@@ -83,7 +105,21 @@ def _through_platform(adapter, paths: dict[str, Path], draft: dict) -> merge.Mer
     assert item["geometry"] is not None
     staged_dir = str(paths[next(iter(paths))].parent)
     assert staged_dir not in json.dumps(item)
+    # The catalog keeps the draft's canonical hrefs; a source never leaks in.
+    assert all(a["href"].startswith("/api/assets/col/draft/") for a in item["assets"].values())
     return result
+
+
+def test_located_draft_swaps_in_the_manifest_source_and_leaves_the_draft_alone(tmp_path):
+    paths = {"a": tmp_path / "a.tif", "b": tmp_path / "b.xml"}
+    draft = _draft(paths)
+    sources = _sources(paths, "/va/2021")
+    del sources["b"]["source"]  # a file the ingest ledger does not know
+    located = located_draft(draft, sources)
+    assert located["assets"]["a"]["href"] == "/va/2021/a.tif"
+    assert located["assets"]["b"]["href"] == "/api/assets/col/draft/b.xml"
+    assert draft["assets"]["a"]["href"] == "/api/assets/col/draft/a.tif"
+    assert located["id"] == draft["id"]
 
 
 def test_smoke_passes_against_this_environment(capsys):
@@ -116,10 +152,16 @@ def test_goes_glm(tmp_path):
     assert sorted(p.name for p in tmp_path.iterdir()) == [next(iter(paths.values())).name]
 
 
-def test_noaa_hrrr_from_the_idx_sidecar(tmp_path):
+@pytest.mark.parametrize(
+    "base",
+    [
+        "https://noaa-hrrr-bdp-pds.s3.amazonaws.com/hrrr.20220615/conus",  # reference mode
+        "/hrrr.20220615/conus",  # copy mode: the path on the connection
+    ],
+)
+def test_noaa_hrrr_from_the_idx_sidecar(tmp_path, base):
     paths = _stage(tmp_path, sorted((DATA / "noaa_hrrr").iterdir()))
-    draft = _draft(paths, "https://noaa-hrrr-bdp-pds.s3.amazonaws.com/hrrr.20220615/conus")
-    result = _through_platform(noaa_hrrr, paths, draft)
+    result = _through_platform(noaa_hrrr, paths, _draft(paths), _sources(paths, base))
     props = result.item["properties"]
     assert props["datetime"] == "2022-06-15T18:00:00Z"  # cycle 12z + 6 h
     assert props["forecast:reference_datetime"] == "2022-06-15T12:00:00Z"
@@ -139,13 +181,23 @@ def test_noaa_hrrr_from_the_idx_sidecar(tmp_path):
         noaa_hrrr.parse_parameters("hrrr.t06z.wrfprsf12.grib2", ["/api/assets/c/i/x.grib2"])
 
 
-def test_noaa_mrms_qpe(tmp_path):
-    paths = _stage(tmp_path, list((DATA / "noaa_mrms_qpe").glob("*.gz")))
-    draft = _draft(
-        paths,
+def test_noaa_hrrr_without_a_manifest_source_cannot_date_the_cycle(tmp_path):
+    """The live failure of #322: canonical hrefs alone carry no cycle date."""
+    paths = _stage(tmp_path, sorted((DATA / "noaa_hrrr").iterdir()))
+    with pytest.raises(_files.AdapterInputError, match=r"hrrr\.YYYYMMDD"):
+        noaa_hrrr.create(paths, located_draft(_draft(paths), {}))
+
+
+@pytest.mark.parametrize(
+    "base",
+    [
         "https://noaa-mrms-pds.s3.amazonaws.com/GUAM/MultiSensor_QPE_01H_Pass1_00.00/20220601",
-    )
-    result = _through_platform(noaa_mrms_qpe, paths, draft)
+        "/GUAM/MultiSensor_QPE_01H_Pass1_00.00/20220601",
+    ],
+)
+def test_noaa_mrms_qpe(tmp_path, base):
+    paths = _stage(tmp_path, list((DATA / "noaa_mrms_qpe").glob("*.gz")))
+    result = _through_platform(noaa_mrms_qpe, paths, _draft(paths), _sources(paths, base))
     props = result.item["properties"]
     expected = json.loads((DATA / "noaa_mrms_qpe" / "expected.json").read_text())
     assert props["datetime"] == expected["properties"]["datetime"] == "2022-06-01T12:00:00Z"
@@ -193,10 +245,16 @@ def test_landsat_from_mtl_and_angle_file(tmp_path):
     assert any("_SR_B4.TIF" in line for line in result.dropped)
 
 
-def test_naip_state_and_year_come_from_the_archive_layout(tmp_path):
+@pytest.mark.parametrize(
+    "base",
+    [
+        "https://naip-analytic.s3.amazonaws.com/va/2021/60cm/rgbir_cog/39078",
+        "/va/2021/60cm/rgbir_cog/39078",
+    ],
+)
+def test_naip_state_and_year_come_from_the_archive_layout(tmp_path, base):
     paths = _stage(tmp_path, sorted((DATA / "naip").iterdir()))
-    draft = _draft(paths, "https://naip-analytic.s3.amazonaws.com/va/2021/60cm/rgbir_cog/39078")
-    result = _through_platform(naip, paths, draft)
+    result = _through_platform(naip, paths, _draft(paths), _sources(paths, base))
     props = result.item["properties"]
     assert props["naip:state"] == "va" and props["naip:year"] == "2021"
     assert props["datetime"] == "2021-09-12T16:00:00Z"
@@ -210,28 +268,28 @@ def test_naip_state_and_year_come_from_the_archive_layout(tmp_path):
 S2 = "S2A_MSIL2A_20230821T221941_N0509_R029_T01KAB_20230822T021825.SAFE"
 
 
-def _safe_group(tmp_path: Path, files: list[Path], root: Path, base: str) -> tuple[dict, dict]:
+def _safe_group(
+    tmp_path: Path, files: list[Path], root: Path, base: str
+) -> tuple[dict, dict, dict]:
     """A SAFE product as the ingest hands it over: files flat, the tree only
-    in the hrefs."""
+    in the manifest's sources."""
     paths: dict[str, Path] = {}
-    hrefs: dict[str, str] = {}
     for source in files:
         target = tmp_path / source.name
         shutil.copy(source, target)
-        key = source.name
-        paths[key] = target
-        hrefs[key] = f"{base}/{source.relative_to(root.parent).as_posix()}"
-    draft = _draft(paths)
-    for key, href in hrefs.items():
-        draft["assets"][key]["href"] = href
-    return paths, draft
+        paths[source.name] = target
+    sources = _sources(paths, base)
+    for source in files:
+        sources[source.name]["source"] = f"{base}/{source.relative_to(root.parent).as_posix()}"
+    return paths, _draft(paths), sources
 
 
-def test_sentinel2_rebuilds_the_safe_tree_from_hrefs(tmp_path):
+@pytest.mark.parametrize("base", ["https://sentinel-s2-l2a.example/tiles", "/tiles/1/K/AB"])
+def test_sentinel2_rebuilds_the_safe_tree_from_the_sources(tmp_path, base):
     root = DATA / "sentinel2" / S2
     files = [p for p in root.rglob("*") if p.is_file()]
-    paths, draft = _safe_group(tmp_path, files, root, "https://sentinel-s2-l2a.example/tiles")
-    result = _through_platform(sentinel2, paths, draft)
+    paths, draft, sources = _safe_group(tmp_path, files, root, base)
+    result = _through_platform(sentinel2, paths, draft, sources)
     expected = json.loads((DATA / "sentinel2" / "expected_output.json").read_text())
     props = result.item["properties"]
     assert props["datetime"] == expected["properties"]["datetime"]
@@ -243,18 +301,41 @@ def test_sentinel2_rebuilds_the_safe_tree_from_hrefs(tmp_path):
     # The band JP2s and the rest of the SAFE the package lists are not in the
     # group: dropped, and none of the tree's staged paths leaked.
     assert len(result.dropped) > 30
-    assert all(
-        a["href"].startswith("https://sentinel-s2-l2a.example/")
-        for a in result.item["assets"].values()
-    )
 
 
 def test_safe_rebuild_refuses_hrefs_without_the_product_directory(tmp_path):
     root = DATA / "sentinel2" / S2
-    paths, draft = _safe_group(tmp_path, [root / "manifest.safe"], root, "https://x")
-    draft["assets"]["manifest.safe"]["href"] = "/api/assets/col/draft/manifest.safe"
-    with pytest.raises(_files.AdapterInputError, match="reference-mode"):
-        sentinel2.create(paths, draft)
+    paths, draft, _ = _safe_group(tmp_path, [root / "manifest.safe"], root, "https://x")
+    # No manifest source: the adapter is left with the canonical href.
+    with pytest.raises(_files.AdapterInputError, match=r"carries no \.SAFE directory"):
+        sentinel2.create(paths, located_draft(draft, {}))
+
+
+@pytest.mark.parametrize(
+    "inside",
+    [
+        "/etc/escaped",  # an empty segment: the remainder would be an absolute path
+        "../escaped",
+        "a/../../escaped",
+        "a/./b",
+        "a\\b",
+        "",
+    ],
+)
+def test_safe_rebuild_refuses_a_source_path_that_leaves_the_product(tmp_path, inside):
+    """The tree is rebuilt from SOURCE paths (object keys the platform does
+    not control), so nothing may be linked outside the product directory."""
+    staged = tmp_path / "staged"
+    staged.mkdir()
+    (staged / "f.xml").write_text("<x/>")
+    paths = {"f": staged / "f.xml"}
+    draft = {"assets": {"f": {"href": f"https://x/P.SAFE/{inside}"}}}
+    into = tmp_path / "into"
+    into.mkdir()
+    with pytest.raises(_files.AdapterInputError, match="unusable path"):
+        _files.rebuild_tree(paths, draft, ".SAFE", into)
+    assert not (tmp_path / "escaped").exists()
+    assert not any(p.is_symlink() for p in into.rglob("*"))
 
 
 def test_sentinel1_names_grd_and_hands_it_the_rebuilt_tree(tmp_path, monkeypatch):
@@ -276,10 +357,10 @@ def test_sentinel1_names_grd_and_hands_it_the_rebuilt_tree(tmp_path, monkeypatch
     for name in files:
         (tmp_path / name).write_text("<x/>")
         paths[name] = tmp_path / name
-    draft = _draft(paths, "https://sentinel-s1-l1c.example/GRD/2021")
+    sources = _sources(paths, "https://sentinel-s1-l1c.example/GRD/2021")
     for name, rel in files.items():
-        draft["assets"][name]["href"] = f"https://sentinel-s1-l1c.example/GRD/2021/{rel}"
-    sentinel1.create(paths, draft)
+        sources[name]["source"] = f"https://sentinel-s1-l1c.example/GRD/2021/{rel}"
+    sentinel1.create(paths, located_draft(_draft(paths), sources))
     (root,) = seen
     assert root.endswith("S1A_IW_GRDH_1SDV_X.SAFE")
     assert (Path(root) / "annotation" / "s1a-iw-grd-vv-001.xml").read_text() == "<x/>"
