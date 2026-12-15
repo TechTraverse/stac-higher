@@ -780,3 +780,37 @@ def test_queue_delete_jobs_rejects_an_unknown_condition():
 
     with pytest.raises(ValueError, match="QUEUE_DELETE_JOBS"):
         Settings.from_env({"QUEUE_DELETE_JOBS": "sometimes"})
+
+
+# --- #329: health thresholds --------------------------------------------------
+
+
+def test_health_threshold_defaults():
+    settings = Settings.from_env(env={})
+    assert settings.health_heartbeat_stale_seconds == 300
+    assert settings.health_slot_grace_seconds == 300
+
+
+def test_health_thresholds_are_read_from_the_environment():
+    settings = Settings.from_env(
+        env={"HEALTH_HEARTBEAT_STALE_SECONDS": "120", "HEALTH_SLOT_GRACE_SECONDS": "60"}
+    )
+    assert settings.health_heartbeat_stale_seconds == 120  # the floor itself
+    assert settings.health_slot_grace_seconds == 60
+
+
+@pytest.mark.parametrize(
+    ("name", "bad", "floor"),
+    [
+        ("HEALTH_HEARTBEAT_STALE_SECONDS", "119", 120),
+        ("HEALTH_HEARTBEAT_STALE_SECONDS", "0", 120),
+        ("HEALTH_HEARTBEAT_STALE_SECONDS", "soon", 120),
+        ("HEALTH_SLOT_GRACE_SECONDS", "59", 60),
+        ("HEALTH_SLOT_GRACE_SECONDS", "-1", 60),
+    ],
+)
+def test_a_health_threshold_below_its_floor_fails_startup(name, bad, floor):
+    """One late heartbeat tick, or one slow cancellation, must not restart
+    the pod."""
+    with pytest.raises(ValueError, match=rf"{name} must be a whole number >= {floor}"):
+        Settings.from_env(env={name: bad})

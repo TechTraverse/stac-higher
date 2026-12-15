@@ -393,8 +393,15 @@ async def test_health_gets_an_executor_probe(monkeypatch):
     monkeypatch.setattr(process_jobs, "build_run_watcher", lambda q, s: idle())
     monkeypatch.setattr(process_jobs, "build_cancel_listener", lambda q, s: idle())
 
-    await main_module.run(Settings.from_env(env={}))
+    await main_module.run(
+        Settings.from_env(
+            env={"HEALTH_HEARTBEAT_STALE_SECONDS": "240", "HEALTH_SLOT_GRACE_SECONDS": "90"}
+        )
+    )
     assert isinstance(captured["executor_status"], ExecutorProbe)
+    # #329: the stuck-worker thresholds come from settings.
+    assert captured["heartbeat_stale_seconds"] == 240
+    assert captured["slot_grace_seconds"] == 90
 
 
 def test_build_queue_passes_the_delete_policy_from_settings():
