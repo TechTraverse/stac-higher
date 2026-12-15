@@ -10,7 +10,8 @@ STAC item:
   file whose name is a settled sibling's FULL name plus a known sidecar
   suffix joins that sibling's product too (``x.grib2`` + ``x.grib2.idx``,
   ``x.tif`` + ``x.tif.aux.xml``, delivery's ``x.tif.sha256``); the item id
-  stays the primary's stem. There
+  stays the primary's stem (or, with ``grouping.item_id = "path"``, its
+  directory + stem; see ``_item_id``). There
   is no manifest telling us a group is "complete", so a group waits
   ``timeout_seconds`` from when its earliest member settled — giving late
   siblings time to arrive — then is emitted (``on_timeout: ingest_partial``) or
@@ -97,6 +98,18 @@ def _safe_item_id(name: str) -> str:
     return cleaned
 
 
+def _item_id(directory: str, stem: str, mode: str) -> str:
+    """The item id for a product at ``directory`` (relative to the association's
+    source path) whose primary has ``stem``. ``stem`` mode is the filename stem
+    alone; ``path`` keeps the directory segments too (``d1/conus/x`` →
+    ``d1_conus_x``) so a name repeated under dated directories stays distinct.
+    A top-level file gets the same id in both modes."""
+    if mode == "path":
+        segments = [seg for seg in directory.replace("\\", "/").split("/") if seg not in ("", ".")]
+        stem = "/".join([*segments, stem])
+    return _safe_item_id(stem)
+
+
 async def group_stage(
     repo: IngestRepo,
     association_id: str,
@@ -107,13 +120,14 @@ async def group_stage(
     settled = await repo.list_ledger_by_status(association_id, STATUS_SETTLED)
     if config.grouping.rule == "shared_basename":
         return await _group_shared_basename(repo, association_id, config, settled, now)
-    return _group_none(settled)
+    return _group_none(settled, config.grouping.item_id)
 
 
-def _group_none(settled: list[LedgerEntry]) -> GroupResult:
+def _group_none(settled: list[LedgerEntry], id_mode: str = "stem") -> GroupResult:
     result = GroupResult()
     for entry in settled:
-        item_id = _safe_item_id(_stem(entry.source_path))
+        directory, name = posixpath.split(entry.source_path)
+        item_id = _item_id(directory, _stem(name), id_mode)
         result.ready.append(ReadyGroup(item_id=item_id, members=[entry]))
     return result
 
@@ -141,7 +155,7 @@ async def _group_shared_basename(
 
     result = GroupResult()
     timeout = config.grouping.timeout_seconds
-    for (_, stem), members in buckets.items():
+    for (directory, stem), members in buckets.items():
         earliest = min(
             (m.updated_at for m in members if m.updated_at is not None),
             default=now,
@@ -167,5 +181,7 @@ async def _group_shared_basename(
         ordered = [m for m in members if m.source_path not in appended] + [
             m for m in members if m.source_path in appended
         ]
-        result.ready.append(ReadyGroup(item_id=_safe_item_id(stem), members=ordered))
+        result.ready.append(ReadyGroup(
+                item_id=_item_id(directory, stem, config.grouping.item_id), members=ordered
+            ))
     return result
