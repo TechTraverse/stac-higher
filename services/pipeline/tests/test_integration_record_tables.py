@@ -39,6 +39,12 @@ async def _exec(sql, params=()):
 
 @pytest.fixture
 async def world():
+    # An earlier module may have left the process-wide pool open on its own,
+    # now closed, event loop. Awaiting that pool's close from this loop is
+    # cancelled, so drop the reference and let this test open a fresh pool.
+    from pipeline.db import pool as pool_module
+
+    pool_module._pools.clear()
     ids = {k: str(uuid.uuid4()) for k in ("connection", "assoc", "other")}
     await _exec(
         "INSERT INTO stac_higher.connections (id, name, protocol, group_id, created_by, enabled)"
