@@ -1484,7 +1484,7 @@ Every job now has a timeout (#224): one attempt is cancelled past it and fails w
 - Mitigated by: the stall sweeps, which already re-drive these rows; the start-up check that keeps every timeout 120 s below its sweep; `pipeline_job_runs_total{outcome="timeout"}`.
 - Tracked in: `services/pipeline/src/pipeline/queue/timeouts.py`; `config.py` (`check_job_timeouts`, `DEFAULT_*JOB_TIMEOUT_SECONDS`).
 
-### I-208 · `ingest_files` and `delivery_log` keep every row of a live link; only the every-minute reads are bounded 🟡
+### I-209 · `ingest_files` and `delivery_log` keep every row of a live link; only the every-minute reads are bounded 🟡
 Rows of an active link are never pruned (I-36: the retention sweeps remove soft-deleted links' rows and itemless terminal deliveries only). At the M3 rate that is about 2.6 million rows a day per link in each table. Migration 037 (#226) makes the pipeline's every-minute statements independent of that history: the recovery and stall sweeps, GROUP's read of settled files, and the monitor's failure, dead-letter and breach checks each go through a partial index holding only the rows in flight, and discovery asks the ledger once per 1,000 listed files. What still grows with history:
 - **The tables and their full indexes.** No pruning, no time partitioning. `delivery_log` cannot be partitioned by time as it is (its `UNIQUE (association_id, item_id)` is the redelivery key, I-36); `ingest_files` could be.
 - **Reads of a whole link**: the delivery panel's "20 newest" (`listDeliveries`, every 15 s while open) sorts every row of the link; the delete-impact counts and the soft-delete marks scan them (bounded by `lib/db/bulk.ts`, #219); the hourly itemless-delivery sweep scans all terminal rows.
