@@ -514,15 +514,16 @@ class _FakeJobManager:
         self.calls.append(("finish", job.id, status, delete_job))
 
 
-def _stalled_job(job_id: int, attempts: int = 0):
+def _stalled_job(job_id: int, attempts: int = 0, task_name: str = "pipeline.cube_append"):
     from procrastinate.jobs import Job
 
+    locked = task_name == "pipeline.cube_append"
     return Job(
         id=job_id,
         queue="default",
-        lock="cube:s",
-        queueing_lock="cube:s",
-        task_name="pipeline.cube_append",
+        lock="cube:s" if locked else None,
+        queueing_lock="cube:s" if locked else None,
+        task_name=task_name,
         attempts=attempts,
     )
 
@@ -639,3 +640,28 @@ async def test_retry_stalled_skips_a_job_it_cannot_close(queue, monkeypatch):
     _wire_manager(queue, monkeypatch, manager)
     assert await queue.retry_stalled("pipeline.cube_append") == 1
     assert [c[:2] for c in manager.calls[1:]] == [("retry", 1), ("finish", 1), ("retry", 2)]
+
+
+async def test_retry_stalled_without_a_name_asks_for_every_task(queue, monkeypatch, caplog):
+    """#227: ``None`` reaches Procrastinate as task_name=None (its query's
+    "any task"), and each recovery is logged under the job's own name."""
+    import logging
+
+    from pipeline.queue.procrastinate_backend import STALLED_WORKER_SECONDS
+
+    manager = _FakeJobManager(
+        [_stalled_job(1), _stalled_job(2, task_name="pipeline.process_trigger")]
+    )
+    _wire_manager(queue, monkeypatch, manager)
+    with caplog.at_level(logging.WARNING, logger="pipeline.queue.procrastinate_backend"):
+        assert await queue.retry_stalled() == 2
+    assert manager.calls[0] == (
+        "get",
+        {"task_name": None, "seconds_since_heartbeat": STALLED_WORKER_SECONDS},
+    )
+    names = {
+        r.job_id: r.job_name
+        for r in caplog.records
+        if r.getMessage() == "stalled job recovered"
+    }
+    assert names == {1: "pipeline.cube_append", 2: "pipeline.process_trigger"}
