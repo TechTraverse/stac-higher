@@ -41,6 +41,18 @@ The Procrastinate backend installs its objects into a dedicated `procrastinate`
 PostgreSQL schema (see `docs/decisions/0001-migration-ownership.md`). An SQS
 backend lands in Phase 8 as a second implementation of the same ABC.
 
+**Crash recovery (#227).** A worker killed mid-job raises nothing, so the job
+stays `doing`. The minute `pipeline.stalled_job_recovery` periodic calls
+`retry_stalled()` for every task: a `doing` job whose worker's heartbeat is
+300 s old (or whose worker row is gone) goes back to `todo`, at most 3 times
+(`MAX_STALLED_ATTEMPTS`, drawn from the same `attempts` budget as `RetrySpec`
+retries and job timeouts); a job a waiting `queueing_lock` covers, or one at
+the cap, is closed `failed`. Periodic ticks are requeued like any job. A job
+that *hangs* on a live worker is the timeout's case (#224), not this one.
+The ledger sweeps still own work that has a database row;
+`tests/test_every_status_has_an_exit.py` fails when a status of a record table
+has no way out.
+
 ## Environment contract
 
 | Variable | Default | Purpose |
@@ -280,7 +292,7 @@ pgstac item change → item_events (trigger) → dispatch → deliver
   `cube_append` a dead worker left `doing` (`QueueBackend.retry_stalled`;
   heartbeat silent 300 s, the workers' prune horizon too; one job is
   requeued at most 3 times), which would otherwise hold its sink's lock
-  forever, then re-enqueues sinks with `pending` rows older than 2 minutes.
+  forever (since #227 the minute stalled-job recovery covers these jobs too), then re-enqueues sinks with `pending` rows older than 2 minutes.
   The cap is per job, not per sink: crash-loop protection for a sink's work
   belongs on its ledger rows (`cube_appends.attempts`, Z-4). `cube_append`
   claims ≤ 50 pending rows and appends their headers virtually to the cube's

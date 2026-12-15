@@ -1047,16 +1047,16 @@ job that then succeeds is deleted; the live check sets `never` to observe it.
 
 ## Follow-ups to file (T0)
 
-- **F1:** a connection check stranded `running` by a worker crash or hang
+- **F1 (#325):** a connection check stranded `running` by a worker crash or hang
   never finishes (only the 30-day delete removes it). Fix: the drain (or the
   history sweep) fails `running` checks older than N minutes by
   `requested_at`. No migration. Removes T4's waiver.
-- **F2:** a process trigger's item batch is lost when the job exhausts its
+- **F2 (#326):** a process trigger's item batch is lost when the job exhausts its
   attempts before the run row exists. Same for a push finalize before its
   claim. This is #42's shape outside delivery: the dispatcher marks the
   outbox processed when the work exists only in job arguments. Includes the
   duplicate-items-on-rerun nit (D4).
-- **F3:** I-172 as an issue: the crash between the Reconciler verdict and
+- **F3 (#327):** I-172 as an issue: the crash between the Reconciler verdict and
   the `process_finalize` enqueue.
 
 ## Open questions for the lead
