@@ -198,6 +198,7 @@ def test_ingest_defaults_match_golden():
     assert cfg.grouping.rule == golden["grouping"]["rule"]
     assert cfg.grouping.timeout_seconds == golden["grouping"]["timeout_seconds"]
     assert cfg.grouping.on_timeout == golden["grouping"]["on_timeout"]
+    assert cfg.grouping.item_id == golden["grouping"]["item_id"]
     assert cfg.post_ingest == golden["post_ingest"]
 
 
