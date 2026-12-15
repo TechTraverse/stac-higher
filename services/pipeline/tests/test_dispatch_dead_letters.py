@@ -230,7 +230,7 @@ async def test_a_replay_that_fails_again_stays_open_with_new_reason_and_attempts
     (row,) = repo.open_dead_letters()
     assert row.attempts == CAP + 2 and row.reason == "retry_cap"
     assert repo.dead_letters[7]["replay_requested"] is False
-    assert repo.dead_letters[7]["replay_claimed"] is False
+    assert repo.dead_letters[7]["replay_claimed"] is None
     # The flag is gone, so the drain does not spin on it.
     assert await dispatch_until_empty(
         ReplayDispatchRepo(repo), h._deliver, enqueue_finalize=h._finalize, mark_delete_gc=h._mark
@@ -377,41 +377,276 @@ async def test_an_item_that_never_became_visible_is_not_stored():
 # the store itself failing
 
 
-async def test_a_failed_store_keeps_the_change_in_the_outbox(caplog):
-    """A change leaves the outbox only once its row exists."""
-    repo = FakeDispatchRepo(
+async def test_a_failed_store_keeps_a_wholly_given_up_change_in_the_outbox(caplog):
+    """A change that was not dispatched at all leaves the outbox only once its
+    row exists."""
+    repo = _FlakyRepo(
         events=[
             _event(1, "a", attempts=CAP),
             _event(2, "b", collection="other"),
         ],
         associations=ASSOC,
-        process_sources={**SOURCES, "other": []},
         items={("c", "a"): _item("a"), ("other", "b"): _item("b")},
     )
     repo.record_error = TimeoutError("pool timeout")
 
-    async def _assoc(collection_id):
+    async def _get_item(collection_id, item_id):
         if collection_id == "c":
-            raise TimeoutError("assoc timeout")
-        return []
+            raise TimeoutError("pool timeout")
+        return _item(item_id)
 
-    repo.list_deliver_associations = _assoc
+    repo.get_item = _get_item
     h = Harness(repo)
     with caplog.at_level("ERROR"):
         result = await h.dispatch()
-    # Event 1 is neither drained nor partly dispatched; event 2 is untouched.
+    # Event 1 is not drained; event 2 is untouched by the failure.
     assert repo.processed == [2]
     assert repo.released == [([1], DISPATCH_RETRY_MAX_SECONDS)]
-    assert h.runs == [] and h.deliveries == []
     assert repo.dead_letters == {} and result.dead_letters == 0
-    assert any("could not be stored" in r.getMessage() for r in caplog.records)
-    # The store recovers: the next handling stores it and sends the rest once.
+    rec = next(r for r in caplog.records if "could not be stored" in r.getMessage())
+    assert rec.event_ids == [1]
+    # The store recovers: the next handling stores it and drains it.
     repo.record_error = None
     repo.make_due([1])
     await h.dispatch()
     assert repo.processed == [2, 1]
-    assert h.ran() == ["a"]
+    assert [d.parts for d in repo.open_dead_letters()] == [None]
+
+
+async def test_a_failed_store_does_not_hold_back_the_parts_that_computed(caplog):
+    """Review of #252: a PARTIAL give-up whose row cannot be written (for
+    example migration 036 is not applied) must not stall the change's other
+    parts. They dispatch, the event drains, and the loss is logged."""
+    repo = _NoAssociations(
+        events=[_event(1, "a", attempts=CAP)],
+        associations=ASSOC,
+        process_sources=SOURCES,
+        items={("c", "a"): _item("a")},
+    )
+    repo.record_error = TimeoutError("pool timeout")
+    h = Harness(repo)
+    with caplog.at_level("WARNING"):
+        result = await h.dispatch()
+    assert h.ran() == ["a"]  # the process run that computed went out
+    assert repo.processed == [1] and repo.released == []
+    assert repo.dead_letters == {} and result.dead_letters == 0
+    rec = next(r for r in caplog.records if "partial give-up" in r.getMessage())
+    assert rec.levelname == "WARNING"
+    assert rec.event_ids == [1] and rec.unrecorded_parts == ["deliveries"]
+    assert rec.exc_info is not None
+
+
+async def test_a_mixed_failed_store_holds_only_the_whole_changes():
+    class _Mixed(_NoAssociations):
+        async def get_item(self, collection_id, item_id):
+            if item_id == "whole":
+                raise TimeoutError("pool timeout")
+            return await super().get_item(collection_id, item_id)
+
+    repo = _Mixed(
+        events=[_event(1, "whole", attempts=CAP), _event(2, "part", attempts=CAP)],
+        associations=ASSOC,
+        process_sources=SOURCES,
+        items={("c", "whole"): _item("whole"), ("c", "part"): _item("part")},
+    )
+    repo.record_error = TimeoutError("pool timeout")
+    h = Harness(repo)
+    await h.dispatch()
+    assert h.ran() == ["part"]
+    assert repo.processed == [2]
+    assert repo.released == [([1], DISPATCH_RETRY_MAX_SECONDS)]
+
+
+# --------------------------------------------------------------------------- #
+# review of #252: a stored row must not outlive a change that dispatched
+
+
+async def test_a_row_stored_before_a_failed_enqueue_is_closed_when_the_change_later_dispatches():
+    """The row is written before the enqueues. If an enqueue then raises, the
+    claim is neither drained nor released; after the stale-claim window the
+    event is handled again and may dispatch in full. Its row must close, or
+    the alert is false and a replay would dispatch the change twice."""
+    repo = _NoAssociations(
+        events=[_event(1, "a", attempts=CAP)],
+        associations=ASSOC,
+        process_sources=SOURCES,
+        items={("c", "a"): _item("a")},
+    )
+    h = Harness(repo)
+
+    async def _queue_down(_batches):
+        raise ConnectionError("queue down")
+
+    with pytest.raises(ConnectionError):
+        await dispatch_once(
+            repo,
+            h._deliver,
+            enqueue_finalize=h._finalize,
+            mark_delete_gc=h._mark,
+            enqueue_process_runs=_queue_down,
+        )
+    # Stored, but the event is still claimed and not drained.
     assert [d.parts for d in repo.open_dead_letters()] == [("deliveries",)]
+    assert repo.processed == []
+
+    # The claim goes stale; the fault is gone; the event dispatches in full.
+    repo.claimed.discard(1)
+    repo.healthy = True
+    await h.dispatch()
+    assert h.delivered() == ["a"] and h.ran() == ["a"]
+    assert repo.processed == [1]
+    assert repo.open_dead_letters() == []
+    assert repo.dead_letters[1]["resolution"] == "dispatched"
+    # Nothing is left to replay.
+    assert repo.request_replay([1]) == 0
+    assert (await h.replay()).claimed == 0
+    assert len(h.deliveries) == 1
+
+
+async def test_only_events_that_completed_without_a_give_up_are_closed():
+    repo = _FlakyRepo(
+        events=[_event(1, "a", attempts=CAP), _event(2, "b"), _event(3, "c")],
+        associations=ASSOC,
+        items={("c", "a"): _item("a")},
+    )
+
+    async def _get_item(collection_id, item_id):
+        if item_id == "a":
+            raise TimeoutError("pool timeout")
+        if item_id == "c":
+            return None  # not yet visible: deferred
+        return _item(item_id)
+
+    repo.get_item = _get_item
+    h = Harness(repo)
+    await h.dispatch()
+    assert repo.closed == [[2]]  # not the given-up one, not the deferred one
+    assert [d.event_id for d in repo.open_dead_letters()] == [1]
+
+
+async def test_a_failed_close_never_stalls_the_outbox(caplog):
+    """On a database without migration 036 the close fails on every claim."""
+    repo = FakeDispatchRepo(
+        events=[_event(1, "a")], associations=ASSOC, items={("c", "a"): _item("a")}
+    )
+    repo.close_error = RuntimeError("relation does not exist")
+    h = Harness(repo)
+    with caplog.at_level("WARNING"):
+        await h.dispatch()
+    assert h.delivered() == ["a"] and repo.processed == [1]
+    rec = next(r for r in caplog.records if "could not be closed" in r.getMessage())
+    assert rec.levelname == "WARNING" and rec.affected_events == 1
+
+
+async def test_storing_again_reopens_a_replayed_row_but_never_a_dismissed_one():
+    repo = _FlakyRepo(events=[_event(1, "a", attempts=CAP), _event(2, "b", attempts=CAP)])
+    h = Harness(repo)
+    await h.dispatch()
+    repo.dead_letters[1]["resolution"] = "replayed"
+    repo.dismiss([2])
+    # Both events are handled again (a claim re-driven after a crash).
+    repo.processed.clear()
+    repo.claimed.clear()
+    await h.dispatch()
+    assert repo.dead_letters[1]["resolution"] is None
+    assert repo.dead_letters[2]["resolution"] == "dismissed"
+
+
+async def test_a_replay_does_not_close_its_own_row_as_dispatched():
+    repo = _FlakyRepo(
+        events=[_event(7, "a", attempts=CAP)],
+        associations=ASSOC,
+        items={("c", "a"): _item("a")},
+    )
+    h = Harness(repo)
+    await h.dispatch()
+    repo.healthy = True
+    repo.request_replay([7])
+    await h.replay()
+    assert repo.dead_letters[7]["resolution"] == "replayed"
+    assert repo.closed == []
+
+
+# --------------------------------------------------------------------------- #
+# review of #252: a failed replay must never be resolved as replayed
+
+
+async def test_a_failed_replay_reclaimed_by_an_overlapping_poll_is_not_resolved():
+    """The replay fails and is re-recorded (flag and claim cleared). Before
+    this pass reaches mark_replayed, an operator flags the row again and an
+    overlapping poll claims it. The first pass must not resolve it."""
+
+    class _Raced(_FlakyRepo):
+        race: bool = False
+
+        async def record_dead_letters(self, entries):
+            await super().record_dead_letters(entries)
+            if self.race:
+                self.race = False
+                self.request_replay([e.event_id for e in entries])
+                await self.claim_replays(10)  # the overlapping poll's claim
+
+    repo = _Raced(
+        events=[_event(7, "a", attempts=CAP)],
+        associations=ASSOC,
+        items={("c", "a"): _item("a")},
+    )
+    h = Harness(repo)
+    await h.dispatch()
+    repo.request_replay([7])
+    repo.race = True
+    await h.replay()
+    row = repo.dead_letters[7]
+    assert row["resolution"] is None  # nothing was delivered
+    assert row["replay_claimed"] is not None  # the other poll still holds it
+    assert h.deliveries == []
+
+
+async def test_mark_replayed_matches_the_claim_it_was_given():
+    """The table-level guard: a row claimed again since is left alone."""
+    repo = _FlakyRepo(events=[_event(7, "a", attempts=CAP)])
+    await Harness(repo).dispatch()
+    repo.request_replay([7])
+    (first,) = await repo.claim_replays(10)
+    assert first.replay_claimed_at is not None
+    # Released and claimed again by someone else.
+    repo.dead_letters[7]["replay_claimed"] = None
+    (second,) = await repo.claim_replays(10)
+    assert second.replay_claimed_at != first.replay_claimed_at
+    await repo.mark_replayed([(7, first.replay_claimed_at)])
+    assert repo.dead_letters[7]["resolution"] is None
+    await repo.mark_replayed([(7, second.replay_claimed_at)])
+    assert repo.dead_letters[7]["resolution"] == "replayed"
+
+
+async def test_a_partial_replay_whose_store_fails_is_held_not_half_dispatched():
+    """Item 3 is for outbox events. A replayed row that cannot be re-recorded
+    keeps its claim and dispatches nothing, so the retry after the stale-claim
+    window does not send the computed parts twice."""
+
+    repo = _NoAssociations(
+        events=[_event(1, "a", attempts=CAP)],
+        associations=ASSOC,
+        process_sources=SOURCES,
+        items={("c", "a"): _item("a")},
+    )
+    h = Harness(repo)
+
+    async def _no_sources(_collection_id):
+        raise TimeoutError("sources timeout")
+
+    repo.list_process_sources = _no_sources
+    await h.dispatch()  # both parts owed
+    assert [d.parts for d in repo.open_dead_letters()] == [("deliveries", "process_runs")]
+    # Replay: deliveries now work, process runs still fail, the store is down.
+    repo.healthy = True
+    repo.request_replay([1])
+    repo.record_error = TimeoutError("pool timeout")
+    await h.replay()
+    assert h.deliveries == []
+    row = repo.dead_letters[1]
+    assert row["resolution"] is None and row["replay_claimed"] is not None
+    assert row["entry"].parts == ("deliveries", "process_runs")
 
 
 async def test_a_failed_store_on_replay_leaves_the_row_claimed_not_resolved():
@@ -426,6 +661,6 @@ async def test_a_failed_store_on_replay_leaves_the_row_claimed_not_resolved():
     repo.record_error = TimeoutError("pool timeout")
     await h.replay()
     row = repo.dead_letters[7]
-    assert row["resolution"] is None and row["replay_claimed"] is True
+    assert row["resolution"] is None and row["replay_claimed"] is not None
     # Claimed, so the same wake does not pick it up again.
     assert (await h.replay()).claimed == 0

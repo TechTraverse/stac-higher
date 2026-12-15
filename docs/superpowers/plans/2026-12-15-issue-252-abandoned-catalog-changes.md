@@ -78,7 +78,7 @@ One row per given-up change, keyed by the original event:
 | `attempts int` | handlings so far, replays included |
 | `first_failed_at`, `last_failed_at` | when it was first stored / last failed |
 | `replay_requested_at`, `replay_requested_by`, `replay_claimed_at` | the app's replay flag and the pipeline's claim |
-| `resolved_at`, `resolution` | `replayed` \| `dismissed`; both NULL while open (CHECK) |
+| `resolved_at`, `resolution` | `replayed` \| `dismissed` \| `dispatched`; both NULL while open (CHECK) |
 
 Indexes: open rows by collection (the alert count and the list), and flagged
 open rows (the replay claim).
@@ -92,11 +92,25 @@ open rows (the replay claim).
   row records what is still owed and a replay handles only that.
 - **Written before the drain, idempotently.** `record_dead_letters` is an
   upsert on `event_id` and runs before any enqueue of the claim. If the write
-  fails (the database is the usual reason a change got here), the affected
-  events are **not** drained: they are released for retry with the longest
-  cool-off and come back to the same point. A change leaves the outbox only
-  once its row exists. This also covers a pipeline running before migration
-  036 is applied.
+  fails (the database is the usual reason a change got here, or migration 036
+  is not applied yet):
+  - a change given up on **whole** (`parts` NULL) is not drained: it is
+    released for retry with the longest cool-off and comes back to the same
+    point, so it leaves the outbox only once its row exists;
+  - a change given up on **in part** is not held back *(amended in review)*.
+    Deferring it would stall its deliveries and process runs for as long as
+    the table is unavailable, undoing #253/#262. Its computed parts dispatch,
+    it drains, and the unrecorded parts are logged at WARNING;
+  - a replayed row is held whole either way: its row already lists what is
+    owed and it keeps its claim, so nothing is sent twice.
+- **A row never outlives a change that dispatched** *(amended in review)*.
+  The row is written before the enqueues. If an enqueue raises or the worker
+  dies, the claim is redone after `STALE_CLAIM_SECONDS` and may dispatch in
+  full. Every event that completes without a give-up therefore closes any
+  open row of its `event_id` (`close_dead_letters`, resolution `dispatched`,
+  one guarded UPDATE per claim just before `mark_processed`). The upsert
+  reopens a row resolved as `replayed` or `dispatched`; never a `dismissed`
+  one.
 - **What is stored:** give-ups 1–6 above. **Not stored:** the I-38 "never
   became visible" drain (no item, nothing to replay), and the quiet
   "cube tables absent" case (no sink can exist, nothing lost).
@@ -136,6 +150,11 @@ open rows (the replay claim).
   - The item no longer exists → nothing is owed; resolved as `replayed`.
   - A crashed replay keeps its claim, which is reclaimable after the outbox's
     `STALE_CLAIM_SECONDS` (600 s).
+  - *(Amended in review.)* `mark_replayed` takes `(event_id,
+    replay_claimed_at)` pairs and matches the stamp, and `ReplayDispatchRepo`
+    leaves out every id it handed to `record_dead_letters`. Without both, a
+    row re-flagged and re-claimed between a failed replay's upsert and its
+    `mark_replayed` was resolved with nothing delivered.
 - **UI:** none in this slice. The alert shows in the existing alerts card
   with its label; a panel on the collection page (list, replay, dismiss — the
   `IngestFailuresPanel` shape) is a follow-up issue.
@@ -225,8 +244,13 @@ Pipeline:
   change drained at the cap lands in the table and can be replayed** (store →
   flag → replay drain dispatches it once → row `replayed`); bad data lands
   with `bad_data`; a part failure at the cap stores only that part and a
-  replay enqueues only that part; a failed store keeps the events in the
-  outbox and enqueues nothing for them; the gc-mark give-up is stored; the
+  replay enqueues only that part; a failed store keeps a wholly given-up
+  change in the outbox, lets a partial one dispatch its other parts, and
+  holds a replayed one; a row stored before a failed enqueue closes as
+  `dispatched` when the change later completes; a failed close never stalls
+  the outbox; storing again reopens `replayed` but not `dismissed`; a failed
+  replay re-claimed by an overlapping poll is not resolved; the gc-mark
+  give-up is stored; the
   visibility drain is not; a replay that fails again stays open with updated
   reason and attempts and no flag; a replay of a vanished item resolves;
   `TypeError` / `AttributeError` drain at once.

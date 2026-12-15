@@ -19,7 +19,8 @@
  *            audit_log.
  *
  * A dismiss racing a replay the pipeline already claimed wins: the pipeline
- * resolves only rows that are still open.
+ * resolves only rows that are still open, and a change that fails again
+ * never reopens a dismissed row.
  *
  * The vocabulary is pinned by `tests/contract-fixtures/dispatch-dead-letters.json`
  * against the pipeline's constants and the migration's CHECK lists.
@@ -36,7 +37,9 @@ export type DeadLetterReason = (typeof DEAD_LETTER_REASONS)[number];
 export const DEAD_LETTER_PARTS = ["process_runs", "deliveries", "cube_appends"] as const;
 export type DeadLetterPart = (typeof DEAD_LETTER_PARTS)[number];
 
-export const DEAD_LETTER_RESOLUTIONS = ["replayed", "dismissed"] as const;
+/** `dispatched`: the pipeline closed the row because the outbox event
+ * itself completed after the row was written. */
+export const DEAD_LETTER_RESOLUTIONS = ["replayed", "dismissed", "dispatched"] as const;
 export type DeadLetterResolution = (typeof DEAD_LETTER_RESOLUTIONS)[number];
 
 /** The two operator verbs, and the response key each count is returned under. */

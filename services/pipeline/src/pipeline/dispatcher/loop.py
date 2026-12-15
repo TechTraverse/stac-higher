@@ -30,8 +30,12 @@ Delete events still never match delivery associations.
 Giving up (#252): a change that drains without being fully dispatched (bad
 data, the retry budget spent, a cube part skipped for a lossy schema error)
 is first written to ``stac_higher.dispatch_dead_letters`` with the parts
-still owed. It leaves the outbox only once that row exists; if the write
-fails it is released for retry instead. The budget is time spent retrying
+still owed. A change given up on WHOLE leaves the outbox only once that row
+exists; if the write fails it is released for retry instead. A change given
+up on in PART is never held back by a failed write: its other parts dispatch
+and the loss is logged. An event that completes without a give-up closes any
+open row an earlier, interrupted handling left for it. The budget is time
+spent retrying
 (``retries_exhausted``), about an hour by default. An operator's replay runs
 the stored rows back through this same function (``dispatcher.replay``).
 
@@ -285,7 +289,9 @@ async def dispatch_once(
     the post-loop writes because it is fully idempotent.
 
     Given-up changes (#252) are stored after the cube step and before any
-    enqueue; a change whose row cannot be written is released for retry.
+    enqueue; a wholly given-up change whose row cannot be written is released
+    for retry. Events that complete with no give-up close any open row of
+    theirs just before the drain.
     """
     events = await repo.claim_pending_events(batch_size)
     if not events:
@@ -793,26 +799,60 @@ async def dispatch_once(
                     staged_events = [st for st in staged_events if st.event.id not in retried]
     # #252: store the changes given up on, BEFORE anything is enqueued. A
     # deferred event is handled whole again later, so it is not stored now.
+    # The upsert is keyed by event id, so a claim handled twice stores one row.
+    #
     # If the write fails (the database is the usual reason a change got here,
-    # or migration 036 is not applied yet), these events are neither drained
-    # nor partly dispatched: they go back to the outbox with the longest
-    # cool-off and reach this point again. The upsert is keyed by event id, so
-    # a claim handled twice stores one row. (Their cube rows, already offered
-    # above, are idempotent.)
+    # or migration 036 is not applied yet):
+    # - a change given up on WHOLE (parts None) is not drained. It goes back
+    #   to the outbox with the longest cool-off and reaches this point again,
+    #   so it leaves the outbox only once its row exists. Nothing of it was
+    #   going to be dispatched, so nothing is held back.
+    # - a change given up on in PART is NOT held back: stalling its
+    #   deliveries and process runs behind a table that may not exist would
+    #   undo #253/#262. Its computed parts dispatch and it drains; the failed
+    #   parts go unrecorded, with a warning.
+    # - a replayed row (``final``) is the exception: it is held whole. Its
+    #   stored row still lists every part owed, and it keeps its claim, so the
+    #   retry after the stale-claim window sends nothing twice.
     for event_id in deferred:
         dead.pop(event_id, None)
+    #: events that gave up this pass (stored or not): never closed below.
+    gave_up = set(dead)
     if dead:
         try:
             await repo.record_dead_letters(list(dead.values()))
-        except Exception:
-            logger.exception(
-                "dispatch: given-up events could not be stored; keeping them"
-                " in the outbox for retry",
-                extra={"affected_events": len(dead), "event_ids": sorted(dead)},
+        except Exception as exc:
+            final_ids = {e.id for e in events if e.final}
+            held = sorted(
+                event_id
+                for event_id, entry in dead.items()
+                if entry.parts is None or event_id in final_ids
             )
-            for event_id in dead:
-                deferred[event_id] = DISPATCH_RETRY_MAX_SECONDS
-            staged_events = [st for st in staged_events if st.event.id not in dead]
+            unrecorded = sorted(set(dead) - set(held))
+            if held:
+                logger.exception(
+                    "dispatch: given-up events could not be stored; keeping"
+                    " them in the outbox for retry",
+                    extra={"affected_events": len(held), "event_ids": held},
+                )
+                for event_id in held:
+                    deferred[event_id] = DISPATCH_RETRY_MAX_SECONDS
+                staged_events = [st for st in staged_events if st.event.id not in held]
+            if unrecorded:
+                logger.warning(
+                    "dispatch: a partial give-up could not be stored; the"
+                    " other parts of these events still dispatch and the"
+                    " failed parts are not recorded for replay",
+                    exc_info=exc,
+                    extra={
+                        "affected_events": len(unrecorded),
+                        "event_ids": unrecorded,
+                        "unrecorded_parts": sorted(
+                            {part for i in unrecorded for part in dead[i].parts or ()}
+                        ),
+                        "sqlstate": _sqlstate(exc),
+                    },
+                )
             dead = {}
     # Merge the surviving events' parts into the claim's batches.
     for staged in staged_events:
@@ -856,7 +896,25 @@ async def dispatch_once(
         await enqueue_process_runs(list(process_batches.values()))
     if batches:
         await enqueue(list(batches.values()))
-    await repo.mark_processed([e.id for e in events if e.id not in deferred])
+    done = [e.id for e in events if e.id not in deferred]
+    # #252: an event that completed with no give-up may still have an open
+    # row from an earlier handling that stored it and then failed before the
+    # drain (an enqueue raised, or the worker died; the claim went stale and
+    # was handled again). Close it, or the alert is false and a replay would
+    # dispatch the change twice. Guarded: this must never stall the outbox
+    # (it fails on every claim until migration 036 is applied).
+    completed = [event_id for event_id in done if event_id not in gave_up]
+    if completed:
+        try:
+            await repo.close_dead_letters(completed)
+        except Exception as exc:
+            logger.warning(
+                "dispatch: open dead-letter rows of completed events could"
+                " not be closed",
+                exc_info=True,
+                extra={"affected_events": len(completed), "sqlstate": _sqlstate(exc)},
+            )
+    await repo.mark_processed(done)
     by_delay: dict[int, list[int]] = {}
     for event_id, delay in deferred.items():
         by_delay.setdefault(delay, []).append(event_id)

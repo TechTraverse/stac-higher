@@ -68,8 +68,15 @@ Routes: `GET /api/alerts` (member+, own groups; admin all;
 The dispatcher turns each catalog change (an `item_events` row) into
 deliveries, process runs and cube appends. When it gives up on one, the change
 is written to `stac_higher.dispatch_dead_letters` (migration 036) **before**
-it leaves the outbox. If that write fails, the change stays in the outbox and
-is retried.
+it leaves the outbox. If that write fails:
+
+- a change given up on whole stays in the outbox and is retried (5 min
+  cool-off) until the row can be written;
+- a change given up on in part is not held back. Its other parts dispatch,
+  it drains, and the failed parts are **not recorded**: the only trace is the
+  WARNING `dispatch: a partial give-up could not be stored` (`event_ids`,
+  `unrecorded_parts`) and `pipeline_dispatch_dropped_parts_total`. This is
+  what happens on a database where migration 036 is not applied yet.
 
 | `reason` | Stored when |
 |---|---|
@@ -92,9 +99,18 @@ Each collection with open rows has one `dispatch_dead` alert. To clear it:
   changes again. A replay that works resolves the row as `replayed`; one that
   fails again leaves it open with the new reason, error and attempt count,
   and can be requested again. If the item has since been deleted, nothing is
-  owed and the row resolves.
+  owed and the row resolves. A replay is resolved only by the claim that ran
+  it (matched on `replay_claimed_at`), so a row flagged again while an
+  earlier, failed replay is finishing is not closed by mistake.
 - **Dismiss** — `POST .../dispatch-dead-letters/dismiss` (operator+, audited
   `dismiss`), same body. For a change that will never succeed.
+
+A row can also close on its own, with resolution `dispatched`: the row is
+written before the change's jobs are queued, so if queueing then fails or the
+pipeline dies, the outbox event is handled again after the 10-minute stale-claim
+window. When that handling dispatches everything, it closes the row. If it
+fails again instead, the row (even one already `replayed` or `dispatched`) is
+reopened; a `dismissed` row never is.
 
 `GET /api/collections/[id]/dispatch-dead-letters` lists them (member+ under
 the collection's group rule; `?state=open|resolved`, `?limit`). There is no

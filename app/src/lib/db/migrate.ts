@@ -1846,7 +1846,11 @@ const MIGRATIONS = [
     // - replay_requested_* is the app -> pipeline request (ADR 0004);
     //   replay_claimed_at is the pipeline's claim on it.
     // - resolved_at and resolution are set together: `replayed` by the
-    //   pipeline, `dismissed` by an operator.
+    //   pipeline when an operator's replay worked, `dismissed` by an
+    //   operator, `dispatched` by the pipeline when the outbox event itself
+    //   completed after the row was written (a handling interrupted between
+    //   the two was redone and dispatched in full). A change that fails again
+    //   reopens a `replayed` or `dispatched` row, never a `dismissed` one.
     //
     // The reason / part / resolution lists are pinned by
     // tests/contract-fixtures/dispatch-dead-letters.json. Resolved rows are
@@ -1873,7 +1877,7 @@ const MIGRATIONS = [
         replay_requested_by text,
         replay_claimed_at timestamptz,
         resolved_at timestamptz,
-        resolution text CHECK (resolution IN ('replayed', 'dismissed')),
+        resolution text CHECK (resolution IN ('replayed', 'dismissed', 'dispatched')),
         CONSTRAINT dispatch_dead_letters_resolution_check
           CHECK ((resolved_at IS NULL) = (resolution IS NULL))
       );

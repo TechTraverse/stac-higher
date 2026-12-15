@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 
@@ -9,6 +10,8 @@ from pipeline.delivery.matcher import DeliverAssociation
 from pipeline.dispatcher.loop import DEFAULT_GIVE_UP_SECONDS, retries_exhausted
 from pipeline.dispatcher.repo import (
     DEFAULT_GC_GRACE_DAYS,
+    RESOLUTION_DISMISSED,
+    RESOLUTION_DISPATCHED,
     RESOLUTION_REPLAYED,
     DeadLetter,
     DispatchRepo,
@@ -48,17 +51,50 @@ class FakeDispatchRepo(DispatchRepo):
     source_calls: int = 0
     #: #252 — dispatch_dead_letters rows keyed by event_id. Each is a dict:
     #: the DeadLetter under "entry" plus replay_requested / replay_claimed /
-    #: resolution, mirroring the table's lifecycle columns.
+    #: resolution, mirroring the table's lifecycle columns. replay_claimed is
+    #: the claim's timestamp (replay_claimed_at) or None.
     dead_letters: dict[int, dict] = field(default_factory=dict)
     #: set to make record_dead_letters raise (the store is down).
     record_error: Exception | None = None
+    #: set to make close_dead_letters raise (e.g. migration 036 not applied).
+    close_error: Exception | None = None
+    #: event ids per close_dead_letters call.
+    closed: list[list[int]] = field(default_factory=list)
+    _claim_clock: int = 0
 
     async def record_dead_letters(self, entries: Sequence[DeadLetter]) -> None:
         if self.record_error is not None:
             raise self.record_error
         for entry in entries:
             row = self.dead_letters.setdefault(entry.event_id, {"resolution": None})
-            row.update(entry=entry, replay_requested=False, replay_claimed=False)
+            row.update(entry=entry, replay_requested=False, replay_claimed=None)
+            # Reopened unless an operator dismissed it.
+            if row["resolution"] != RESOLUTION_DISMISSED:
+                row["resolution"] = None
+
+    async def close_dead_letters(self, event_ids: Sequence[int]) -> None:
+        if self.close_error is not None:
+            raise self.close_error
+        self.closed.append(list(event_ids))
+        for event_id in event_ids:
+            row = self.dead_letters.get(event_id)
+            if row and row["resolution"] is None:
+                row.update(
+                    resolution=RESOLUTION_DISPATCHED,
+                    replay_requested=False,
+                    replay_claimed=None,
+                )
+
+    def dismiss(self, event_ids: Sequence[int]) -> None:
+        """Test helper: the app's dismiss."""
+        for event_id in event_ids:
+            row = self.dead_letters[event_id]
+            if row["resolution"] is None:
+                row.update(
+                    resolution=RESOLUTION_DISMISSED,
+                    replay_requested=False,
+                    replay_claimed=None,
+                )
 
     def request_replay(self, event_ids: Sequence[int]) -> int:
         """Test helper: the app's replay request (open, not yet flagged)."""
@@ -77,10 +113,14 @@ class FakeDispatchRepo(DispatchRepo):
         rows = [
             r
             for r in self.dead_letters.values()
-            if r["resolution"] is None and r["replay_requested"] and not r["replay_claimed"]
+            if r["resolution"] is None and r["replay_requested"] and r["replay_claimed"] is None
         ][:limit]
         for row in rows:
-            row["replay_claimed"] = True
+            # A distinct stamp per claim, like now() in the claiming statement.
+            self._claim_clock += 1
+            row["replay_claimed"] = dt.datetime(2026, 12, 15, tzinfo=dt.UTC) + dt.timedelta(
+                microseconds=self._claim_clock
+            )
         return [
             ItemEvent(
                 id=r["entry"].event_id,
@@ -93,16 +133,17 @@ class FakeDispatchRepo(DispatchRepo):
                 if r["entry"].parts is not None
                 else None,
                 final=True,
+                replay_claimed_at=r["replay_claimed"],
             )
             for r in rows
         ]
 
-    async def mark_replayed(self, event_ids: Sequence[int]) -> None:
-        for event_id in event_ids:
+    async def mark_replayed(self, claims: Sequence[tuple[int, dt.datetime]]) -> None:
+        for event_id, claimed_at in claims:
             row = self.dead_letters.get(event_id)
-            if row and row["resolution"] is None and row["replay_claimed"]:
+            if row and row["resolution"] is None and row["replay_claimed"] == claimed_at:
                 row["resolution"] = RESOLUTION_REPLAYED
-                row["replay_claimed"] = False
+                row["replay_claimed"] = None
 
     async def claim_pending_events(self, limit: int) -> list[ItemEvent]:
         pending = [

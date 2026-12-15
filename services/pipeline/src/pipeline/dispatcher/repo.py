@@ -42,6 +42,10 @@ class ItemEvent:
     #: #252, replay only: never deferred. A failure goes straight back to the
     #: stored row instead of waiting out another retry budget.
     final: bool = False
+    #: #252, replay only: the row's ``replay_claimed_at`` as this claim
+    #: stamped it. ``mark_replayed`` matches on it, so a row released and
+    #: claimed again since is never resolved by the earlier claim.
+    replay_claimed_at: dt.datetime | None = None
 
 
 #: The parts of a change the dispatcher hands on, as stored in
@@ -59,10 +63,14 @@ REASON_SCHEMA_ERROR = "schema_error"
 REASONS = (REASON_BAD_DATA, REASON_RETRY_CAP, REASON_SCHEMA_ERROR)
 
 #: How a stored row was closed (``dispatch_dead_letters.resolution``). The
-#: pipeline writes ``replayed``; the app writes ``dismissed``.
+#: pipeline writes ``replayed`` (an operator's replay worked) and
+#: ``dispatched`` (the outbox event itself completed after the row was
+#: written: an enqueue failed or the worker died between the two, and the
+#: re-handled claim dispatched in full); the app writes ``dismissed``.
 RESOLUTION_REPLAYED = "replayed"
 RESOLUTION_DISMISSED = "dismissed"
-RESOLUTIONS = (RESOLUTION_REPLAYED, RESOLUTION_DISMISSED)
+RESOLUTION_DISPATCHED = "dispatched"
+RESOLUTIONS = (RESOLUTION_REPLAYED, RESOLUTION_DISMISSED, RESOLUTION_DISPATCHED)
 
 
 @dataclass(frozen=True)
@@ -121,21 +129,31 @@ class DispatchRepo(abc.ABC):
         """Store the changes given up on (#252), one row per ``event_id``. An
         existing row (a replay that failed again, or a claim re-handled after
         a crash) has its parts, reason, error, attempts and ``last_failed_at``
-        updated and its replay flag and claim cleared; whether it is resolved
-        is left alone. All rows or none."""
+        updated and its replay flag and claim cleared. A row resolved as
+        ``replayed`` or ``dispatched`` is reopened (the change failed again);
+        one an operator ``dismissed`` stays dismissed. All rows or none."""
+
+    @abc.abstractmethod
+    async def close_dead_letters(self, event_ids: Sequence[int]) -> None:
+        """Resolve as ``dispatched`` any OPEN stored row of these outbox
+        events, which have just completed without a give-up. Such a row exists
+        only when an earlier handling stored it and then failed before the
+        drain. Without this it would raise a false alert, and a replay would
+        dispatch the change a second time."""
 
     @abc.abstractmethod
     async def claim_replays(self, limit: int) -> list[ItemEvent]:
         """Atomically claim open stored rows an operator flagged for replay,
-        oldest request first, as ``final`` events carrying the row's parts and
-        attempts. A claim older than :data:`STALE_CLAIM_SECONDS` is
-        reclaimable, like an outbox claim."""
+        oldest request first, as ``final`` events carrying the row's parts,
+        attempts and the claim's ``replay_claimed_at``. A claim older than
+        :data:`STALE_CLAIM_SECONDS` is reclaimable, like an outbox claim."""
 
     @abc.abstractmethod
-    async def mark_replayed(self, event_ids: Sequence[int]) -> None:
-        """Resolve the claimed rows as ``replayed``. A row no longer claimed
-        (it failed again and was re-recorded) or already resolved (dismissed
-        meanwhile) is left alone."""
+    async def mark_replayed(self, claims: Sequence[tuple[int, dt.datetime]]) -> None:
+        """Resolve as ``replayed`` the rows still held by exactly these
+        ``(event_id, replay_claimed_at)`` claims. A row re-recorded since (its
+        claim cleared), claimed again by another pass (a different stamp) or
+        already resolved is left alone."""
 
     @abc.abstractmethod
     async def list_deliver_associations(self, collection_id: str) -> list[DeliverAssociation]:
@@ -241,7 +259,7 @@ class PgDispatchRepo(DispatchRepo):
         async with await self._connect() as conn:
             async with conn.cursor() as cur:
                 await cur.executemany(
-                    "INSERT INTO stac_higher.dispatch_dead_letters"
+                    "INSERT INTO stac_higher.dispatch_dead_letters AS d"
                     " (event_id, collection_id, item_id, op, occurred_at,"
                     "  parts, reason, error, attempts)"
                     " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)"
@@ -253,7 +271,13 @@ class PgDispatchRepo(DispatchRepo):
                     "   last_failed_at = now(),"
                     "   replay_requested_at = NULL,"
                     "   replay_requested_by = NULL,"
-                    "   replay_claimed_at = NULL",
+                    "   replay_claimed_at = NULL,"
+                    # Reopen a row the pipeline had closed; an operator's
+                    # dismissal stands. (CASE without ELSE yields NULL.)
+                    "   resolved_at = CASE WHEN d.resolution = 'dismissed'"
+                    "                      THEN d.resolved_at END,"
+                    "   resolution = CASE WHEN d.resolution = 'dismissed'"
+                    "                     THEN d.resolution END",
                     [
                         (
                             e.event_id,
@@ -271,6 +295,20 @@ class PgDispatchRepo(DispatchRepo):
                 )
             await conn.commit()
 
+    async def close_dead_letters(self, event_ids: Sequence[int]) -> None:  # pragma: no cover
+        if not event_ids:
+            return
+        async with await self._connect() as conn:
+            await conn.execute(
+                "UPDATE stac_higher.dispatch_dead_letters"
+                " SET resolved_at = now(), resolution = %s,"
+                "     replay_requested_at = NULL, replay_requested_by = NULL,"
+                "     replay_claimed_at = NULL"
+                " WHERE event_id = ANY(%s) AND resolved_at IS NULL",
+                (RESOLUTION_DISPATCHED, list(event_ids)),
+            )
+            await conn.commit()
+
     async def claim_replays(self, limit: int) -> list[ItemEvent]:  # pragma: no cover
         async with await self._connect() as conn:
             cur = await conn.execute(
@@ -286,7 +324,8 @@ class PgDispatchRepo(DispatchRepo):
                 "    FOR UPDATE SKIP LOCKED"
                 "    LIMIT %s)"
                 " RETURNING d.event_id, d.collection_id, d.item_id, d.op,"
-                "           d.occurred_at, d.attempts, d.parts, d.replay_requested_at",
+                "           d.occurred_at, d.attempts, d.parts, d.replay_requested_at,"
+                "           d.replay_claimed_at",
                 (STALE_CLAIM_SECONDS, limit),
             )
             rows = await cur.fetchall()
@@ -302,22 +341,31 @@ class PgDispatchRepo(DispatchRepo):
                 dispatch_attempts=int(r[5]),
                 only_parts=frozenset(r[6]) if r[6] is not None else None,
                 final=True,
+                replay_claimed_at=r[8],
             )
             for r in rows
         ]
 
-    async def mark_replayed(self, event_ids: Sequence[int]) -> None:  # pragma: no cover
-        if not event_ids:
+    async def mark_replayed(  # pragma: no cover
+        self, claims: Sequence[tuple[int, dt.datetime]]
+    ) -> None:
+        if not claims:
             return
         async with await self._connect() as conn:
             await conn.execute(
-                "UPDATE stac_higher.dispatch_dead_letters"
+                "UPDATE stac_higher.dispatch_dead_letters d"
                 " SET resolved_at = now(), resolution = %s,"
                 "     replay_claimed_at = NULL"
-                " WHERE event_id = ANY(%s)"
-                "   AND resolved_at IS NULL"
-                "   AND replay_claimed_at IS NOT NULL",
-                (RESOLUTION_REPLAYED, list(event_ids)),
+                " FROM unnest(%s::bigint[], %s::timestamptz[])"
+                "      AS c(event_id, claimed_at)"
+                " WHERE d.event_id = c.event_id"
+                "   AND d.replay_claimed_at = c.claimed_at"
+                "   AND d.resolved_at IS NULL",
+                (
+                    RESOLUTION_REPLAYED,
+                    [event_id for event_id, _ in claims],
+                    [claimed_at for _, claimed_at in claims],
+                ),
             )
             await conn.commit()
 
