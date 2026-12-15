@@ -17,7 +17,8 @@ restart fixes. Two conditions, reported by both endpoints under ``liveness``:
   first tick). It does not count while every ``default`` slot is busy
   (``waiting_for_slot``): the tick runs on that queue, so a full queue of
   long jobs delays it, and the stuck-queue rule covers a queue that never
-  frees. It fails ``/livez`` only while the queue database is reachable: during an outage the tick cannot run, a restart would not bring
+  frees. It fails ``/livez`` only while the queue database is reachable:
+  during an outage the tick cannot run, a restart would not bring
   it back, and restarting would turn the outage into a restart loop. So with
   the database gone ``/livez`` answers 200 with ``database: unreachable``,
   while ``/health`` is 503.
