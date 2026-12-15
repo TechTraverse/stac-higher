@@ -25,7 +25,9 @@ raises / re-fires / auto-resolves in one transaction:
   therefore INVISIBLE to this condition; it surfaces only through
   ``pipeline_finalize_items_total{outcome="rejected"}`` and the structured
   warning log. Widening it would need new persistent state (there is no row
-  to observe), which §8 deliberately does not add.
+  to observe), which §8 deliberately does not add. #252 adds
+  ``dispatch_dead``: open ``dispatch_dead_letters`` rows, i.e. catalog changes
+  the dispatcher gave up on, per collection.
 
 The monitor is the single writer for :data:`MONITOR_KINDS`; auto-resolve is
 scoped to those kinds so other alert writers (M2-C webhook failures) are never
@@ -73,6 +75,10 @@ MONITOR_KINDS = (
     # M3-F: the asset collector's backlog, observed from asset_gc rows -- a
     # CONDITION, so it auto-resolves when the collector catches up.
     "asset_gc_backlog",
+    # #252: catalog changes the dispatcher gave up on, observed from open
+    # dispatch_dead_letters rows. It auto-resolves when every row of the
+    # collection is replayed or dismissed.
+    "dispatch_dead",
 )
 
 
@@ -342,6 +348,22 @@ async def monitor_tick(
                 message=(
                     f"{count} asset prefixes have waited over {hours} h for collection "
                     "(open-mark backlog)"
+                ),
+            )
+        )
+
+    # -- job_failure: catalog changes the dispatcher gave up on (#252) --------
+    for collection_id, count in await repo.count_open_dead_letters_by_collection():
+        noun = "catalog change" if count == 1 else "catalog changes"
+        verb = "is" if count == 1 else "are"
+        conditions.append(
+            AlertCondition(
+                source="job_failure",
+                kind="dispatch_dead",
+                collection_id=collection_id,
+                message=(
+                    f"{count} {noun} the pipeline gave up on {verb} waiting for "
+                    "replay or dismissal"
                 ),
             )
         )

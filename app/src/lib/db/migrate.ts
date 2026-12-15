@@ -1823,6 +1823,73 @@ const MIGRATIONS = [
       );
     `,
   },
+  {
+    // #252: the stored record of catalog changes (item_events rows) the
+    // pipeline's dispatcher gave up on: bad data, an error that outlasted
+    // the retry budget, or a cube part skipped for a schema error. Before
+    // this they left the outbox with only a log line. The pipeline writes a
+    // row BEFORE it drains the event (an upsert on event_id, so a claim
+    // handled twice stores one row) and resolves a replayed one; the app
+    // lists the rows, flags them for replay and dismisses them
+    // (lib/dispatch/dead-letters.ts). The flow monitor raises
+    // `dispatch_dead` per collection while open rows exist.
+    //
+    // - event_id is the item_events.id. No FK: the outbox is partitioned by
+    //   month and its old partitions are dropped (ADR 0012), and this row
+    //   must outlive the event.
+    // - The change itself is (collection_id, item_id, op, occurred_at); an
+    //   outbox row has no body (the dispatcher reads the item from pgstac).
+    // - parts lists what was NOT dispatched; NULL means the whole change. A
+    //   replay handles only those parts, so a delivery that already went out
+    //   is not sent twice.
+    // - error is the exception class (and SQLSTATE), never database text.
+    // - replay_requested_* is the app -> pipeline request (ADR 0004);
+    //   replay_claimed_at is the pipeline's claim on it.
+    // - resolved_at and resolution are set together: `replayed` by the
+    //   pipeline when an operator's replay worked, `dismissed` by an
+    //   operator, `dispatched` by the pipeline when the outbox event itself
+    //   completed after the row was written (a handling interrupted between
+    //   the two was redone and dispatched in full). A change that fails again
+    //   reopens a `replayed` or `dispatched` row, never a `dismissed` one.
+    //
+    // The reason / part / resolution lists are pinned by
+    // tests/contract-fixtures/dispatch-dead-letters.json. Resolved rows are
+    // kept: there is no retention on this table yet (docs/ISSUES.md).
+    name: "036_dispatch_dead_letters",
+    sql: `
+      CREATE TABLE IF NOT EXISTS stac_higher.dispatch_dead_letters (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        event_id bigint NOT NULL UNIQUE,
+        collection_id text NOT NULL,
+        item_id text NOT NULL,
+        op text NOT NULL CHECK (op IN ('insert', 'update', 'delete')),
+        occurred_at timestamptz,
+        parts text[]
+          CHECK (parts IS NULL OR (cardinality(parts) > 0
+            AND parts <@ ARRAY['process_runs', 'deliveries', 'cube_appends']::text[])),
+        reason text NOT NULL
+          CHECK (reason IN ('bad_data', 'retry_cap', 'schema_error')),
+        error text,
+        attempts integer NOT NULL DEFAULT 1 CHECK (attempts >= 1),
+        first_failed_at timestamptz NOT NULL DEFAULT now(),
+        last_failed_at timestamptz NOT NULL DEFAULT now(),
+        replay_requested_at timestamptz,
+        replay_requested_by text,
+        replay_claimed_at timestamptz,
+        resolved_at timestamptz,
+        resolution text CHECK (resolution IN ('replayed', 'dismissed', 'dispatched')),
+        CONSTRAINT dispatch_dead_letters_resolved_pair_check
+          CHECK ((resolved_at IS NULL) = (resolution IS NULL))
+      );
+
+      CREATE INDEX IF NOT EXISTS dispatch_dead_letters_open_idx
+        ON stac_higher.dispatch_dead_letters (collection_id, last_failed_at DESC)
+        WHERE resolved_at IS NULL;
+      CREATE INDEX IF NOT EXISTS dispatch_dead_letters_replay_idx
+        ON stac_higher.dispatch_dead_letters (replay_requested_at)
+        WHERE replay_requested_at IS NOT NULL AND resolved_at IS NULL;
+    `,
+  },
 ];
 
 // Idempotent reconcile: attach the outbox trigger to pgstac.items whenever that

@@ -79,6 +79,9 @@ S3 in cloud; distinct from per-connection endpoints):
   logs a WARNING (the staleness bound on partition statistics, spec §4.6).
 - ``PGSTAC_QUEUE_HISTORY_DAYS`` — ``pgstac.query_queue_history`` rows older
   than this are pruned by the same tick (pgstac never prunes it).
+- ``DISPATCH_GIVE_UP_SECONDS`` — how long the dispatcher keeps retrying a
+  catalog change that fails with an unexpected error before it stores it in
+  ``dispatch_dead_letters`` and moves on (#252; default 3600, at least 60).
 - ``CUBE_SNAPSHOT_RETENTION_SECONDS`` — ``pipeline.cube_maintain_sink`` expires
   cube snapshots older than this, then garbage-collects with the same cutoff
   (virtual cube spec §10; at least 300).
@@ -194,6 +197,13 @@ DEFAULT_GC_COLLECT_TICK_BUDGET_SECONDS = 240
 # GC_BACKLOG_ALERT_SECONDS.
 DEFAULT_GC_BACKLOG_ALERT_MARKS = 1000
 DEFAULT_GC_BACKLOG_ALERT_SECONDS = 3600
+# #252: how long the dispatcher keeps retrying a catalog change that fails
+# with an unexpected error before it gives up and stores it in
+# dispatch_dead_letters. Counted as time spent in retry cool-offs (15 s
+# doubling to 5 min), so the default hour is 16 retries. Below a minute a
+# brief failover would already store rows and raise the dispatch_dead alert.
+DEFAULT_DISPATCH_GIVE_UP_SECONDS = 3600
+MIN_DISPATCH_GIVE_UP_SECONDS = 60
 #: A due item-scoped asset_gc mark whose catalog item still exists is only
 #: superseded once it is this far overdue (seconds). Younger than that, the
 #: retention sweep may be between its mark and its delete (grace 0 makes the
@@ -707,6 +717,16 @@ def _parse_cube_retention(raw: str | None) -> int:
     return value
 
 
+def _parse_dispatch_give_up(raw: str | None) -> int:
+    value = int(raw) if raw not in (None, "") else DEFAULT_DISPATCH_GIVE_UP_SECONDS
+    if value < MIN_DISPATCH_GIVE_UP_SECONDS:
+        raise ValueError(
+            "DISPATCH_GIVE_UP_SECONDS must be >= "
+            f"{MIN_DISPATCH_GIVE_UP_SECONDS}, got {value}"
+        )
+    return value
+
+
 def _parse_cube_warn_bytes(raw: str | None) -> int:
     value = int(raw) if raw not in (None, "") else DEFAULT_CUBE_REPO_WARN_BYTES
     if value < 1:
@@ -842,6 +862,8 @@ class Settings:
     #: M3-F asset_gc_backlog alert threshold (per collection) and age.
     gc_backlog_alert_marks: int = DEFAULT_GC_BACKLOG_ALERT_MARKS
     gc_backlog_alert_seconds: int = DEFAULT_GC_BACKLOG_ALERT_SECONDS
+    #: #252: the dispatcher's retry budget for a failing catalog change.
+    dispatch_give_up_seconds: int = DEFAULT_DISPATCH_GIVE_UP_SECONDS
     #: pgstac query-queue drain (M3-A) — see the DEFAULT_PGSTAC_QUEUE_* constants.
     pgstac_queue_drainer: str = DEFAULT_PGSTAC_QUEUE_DRAINER
     pgstac_queue_stale_seconds: int = DEFAULT_PGSTAC_QUEUE_STALE_SECONDS
@@ -1031,6 +1053,9 @@ class Settings:
             ),
             gc_backlog_alert_seconds=int(
                 env.get("GC_BACKLOG_ALERT_SECONDS", str(DEFAULT_GC_BACKLOG_ALERT_SECONDS))
+            ),
+            dispatch_give_up_seconds=_parse_dispatch_give_up(
+                env.get("DISPATCH_GIVE_UP_SECONDS")
             ),
             pgstac_queue_drainer=_parse_pgstac_queue_drainer(env.get("PGSTAC_QUEUE_DRAINER")),
             pgstac_queue_stale_seconds=int(

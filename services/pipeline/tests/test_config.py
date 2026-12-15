@@ -695,6 +695,19 @@ def test_gc_collect_and_backlog_settings_defaults_and_env():
     assert (s.gc_backlog_alert_marks, s.gc_backlog_alert_seconds) == (5, 60)
 
 
+def test_dispatch_give_up_seconds_default_env_and_lower_bound():
+    """#252: the dispatcher's retry budget before a change is stored."""
+    import pytest
+
+    from pipeline.config import Settings
+
+    assert Settings.from_env({}).dispatch_give_up_seconds == 3600
+    assert Settings.from_env({"DISPATCH_GIVE_UP_SECONDS": "600"}).dispatch_give_up_seconds == 600
+    assert Settings.from_env({"DISPATCH_GIVE_UP_SECONDS": ""}).dispatch_give_up_seconds == 3600
+    with pytest.raises(ValueError, match="DISPATCH_GIVE_UP_SECONDS must be >= 60"):
+        Settings.from_env({"DISPATCH_GIVE_UP_SECONDS": "59"})
+
+
 # --- #224: job timeouts and the stall windows they must stay under ----------
 
 
