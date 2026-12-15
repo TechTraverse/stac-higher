@@ -274,6 +274,15 @@ are not in the registry (I-107).
   (`contract-fixtures.test.ts`, which also checks migration 034's CHECK) and
   the pipeline's `STATUSES` / `STATUS_*` in `pipeline/ingest/repo.py`
   (`test_contract_fixtures.py`) consume it.
+- `dispatch-dead-letters.json` (#252) is style `pinned-enum`. `reasons`,
+  `parts` and `resolutions` are the vocabulary of
+  `stac_higher.dispatch_dead_letters` (migration 036's CHECK lists), the
+  stored record of catalog changes the dispatcher gave up on. The app's
+  `DEAD_LETTER_REASONS`, `DEAD_LETTER_PARTS` and `DEAD_LETTER_RESOLUTIONS`
+  in `lib/dispatch/dead-letters.ts` (`contract-fixtures.test.ts`, which also
+  checks the migration) and the pipeline's `REASONS`, `PARTS` and
+  `RESOLUTIONS` in `pipeline/dispatcher/repo.py`
+  (`test_contract_fixtures.py`) consume it.
 - `process-executor.json` (K-5) is style `pinned-enum`. `backends` is the
   `PROCESS_EXECUTOR` vocabulary (and what `process_runs.executor_backend`
   holds); `default` is the backend used when the variable is unset. The

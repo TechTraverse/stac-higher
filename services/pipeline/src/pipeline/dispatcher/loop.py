@@ -27,6 +27,14 @@ unexpected handling error takes the same defer path; only malformed data
 (``BAD_DATA_ERRORS``) drains at once.
 Delete events still never match delivery associations.
 
+Giving up (#252): a change that drains without being fully dispatched (bad
+data, the retry budget spent, a cube part skipped for a lossy schema error)
+is first written to ``stac_higher.dispatch_dead_letters`` with the parts
+still owed. It leaves the outbox only once that row exists; if the write
+fails it is released for retry instead. The budget is time spent retrying
+(``retries_exhausted``), about an hour by default. An operator's replay runs
+the stored rows back through this same function (``dispatcher.replay``).
+
 Cube sinks (Z-3, virtual cube spec §5.2): an ``insert`` event on a source
 collection with enabled cube sinks writes one ``cube_appends`` row per sink
 (``ON CONFLICT DO NOTHING``; a PUT's delete + insert yields one row) and wakes
@@ -46,7 +54,15 @@ from typing import Any
 
 from pipeline.cubes.repo import REASON_NO_DATETIME, CubeRepo, CubeSinkRef, LedgerEntry
 from pipeline.delivery.matcher import DeliverAssociation, Match, match_item
-from pipeline.dispatcher.repo import DispatchRepo, ItemEvent
+from pipeline.dispatcher.repo import (
+    PART_CUBE_APPENDS,
+    REASON_BAD_DATA,
+    REASON_RETRY_CAP,
+    REASON_SCHEMA_ERROR,
+    DeadLetter,
+    DispatchRepo,
+    ItemEvent,
+)
 from pipeline.metrics import DISPATCH_DROPPED_PARTS
 from pipeline.process.matcher import ProcessMatch, ProcessSource, match_process_sources
 from pipeline.storage.keys import InvalidKeySegment, is_staged_href, parse_staged_href
@@ -75,21 +91,89 @@ EnqueueProcessRuns = Callable[[list[dict[str, Any]]], Awaitable[None]]
 #: lock; a coalesced enqueue is success).
 EnqueueCubeAppends = Callable[[list[str]], Awaitable[None]]
 
-#: Bounded retry (I-38, #220): an event whose item is not yet visible, or whose
-#: handling hit an unexpected error, is released (cool-off below) up to this
-#: many times — so 5 retries, 6 handlings in all — before it drains for good.
-#: The retry is driven by the next wake (NOTIFY or the minute poll), so the
-#: worst case is ~MAX_VISIBILITY_ATTEMPTS minutes on a quiet outbox.
+#: Bounded retry for the visibility race (I-38): an event whose item is not
+#: yet visible is released (cool-off below) up to this many times — so 5
+#: retries, 6 handlings in all — before it drains for good. The retry is
+#: driven by the next wake (NOTIFY or the minute poll), so the worst case is
+#: ~MAX_VISIBILITY_ATTEMPTS minutes on a quiet outbox. Such a drain is not
+#: stored (#252): there is no item, so nothing to dispatch or replay.
 MAX_VISIBILITY_ATTEMPTS = 5
 #: cool-off keeping a released event out of the claim window, so the listener's
 #: drain-until-empty loop cannot burn the whole budget in one wake.
 VISIBILITY_RETRY_SECONDS = 15
+#: Retry for an unexpected error (#220, #252): the cool-off doubles from the
+#: base to the ceiling (15, 30, 60, 120, 240, 300, 300, ... seconds), and the
+#: event is given up on once the cool-offs it has already served add up to the
+#: give-up budget (``DISPATCH_GIVE_UP_SECONDS``, default an hour: 16 retries).
+#: The budget is time spent retrying, counted from ``dispatch_attempts``, not
+#: the event's age: a change that only waited while the pipeline was down has
+#: spent none of it.
+DISPATCH_RETRY_BASE_SECONDS = VISIBILITY_RETRY_SECONDS
+DISPATCH_RETRY_MAX_SECONDS = 300
+DEFAULT_GIVE_UP_SECONDS = 3600
 #: Errors that mean the event's OWN data is bad, so a retry cannot succeed and
-#: the event drains at once (logged at error level). Currently: a staged href
-#: a mint could never have produced. Anything else is presumed temporary
-#: (pool timeout, failover) and defers under the MAX_VISIBILITY_ATTEMPTS cap
-#: (#220).
-BAD_DATA_ERRORS: tuple[type[Exception], ...] = (InvalidKeySegment,)
+#: the event is given up on at once (stored, logged at error level): a staged
+#: href a mint could never have produced, and the data-shape errors an odd
+#: item raises (#252: they are replayable now, so there is no reason to spend
+#: an hour retrying them). Anything else is presumed temporary (pool timeout,
+#: failover) and defers under the give-up budget (#220).
+BAD_DATA_ERRORS: tuple[type[Exception], ...] = (
+    InvalidKeySegment,
+    TypeError,
+    AttributeError,
+    KeyError,
+    IndexError,
+)
+#: longest ``dispatch_dead_letters.error`` text kept.
+MAX_ERROR_TEXT = 500
+
+
+def retry_delay_seconds(attempts: int) -> int:
+    """The cool-off before retry number ``attempts + 1`` of a failing event."""
+    doubled = DISPATCH_RETRY_BASE_SECONDS * 2 ** min(max(attempts, 0), 16)
+    return min(doubled, DISPATCH_RETRY_MAX_SECONDS)
+
+
+def retries_exhausted(attempts: int, give_up_seconds: int) -> bool:
+    """True once the cool-offs of ``attempts`` retries add up to the budget."""
+    waited = 0
+    for attempt in range(attempts):
+        waited += retry_delay_seconds(attempt)
+        if waited >= give_up_seconds:
+            return True
+    return waited >= give_up_seconds
+
+
+def _give_up_reason(
+    event: ItemEvent, errors: list[Exception], give_up_seconds: int
+) -> str | None:
+    """Why this failing event is given up on now, or None to defer it."""
+    if errors and all(isinstance(exc, BAD_DATA_ERRORS) for exc in errors):
+        return REASON_BAD_DATA
+    if event.final or retries_exhausted(event.dispatch_attempts, give_up_seconds):
+        return REASON_RETRY_CAP
+    return None
+
+
+def _error_text(errors: list[Exception]) -> str:
+    """What is stored about the failure: the exception class, its SQLSTATE if
+    it has one, and the message for bad data only. Database error text is
+    never stored (#74); the traceback is in the log under ``event_id``."""
+    texts: list[str] = []
+    for exc in errors:
+        text = type(exc).__name__
+        state = _sqlstate(exc)
+        if state:
+            text += f" ({state})"
+        elif isinstance(exc, BAD_DATA_ERRORS):
+            text += f": {exc}"
+        texts.append(text)
+    return "; ".join(dict.fromkeys(texts))[:MAX_ERROR_TEXT]
+
+
+def _wants(event: ItemEvent, part: str) -> bool:
+    """False for a part a replayed event does not owe (#252)."""
+    return event.only_parts is None or part.replace(" ", "_") in event.only_parts
 
 
 @dataclass
@@ -107,6 +191,8 @@ class DispatchResult:
     #: cube ledger rows offered this pass, and sinks woken (Z-3).
     cube_rows: int = 0
     cube_sinks: int = 0
+    #: changes given up on and stored this pass (#252).
+    dead_letters: int = 0
 
 
 #: SQLSTATEs meaning the schema or object a query needs is not there or cannot
@@ -181,6 +267,7 @@ async def dispatch_once(
     cube_repo: CubeRepo | None = None,
     enqueue_cube_appends: EnqueueCubeAppends | None = None,
     batch_size: int = 100,
+    give_up_seconds: int = DEFAULT_GIVE_UP_SECONDS,
 ) -> DispatchResult:
     """Claim a batch of outbox rows, route staged items to finalize and mark
     delete events for GC, match the remaining non-delete items against their
@@ -196,6 +283,9 @@ async def dispatch_once(
     ``ON CONFLICT DO NOTHING`` and followed by one ``cube_append`` per sink
     with a pending row, all before the drain. The cube step runs first among
     the post-loop writes because it is fully idempotent.
+
+    Given-up changes (#252) are stored after the cube step and before any
+    enqueue; a change whose row cannot be written is released for retry.
     """
     events = await repo.claim_pending_events(batch_size)
     if not events:
@@ -214,8 +304,47 @@ async def dispatch_once(
     batches: dict[str, dict[str, Any]] = {}
     # pipeline.finalize payloads for staged events (spec §7.1), claim-batched.
     finalizes: list[dict[str, Any]] = []
-    # I-38: events released for a later visibility retry instead of drained.
-    deferred: set[int] = set()
+    # Events released for a later retry instead of drained, with each one's
+    # cool-off: fixed for the visibility race (I-38), backed off for errors.
+    deferred: dict[int, int] = {}
+    # #252: changes given up on in this claim, by event id; stored before the
+    # enqueues. An event that ends up deferred is dropped from it again.
+    dead: dict[int, DeadLetter] = {}
+
+    def give_up(
+        event: ItemEvent,
+        reason: str,
+        errors: list[Exception],
+        parts: list[str] | None = None,
+    ) -> None:
+        """Note that ``event`` drains without ``parts`` (stored names; None =
+        everything this handling owed). A second note for one event (a part
+        error, then the cube step) adds its parts."""
+        if parts is None:
+            owed = tuple(sorted(event.only_parts)) if event.only_parts is not None else None
+        else:
+            owed = tuple(sorted(parts))
+        error = _error_text(errors)
+        prior = dead.get(event.id)
+        if prior is not None:
+            if prior.parts is None or owed is None:
+                owed = None
+            else:
+                owed = tuple(sorted({*prior.parts, *owed}))
+            reason = prior.reason
+            error = "; ".join(dict.fromkeys([prior.error or "", error]))[:MAX_ERROR_TEXT]
+        dead[event.id] = DeadLetter(
+            event_id=event.id,
+            collection_id=event.collection_id,
+            item_id=event.item_id,
+            op=event.op,
+            occurred_at=event.occurred_at,
+            parts=owed,
+            reason=reason,
+            error=error,
+            attempts=event.dispatch_attempts + 1,
+        )
+
     # Z-3: enabled cube sinks per source collection, cached per batch like
     # process sources; ledger rows keyed (sink, item) so a replace pair or a
     # repeated insert in one claim offers one row.
@@ -271,9 +400,10 @@ async def dispatch_once(
                         )
                         continue
                     await mark_delete_gc(event.collection_id, event.item_id)
-                except Exception:
-                    if event.dispatch_attempts < MAX_VISIBILITY_ATTEMPTS:
-                        deferred.add(event.id)
+                except Exception as exc:
+                    reason = _give_up_reason(event, [exc], give_up_seconds)
+                    if reason is None:
+                        deferred[event.id] = retry_delay_seconds(event.dispatch_attempts)
                         logger.warning(
                             "dispatch: gc mark failed, deferring delete event",
                             exc_info=True,
@@ -285,14 +415,17 @@ async def dispatch_once(
                             },
                         )
                     else:
+                        give_up(event, reason, [exc])
                         logger.exception(
-                            "dispatch: gc mark failed at attempt cap, draining"
-                            " delete event — canonical bytes may be orphaned",
+                            "dispatch: gc mark failed, giving up on the delete"
+                            " event and storing it for replay — canonical bytes"
+                            " may be orphaned until then",
                             extra={
                                 "event_id": event.id,
                                 "collection_id": event.collection_id,
                                 "item_id": event.item_id,
                                 "dispatch_attempts": event.dispatch_attempts,
+                                "dead_letter_reason": reason,
                             },
                         )
                 continue
@@ -300,9 +433,11 @@ async def dispatch_once(
             if item is None:
                 # Race (I-38): the outbox row beat the item's visibility.
                 # Bounded retry: release the claim with a cool-off so a later
-                # wake re-drives it; at the cap, drain with a loud log.
-                if event.dispatch_attempts < MAX_VISIBILITY_ATTEMPTS:
-                    deferred.add(event.id)
+                # wake re-drives it; at the cap, drain with a loud log. Not
+                # stored (#252): with no item there is nothing to replay. A
+                # replayed event is never deferred, so it drains (resolves).
+                if not event.final and event.dispatch_attempts < MAX_VISIBILITY_ATTEMPTS:
+                    deferred[event.id] = VISIBILITY_RETRY_SECONDS
                     logger.info(
                         "dispatch: item not yet visible, deferring event",
                         extra={
@@ -367,7 +502,7 @@ async def dispatch_once(
             # This runs BEFORE delivery matching and independently of it — a
             # collection can have process sources and no delivery
             # associations, or both, and neither should gate the other.
-            if enqueue_process_runs is not None:
+            if enqueue_process_runs is not None and _wants(event, "process runs"):
                 try:
                     if event.collection_id not in source_cache:
                         source_cache[event.collection_id] = await repo.list_process_sources(
@@ -378,15 +513,16 @@ async def dispatch_once(
                 except Exception as exc:
                     part_errors["process runs"] = exc
 
-            try:
-                if event.collection_id not in assoc_cache:
-                    assoc_cache[event.collection_id] = await repo.list_deliver_associations(
-                        event.collection_id
-                    )
-                item_matches = match_item(item, assoc_cache[event.collection_id])
-                ran_parts.append("deliveries")
-            except Exception as exc:
-                part_errors["deliveries"] = exc
+            if _wants(event, "deliveries"):
+                try:
+                    if event.collection_id not in assoc_cache:
+                        assoc_cache[event.collection_id] = await repo.list_deliver_associations(
+                            event.collection_id
+                        )
+                    item_matches = match_item(item, assoc_cache[event.collection_id])
+                    ran_parts.append("deliveries")
+                except Exception as exc:
+                    part_errors["deliveries"] = exc
             occurred = event.occurred_at.isoformat() if event.occurred_at else None
             # Z-3 (spec §5.2): only an INSERT feeds a cube; update and delete
             # never do (ADR 0022). A failed sink lookup is NEVER cached (a
@@ -397,9 +533,10 @@ async def dispatch_once(
             # or unusable: pipeline newer than the DB, plan decision 7) must
             # not stall deliveries: the cube part is skipped at once and the
             # event's other parts dispatch on this handling. That event's
-            # cube append is DROPPED (durable capture: #252); the next event
-            # checks again, so it heals when the tables appear.
-            if cubes is not None and event.op == "insert":
+            # cube append is skipped; when the tables may hold sinks (a lossy
+            # error) the event is stored with that part owed (#252). The next
+            # event checks again, so it heals when the tables appear.
+            if cubes is not None and event.op == "insert" and _wants(event, "cube appends"):
                 try:
                     if cube_permanent is not None:
                         # Known unusable for this claim: no query, no new log.
@@ -440,10 +577,11 @@ async def dispatch_once(
                     "event_op": event.op,
                     "dispatch_attempts": event.dispatch_attempts,
                 }
-                if event.dispatch_attempts < MAX_VISIBILITY_ATTEMPTS:
+                reason = _give_up_reason(event, list(part_errors.values()), give_up_seconds)
+                if reason is None:
                     # Defer the WHOLE event; none of its parts is merged, so
                     # the retry enqueues each exactly once.
-                    deferred.add(event.id)
+                    deferred[event.id] = retry_delay_seconds(event.dispatch_attempts)
                     for part, exc in part_errors.items():
                         logger.warning(
                             "dispatch: error handling event, deferring for retry",
@@ -455,24 +593,33 @@ async def dispatch_once(
                             },
                         )
                     continue
-                # Final handling (the cap allows MAX_VISIBILITY_ATTEMPTS
-                # retries, so this is handling number MAX + 1): drain, but
-                # still dispatch every part that was fully computed. One
-                # record per failed part so each traceback is kept.
+                # Final handling (the retry budget is spent, or every failed
+                # part is bad data): drain, but still dispatch every part
+                # that was fully computed. The failed parts are stored for
+                # replay (#252). One record per failed part so each traceback
+                # is kept.
+                give_up(
+                    event,
+                    reason,
+                    list(part_errors.values()),
+                    parts=[part.replace(" ", "_") for part in part_errors],
+                )
                 for part, exc in part_errors.items():
                     DISPATCH_DROPPED_PARTS.labels(
-                        part=part.replace(" ", "_"), reason="final_handling"
+                        part=part.replace(" ", "_"),
+                        reason="bad_data" if reason == REASON_BAD_DATA else "final_handling",
                     ).inc()
                     logger.error(
                         "dispatch: error at the final handling of an event,"
-                        " draining it; the failed parts are dropped, the rest"
-                        " still dispatch",
+                        " draining it; the failed parts are stored for replay,"
+                        " the rest still dispatch",
                         exc_info=exc,
                         extra={
                             **ident,
                             "failed_part": part,
                             "dropped_parts": sorted(part_errors),
                             "dispatched_parts": sorted(ran_parts),
+                            "dead_letter_reason": reason,
                         },
                     )
             if cube_skipped is not None:
@@ -481,28 +628,32 @@ async def dispatch_once(
                 cube_skip_events += 1
                 if _sqlstate(cube_skipped) in LOSSY_SCHEMA_SQLSTATES:
                     DISPATCH_DROPPED_PARTS.labels(part="cube_appends", reason="permanent").inc()
+                    give_up(event, REASON_SCHEMA_ERROR, [cube_skipped], parts=[PART_CUBE_APPENDS])
             # Commit point for the event: nothing below can raise. Its parts
             # are merged into the claim's batches after the cube step.
             staged_events.append(_StagedEvent(event, staged_process, item_matches, staged_cube))
-        except BAD_DATA_ERRORS:
-            # Retrying cannot fix the event's own data: drain it (nothing was
-            # merged into the batches) and say so loudly.
+        except BAD_DATA_ERRORS as exc:
+            # Retrying cannot fix the event's own data: store it and drain it
+            # (nothing was merged into the batches), and say so loudly.
+            give_up(event, REASON_BAD_DATA, [exc])
             logger.exception(
-                "dispatch: event has unusable data, draining without dispatching",
+                "dispatch: event has unusable data, draining without dispatching;"
+                " stored for replay",
                 extra={
                     "event_id": event.id,
                     "collection_id": event.collection_id,
                     "item_id": event.item_id,
                     "event_op": event.op,
                     "dispatch_attempts": event.dispatch_attempts,
+                    "dead_letter_reason": REASON_BAD_DATA,
                 },
             )
-        except Exception:
+        except Exception as exc:
             # Presumed temporary (pool timeout, failover) while loading the
             # item: nothing was computed yet, so defer for retry under the
-            # same bounded budget as the I-38 / delete paths.
-            if event.dispatch_attempts < MAX_VISIBILITY_ATTEMPTS:
-                deferred.add(event.id)
+            # give-up budget.
+            if _give_up_reason(event, [exc], give_up_seconds) is None:
+                deferred[event.id] = retry_delay_seconds(event.dispatch_attempts)
                 logger.warning(
                     "dispatch: unexpected error handling event, deferring for retry",
                     exc_info=True,
@@ -515,16 +666,18 @@ async def dispatch_once(
                     },
                 )
             else:
+                give_up(event, REASON_RETRY_CAP, [exc])
                 logger.exception(
-                    "dispatch: unexpected error at the final handling (retry cap"
-                    " reached), draining event — its deliveries, process runs"
-                    " and cube appends are lost",
+                    "dispatch: unexpected error at the final handling (retry"
+                    " budget spent), draining event — its deliveries, process"
+                    " runs and cube appends are stored for replay",
                     extra={
                         "event_id": event.id,
                         "collection_id": event.collection_id,
                         "item_id": event.item_id,
                         "event_op": event.op,
                         "dispatch_attempts": event.dispatch_attempts,
+                        "dead_letter_reason": REASON_RETRY_CAP,
                     },
                 )
 
@@ -534,8 +687,8 @@ async def dispatch_once(
         if state in LOSSY_SCHEMA_SQLSTATES:
             logger.error(
                 "dispatch: cube sink lookup is unusable; the cube appends of"
-                " these insert events were skipped and are not captured"
-                " durably (#252); their other parts dispatched",
+                " these insert events were skipped and stored for replay;"
+                " their other parts dispatched",
                 exc_info=cube_permanent,
                 extra=ident,
             )
@@ -557,9 +710,9 @@ async def dispatch_once(
     # every collection's deliveries stalled). It is the cube part of the events
     # that fed a cube, handled like any other cube part failure (#253): a
     # permanent schema error skips the cube part at once; anything else defers
-    # those events whole under the shared retry cap, and at the cap they
-    # dispatch without their cube appends. Events that fed no cube are
-    # untouched.
+    # those events whole under the shared retry budget, and once it is spent
+    # they dispatch without their cube appends. Either way the skipped cube
+    # part is stored for replay (#252). Events that fed no cube are untouched.
     for staged in staged_events:
         for key, entry in staged.cube.items():
             cube_entries.setdefault(key, entry)
@@ -587,28 +740,36 @@ async def dispatch_once(
                 for st in feeders:
                     st.cube = {}
                     DISPATCH_DROPPED_PARTS.labels(part="cube_appends", reason="permanent").inc()
+                    give_up(st.event, REASON_SCHEMA_ERROR, [exc], parts=[PART_CUBE_APPENDS])
                 logger.error(
                     "dispatch: recording cube appends failed permanently; the"
-                    " cube appends of these insert events were skipped and are"
-                    " not captured durably (#252); their other parts dispatched",
+                    " cube appends of these insert events were skipped and"
+                    " stored for replay; their other parts dispatched",
                     exc_info=exc,
                     extra=ident,
                 )
             else:
-                final = [
-                    st for st in feeders if st.event.dispatch_attempts >= MAX_VISIBILITY_ATTEMPTS
-                ]
-                retry = [st for st in feeders if st not in final]
+                reasons = {
+                    st.event.id: _give_up_reason(st.event, [exc], give_up_seconds)
+                    for st in feeders
+                }
+                final = [st for st in feeders if reasons[st.event.id] is not None]
+                retry = [st for st in feeders if reasons[st.event.id] is None]
                 for st in final:
                     st.cube = {}
                     DISPATCH_DROPPED_PARTS.labels(
                         part="cube_appends", reason="final_handling"
                     ).inc()
+                    give_up(
+                        st.event, reasons[st.event.id] or REASON_RETRY_CAP, [exc],
+                        parts=[PART_CUBE_APPENDS],
+                    )
                 if final:
                     logger.error(
                         "dispatch: recording cube appends failed at the final"
                         " handling of these events, draining them; the cube"
-                        " appends are dropped, the other parts still dispatch",
+                        " appends are stored for replay, the other parts still"
+                        " dispatch",
                         exc_info=exc,
                         extra={
                             **ident,
@@ -627,8 +788,32 @@ async def dispatch_once(
                         },
                     )
                     retried = {st.event.id for st in retry}
-                    deferred |= retried
+                    for st in retry:
+                        deferred[st.event.id] = retry_delay_seconds(st.event.dispatch_attempts)
                     staged_events = [st for st in staged_events if st.event.id not in retried]
+    # #252: store the changes given up on, BEFORE anything is enqueued. A
+    # deferred event is handled whole again later, so it is not stored now.
+    # If the write fails (the database is the usual reason a change got here,
+    # or migration 036 is not applied yet), these events are neither drained
+    # nor partly dispatched: they go back to the outbox with the longest
+    # cool-off and reach this point again. The upsert is keyed by event id, so
+    # a claim handled twice stores one row. (Their cube rows, already offered
+    # above, are idempotent.)
+    for event_id in deferred:
+        dead.pop(event_id, None)
+    if dead:
+        try:
+            await repo.record_dead_letters(list(dead.values()))
+        except Exception:
+            logger.exception(
+                "dispatch: given-up events could not be stored; keeping them"
+                " in the outbox for retry",
+                extra={"affected_events": len(dead), "event_ids": sorted(dead)},
+            )
+            for event_id in dead:
+                deferred[event_id] = DISPATCH_RETRY_MAX_SECONDS
+            staged_events = [st for st in staged_events if st.event.id not in dead]
+            dead = {}
     # Merge the surviving events' parts into the claim's batches.
     for staged in staged_events:
         event = staged.event
@@ -672,8 +857,11 @@ async def dispatch_once(
     if batches:
         await enqueue(list(batches.values()))
     await repo.mark_processed([e.id for e in events if e.id not in deferred])
-    if deferred:
-        await repo.release_for_retry(sorted(deferred), VISIBILITY_RETRY_SECONDS)
+    by_delay: dict[int, list[int]] = {}
+    for event_id, delay in deferred.items():
+        by_delay.setdefault(delay, []).append(event_id)
+    for delay, event_ids in sorted(by_delay.items()):
+        await repo.release_for_retry(sorted(event_ids), delay)
     return DispatchResult(
         claimed=len(events),
         matches=matches,
@@ -681,6 +869,7 @@ async def dispatch_once(
         process_runs=len(process_batches),
         cube_rows=len(cube_entries),
         cube_sinks=len(cube_sink_ids),
+        dead_letters=len(dead),
     )
 
 
@@ -695,6 +884,7 @@ async def dispatch_until_empty(
     enqueue_cube_appends: EnqueueCubeAppends | None = None,
     batch_size: int = 100,
     max_batches: int = 1000,
+    give_up_seconds: int = DEFAULT_GIVE_UP_SECONDS,
 ) -> int:
     """Run dispatch_once until a claim comes back empty (or the safety cap);
     returns the total match count. A count, not the accumulated Match lists —
@@ -715,6 +905,7 @@ async def dispatch_until_empty(
             cube_repo=cube_repo,
             enqueue_cube_appends=enqueue_cube_appends,
             batch_size=batch_size,
+            give_up_seconds=give_up_seconds,
         )
         if not result.claimed:
             break

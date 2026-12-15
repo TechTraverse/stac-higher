@@ -38,7 +38,9 @@ export function isAdmin(identity: CanonicalIdentity): boolean {
  * transitions (ROADMAP §5 audit action enum; M2-B adds `resolve`). C-3 adds
  * the image verbs (container-images spec §9.1: `image.rescan`,
  * `image.exception`, `image.revoke`; `image.add` is a `create`). #75 adds
- * `retry` and `dismiss`, the verbs on an ingest association's failed files. */
+ * `retry` and `dismiss`, the verbs on an ingest association's failed files.
+ * #252 adds `replay` (and reuses `dismiss`) for the catalog changes the
+ * pipeline's dispatcher gave up on. */
 export type GatedAction =
   | "create"
   | "update"
@@ -55,7 +57,8 @@ export type GatedAction =
   | "exception"
   | "revoke"
   | "retry"
-  | "dismiss";
+  | "dismiss"
+  | "replay";
 
 export interface GatedRouteMatch {
   action: GatedAction;
@@ -112,6 +115,19 @@ const SUB_ACTION_ROUTES: {
       /^\/api\/collections\/[^/]+\/connections\/([^/]+)\/ingest-files\/dismiss$/,
     action: "dismiss",
     resourceType: "collection_connection",
+  },
+  // #252: replaying or dismissing the catalog changes the pipeline's
+  // dispatcher gave up on (stac_higher.dispatch_dead_letters). Audited
+  // against the COLLECTION; the selection rides in the request body.
+  {
+    pattern: /^\/api\/collections\/([^/]+)\/dispatch-dead-letters\/replay$/,
+    action: "replay",
+    resourceType: "collection",
+  },
+  {
+    pattern: /^\/api\/collections\/([^/]+)\/dispatch-dead-letters\/dismiss$/,
+    action: "dismiss",
+    resourceType: "collection",
   },
   {
     pattern: /^\/api\/connections\/([^/]+)\/test$/,

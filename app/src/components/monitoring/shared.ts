@@ -59,6 +59,7 @@ export const ALERT_KIND_LABEL: Record<string, string> = {
   process_failed: "process runs dead-lettered",
   process_rate_limited: "process rate ceiling hit",
   asset_gc_backlog: "asset GC backlog",
+  dispatch_dead: "catalog changes given up on",
   process_image_flagged: "process image flagged",
   webhook_failed: "webhook delivery failed",
 };

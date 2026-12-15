@@ -56,6 +56,7 @@ WEBHOOK = _load("webhook-channel-config.json")
 STAGED_HREF = _load("staged-asset-href.json")
 PUSH_STATUS = _load("push-upload-status.json")
 ALERT_KINDS = _load("alert-kinds.json")
+DISPATCH_DEAD_LETTERS = _load("dispatch-dead-letters.json")
 PROCESS_TRIGGER = _load("process-trigger.json")
 PROCESS_RUNTIME = _load("process-runtime.json")
 PROCESS_ENV = _load("process-env.json")
@@ -185,6 +186,27 @@ def test_alert_kinds_match_golden():
         + ALERT_KINDS["notify_kinds"]
     )
     assert len(set(ALERT_KINDS["kinds"])) == len(ALERT_KINDS["kinds"])
+
+
+def test_dispatch_dead_is_a_monitor_owned_kind():
+    """#252: observed from open dispatch_dead_letters rows, so the monitor
+    owns it and it auto-resolves when none are left."""
+    from pipeline.flow.monitor import MONITOR_KINDS
+
+    assert "dispatch_dead" in MONITOR_KINDS
+    assert "dispatch_dead" in ALERT_KINDS["monitor_kinds"]
+
+
+def test_dispatch_dead_letter_vocabulary_matches_golden():
+    """#252: the reasons, parts and resolutions stored in
+    dispatch_dead_letters equal the fixture verbatim (the app's migration
+    CHECKs pin against the same lists)."""
+    from pipeline.dispatcher.repo import PARTS, REASONS, RESOLUTIONS
+
+    assert DISPATCH_DEAD_LETTERS["style"] == "pinned-enum"
+    assert DISPATCH_DEAD_LETTERS["reasons"] == list(REASONS)
+    assert DISPATCH_DEAD_LETTERS["parts"] == list(PARTS)
+    assert DISPATCH_DEAD_LETTERS["resolutions"] == list(RESOLUTIONS)
 
 
 def test_ingest_defaults_match_golden():
