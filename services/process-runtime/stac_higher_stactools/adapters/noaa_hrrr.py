@@ -33,7 +33,9 @@ def parse_parameters(grib_name: str, hrefs: list[str]) -> dict[str, Any]:
         raise AdapterInputError(f"{grib_name!r} is not an HRRR GRIB2 filename")
     date = path_segment(hrefs, _DATE.pattern)
     if date is None:
-        raise AdapterInputError("no hrrr.YYYYMMDD/ segment in the draft's hrefs to date the cycle")
+        raise AdapterInputError(
+            "no hrrr.YYYYMMDD/ segment in the files' source paths to date the cycle"
+        )
     reference = dt.datetime.strptime(date.group("date") + match.group("hour"), "%Y%m%d%H")
     return {
         "region": "alaska" if match.group("ak") else "conus",

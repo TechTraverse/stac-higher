@@ -69,13 +69,13 @@ def rebuild_tree(
     """Recreate a product directory (a ``.SAFE``) the ingest flattened.
 
     The staged files carry only their basenames; the RELATIVE path inside
-    the product survives in the draft's asset hrefs (a reference-mode
-    association keeps the source URL). Every staged file is linked at
-    ``into/{root}/{relative}``, where ``root`` is the href segment ending
-    with ``marker`` and ``relative`` what follows it. Returns the root.
-    Fails clearly when an href does not carry the marker — a canonical-mode
-    ingest, whose hrefs are ``/api/assets/...`` — because no layout can be
-    recovered from a flat list.
+    the product survives in the hrefs the runner hands an adapter — each
+    file's source location (``runner.located_draft``). Every staged file is
+    linked at ``into/{root}/{relative}``, where ``root`` is the href segment
+    ending with ``marker`` and ``relative`` what follows it. Returns the root.
+    Fails clearly when an href does not carry the marker — a file the ingest
+    ledger does not know, whose href stays ``/api/assets/...`` — because no
+    layout can be recovered from a flat list.
     """
     root: Path | None = None
     for key, local in paths.items():
@@ -84,8 +84,8 @@ def rebuild_tree(
         at = lowered.find(marker.lower() + "/")
         if at < 0:
             raise AdapterInputError(
-                f"asset {key!r} href {href!r} carries no {marker} directory; the product "
-                "layout cannot be rebuilt from a flat group (use a reference-mode association)"
+                f"asset {key!r} at {href!r} carries no {marker} directory; the product "
+                "layout cannot be rebuilt from a flat group"
             )
         head = href[: at + len(marker)]
         root_name = head.rsplit("/", 1)[-1]
