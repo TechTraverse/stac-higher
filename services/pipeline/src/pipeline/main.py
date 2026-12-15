@@ -44,6 +44,7 @@ from pipeline.jobs import (
     process_checks,
     queue_retention,
     staging_cleanup,
+    stalled_jobs,
 )
 from pipeline.log import configure_logging
 from pipeline.process.factory import ExecutorProbe
@@ -64,6 +65,9 @@ def build_queue(settings: Settings) -> ProcrastinateQueue:
         delete_jobs=settings.queue_delete_jobs,
     )
     heartbeat.register(queue)
+    # #227: requeue jobs of every type that a dead worker left running
+    # (the stall cap applies); ledger sweeps still own their durable rows.
+    stalled_jobs.register(queue, settings)
     # Phase 2 connection bridge (ADR 0004): drain user-requested tests + sweep.
     drain.register(queue, settings)
     health_sweep.register(queue, settings)
