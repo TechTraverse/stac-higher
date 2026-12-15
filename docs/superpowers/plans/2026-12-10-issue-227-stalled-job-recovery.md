@@ -11,9 +11,9 @@ within about six minutes, under the existing attempts cap; and one test
 proves that every status of every record table has a code path that moves
 rows out of it, failing when a new status or table appears without one.
 
-**Lands after #317 (M3-G).** The implementer branches from a `main` that
-already has `feat/m3-g-queue-retention` merged. Where the two touch the same
-files: see "Overlap with #317" below.
+**Lands after #317 (M3-G) and #224 (job timeouts).** Both are on `main` now
+(cab9d0f, 2372116). See "Deviations after #224" at the end for what that
+changed; where it contradicts the text above, the deviations win.
 
 ## Findings that shaped the plan (verified on `main` at c4d5bbc; #317 at d7fb1ef)
 
@@ -172,7 +172,7 @@ No second mechanism, no new SQL. The in-memory backend's filter does the
 same.
 
 ### D2. A new periodic, `pipeline.stalled_job_recovery`, every minute
-`jobs/stalled_jobs.py` (shaped like `jobs/heartbeat.py`, so `register(queue)`).
+`jobs/stalled_jobs.py` (shaped like the other periodics: `register(queue, settings)`, with `timeout_seconds=settings.job_timeout_seconds` since #224).
 It is a one-line call to `retry_stalled()` that logs a WARNING with the count
 when it handled any.
 
@@ -297,8 +297,12 @@ job that then succeeds is deleted; the live check sets `never` to observe it.
   async def test_retry_stalled_without_a_name_recovers_every_task(queue: InMemoryQueue):
       """#227: the minute recovery asks for every task, not one name."""
       ran: list[str] = []
-      queue.register_task(lambda: ran.append("trigger"), name="jobs.trigger")
-      queue.register_task(lambda: ran.append("finalize"), name="jobs.finalize")
+      queue.register_task(
+          lambda: ran.append("trigger"), name="jobs.trigger", timeout_seconds=None
+      )
+      queue.register_task(
+          lambda: ran.append("finalize"), name="jobs.finalize", timeout_seconds=None
+      )
       trigger = await queue.enqueue("jobs.trigger", {})
       finalize = await queue.enqueue("jobs.finalize", {})
       queue.strand(trigger.job_id)
@@ -374,22 +378,25 @@ job that then succeeds is deleted; the live check sets `never` to observe it.
 
   import logging
 
+  from pipeline.config import Settings
   from pipeline.jobs import stalled_jobs
   from pipeline.jobs.process import JOB_TRIGGER
   from pipeline.queue.memory import InMemoryQueue
+
+  SETTINGS = Settings.from_env(env={})
 
 
   async def test_a_job_abandoned_mid_run_is_picked_up_again():
       """The issue's case: a process trigger's item batch exists only in the
       job's arguments, so nothing but the queue can bring it back."""
       queue = InMemoryQueue()
-      stalled_jobs.register(queue)
+      stalled_jobs.register(queue, SETTINGS)
       ran: list[tuple[str, list[str]]] = []
 
       async def process_trigger(source_id, process_id, items):
           ran.append((process_id, [i["item_id"] for i in items]))
 
-      queue.register_task(process_trigger, name=JOB_TRIGGER)
+      queue.register_task(process_trigger, name=JOB_TRIGGER, timeout_seconds=None)
       job = await queue.enqueue(
           JOB_TRIGGER,
           {"source_id": "s1", "process_id": "p1", "items": [{"item_id": "a"}, {"item_id": "b"}]},
@@ -405,9 +412,9 @@ job that then succeeds is deleted; the live check sets `never` to observe it.
 
   async def test_a_stranded_job_a_waiting_one_covers_is_closed_not_rerun():
       queue = InMemoryQueue()
-      stalled_jobs.register(queue)
+      stalled_jobs.register(queue, SETTINGS)
       ran: list[int] = []
-      queue.register_task(lambda n: ran.append(n), name="jobs.tick")
+      queue.register_task(lambda n: ran.append(n), name="jobs.tick", timeout_seconds=None)
       first = await queue.enqueue("jobs.tick", {"n": 1}, queueing_lock="tick")
       queue.strand(first.job_id)
       await queue.enqueue("jobs.tick", {"n": 2}, queueing_lock="tick")
@@ -419,8 +426,8 @@ job that then succeeds is deleted; the live check sets `never` to observe it.
 
   async def test_live_jobs_are_left_alone():
       queue = InMemoryQueue()
-      stalled_jobs.register(queue)
-      queue.register_task(lambda: None, name="jobs.live")
+      stalled_jobs.register(queue, SETTINGS)
+      queue.register_task(lambda: None, name="jobs.live", timeout_seconds=None)
       job = await queue.enqueue("jobs.live", {})
       queue.jobs[0].status = "running"  # running on a LIVE worker (not stranded)
       assert await stalled_jobs.recover_stalled_jobs(queue) == 0
@@ -429,8 +436,8 @@ job that then succeeds is deleted; the live check sets `never` to observe it.
 
   async def test_the_tick_logs_what_it_handled(caplog):
       queue = InMemoryQueue()
-      stalled_jobs.register(queue)
-      queue.register_task(lambda: None, name="jobs.any")
+      stalled_jobs.register(queue, SETTINGS)
+      queue.register_task(lambda: None, name="jobs.any", timeout_seconds=None)
       job = await queue.enqueue("jobs.any", {})
       queue.strand(job.job_id)
       with caplog.at_level(logging.WARNING, logger="pipeline.jobs.stalled_jobs"):
@@ -441,7 +448,7 @@ job that then succeeds is deleted; the live check sets `never` to observe it.
 
   def test_it_runs_every_minute():
       queue = InMemoryQueue()
-      stalled_jobs.register(queue)
+      stalled_jobs.register(queue, SETTINGS)
       assert queue.periodic[stalled_jobs.JOB_NAME].cron == "* * * * *"
   ```
 
@@ -479,6 +486,7 @@ job that then succeeds is deleted; the live check sets `never` to observe it.
 
   import logging
 
+  from pipeline.config import Settings
   from pipeline.queue.interface import QueueBackend
 
   logger = logging.getLogger(__name__)
@@ -493,7 +501,7 @@ job that then succeeds is deleted; the live check sets `never` to observe it.
       return await queue.retry_stalled()
 
 
-  def register(queue: QueueBackend) -> None:
+  def register(queue: QueueBackend, settings: Settings) -> None:
       async def stalled_job_recovery(timestamp: int) -> None:
           handled = await recover_stalled_jobs(queue)
           if handled:
@@ -502,7 +510,12 @@ job that then succeeds is deleted; the live check sets `never` to observe it.
                   extra={"jobs": handled, "scheduled_timestamp": timestamp},
               )
 
-      queue.register_periodic(stalled_job_recovery, name=JOB_NAME, cron=CRON)
+      queue.register_periodic(
+          stalled_job_recovery,
+          name=JOB_NAME,
+          cron=CRON,
+          timeout_seconds=settings.job_timeout_seconds,
+      )
   ```
 
   `main.py`: add `stalled_jobs` to the `pipeline.jobs` import (after
@@ -511,7 +524,7 @@ job that then succeeds is deleted; the live check sets `never` to observe it.
   ```python
       # #227: requeue jobs of every type that a dead worker left running
       # (the stall cap applies); ledger sweeps still own their durable rows.
-      stalled_jobs.register(queue)
+      stalled_jobs.register(queue, settings)
   ```
 
   A failure inside the tick is not caught: the job fails and the next
@@ -540,7 +553,7 @@ job that then succeeds is deleted; the live check sets `never` to observe it.
           pass
 
       for name in ("jobs.trigger", "jobs.finalize", "jobs.capped", "jobs.live"):
-          queue.register_task(handler, name=name)
+          queue.register_task(handler, name=name, timeout_seconds=None)
       trigger = await queue.enqueue("jobs.trigger", {"items": [{"item_id": "a"}]})
       finalize = await queue.enqueue("jobs.finalize", {"run_id": "r1"})
       capped = await queue.enqueue("jobs.capped", {})
@@ -969,7 +982,7 @@ job that then succeeds is deleted; the live check sets `never` to observe it.
   ```
 
   Every selector, `matches` string and table name above was checked against
-  `main` at c4d5bbc (31 of 31 pass; 26 periodic names confirmed from
+  `main` at c4d5bbc (31 of 31 pass; 27 periodic names on main after #317 (28 with this change) from
   `build_queue`). If `ruff` objects to the registry's line lengths, reflow;
   don't shorten the `matches` strings.
 
@@ -1059,3 +1072,43 @@ job that then succeeds is deleted; the live check sets `never` to observe it.
   alert? For arguments-only work (`process_trigger`, push `finalize` before
   its claim, `deliver` before `pre_record`) that is silent loss after a crash
   loop. Today it is only a WARNING log line.
+
+## Deviations after #224
+
+#224 (2372116, PR #333) merged after this plan was written. Re-read against
+`main` at e414f4e. Nothing contradicts the design; these are the changes.
+
+1. **Registration signature.** `register_task` and `register_periodic` now
+   require `timeout_seconds` (keyword; `None` only for the image-scan
+   exemption). Every snippet above that registers a handler is corrected:
+   test handlers pass `timeout_seconds=None` (a sync `lambda` with a number
+   is refused by `queue/timeouts.py`), and the new periodic registers with
+   `settings.job_timeout_seconds` (600 s). So `stalled_jobs.register` takes
+   `(queue, settings)` like the other periodics, not `(queue)`.
+2. **Timeout guard in `test_main_jobs.py`.** `_assert_timeouts_bounded`
+   requires every registered name to have a recorded timeout and only
+   `image_scan_drain` to be `None`. The new periodic satisfies it without a
+   change to that test. The registry holds 27 periodics on `main` (40 tasks
+   in all) and 28 with this change.
+3. **Timed-out jobs are not stalled jobs; the two do not overlap.** A
+   timeout fires on a *live* worker (the handler awaits a dead socket and the
+   worker keeps heartbeating): the attempt is cancelled, `JobTimedOut` is
+   raised and the `RetrySpec` retries it, so the job leaves `doing`. Stall
+   recovery handles a *dead* worker. Both spend the single `attempts` budget,
+   so repeated timeouts also use up the stall cap; that is the existing cap,
+   unchanged (D3).
+4. **The residual hazard narrows, it does not disappear.** A timeout cancels
+   only at an `await`, so a handler blocked in sync code, or work in a thread
+   (I-202), is not cancelled; a worker whose loop is blocked for more than
+   300 s still stops heartbeating and its job can be requeued while still
+   running. An awaiting hang is now bounded (600/1500/3000 s). The ISSUES
+   entry (T5) names the sync-block case and links I-202 and #224.
+5. **F1 stands.** A probe that hangs is now bounded (SFTP calls 60 s, drain
+   job 600 s), but the timeout fails the drain *job* after the claim, so the
+   `connection_checks` row still stays `running`.
+6. **Stall windows vs. recovery cadence.** #224 pins each timeout 120 s below
+   its ledger sweep's window; `retry_stalled`'s 300 s heartbeat horizon is
+   independent of those and untouched.
+7. **No file moved.** `retry_stalled` is now at `queue/interface.py:148`,
+   `memory.py:137`, `procrastinate_backend.py:203`; `cube_kick`'s call is at
+   `jobs/cubes.py:174`.
