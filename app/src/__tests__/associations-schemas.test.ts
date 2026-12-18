@@ -20,6 +20,7 @@ describe("ingestConfigSchema", () => {
       rule: "none",
       timeout_seconds: 900,
       on_timeout: "ingest_partial",
+      item_id: "stem",
     });
     expect(parsed.metadata.strategy).toBe("raster_auto");
     expect(parsed.metadata.defaults).toEqual({});

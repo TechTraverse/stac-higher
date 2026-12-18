@@ -242,3 +242,73 @@ def test_sidecar_suffixes_cover_delivery_checksums_and_are_unambiguous():
     for suffix in SIDECAR_SUFFIXES:
         assert suffix.startswith(".") and suffix == suffix.lower()
         assert not any(other != suffix and suffix.endswith(other) for other in SIDECAR_SUFFIXES)
+
+
+# --- #323: grouping.item_id = "path" -------------------------------------
+
+HRRR_D1 = "hrrr.20261214/conus/hrrr.t12z.wrfsfcf00.grib2"
+HRRR_D2 = "hrrr.20261215/conus/hrrr.t12z.wrfsfcf00.grib2"
+
+
+def _cfg(rule, item_id=None):
+    grouping = {"rule": rule, "timeout_seconds": 0}
+    if item_id is not None:
+        grouping["item_id"] = item_id
+    return parse_ingest_config({"source_path": "in", "grouping": grouping})
+
+
+async def _ids(rule, item_id, paths):
+    repo = FakeIngestRepo()
+    for p in paths:
+        await _settle(repo, p)
+    result = await group_stage(repo, "assoc1", _cfg(rule, item_id), EPOCH)
+    return sorted(g.item_id for g in result.ready)
+
+
+def test_item_id_defaults_to_stem_and_rejects_unknown():
+    import pytest
+
+    from pipeline.ingest.config import IngestConfigError
+
+    assert parse_ingest_config({"source_path": "in"}).grouping.item_id == "stem"
+    assert _cfg("none", "path").grouping.item_id == "path"
+    with pytest.raises(IngestConfigError):
+        _cfg("none", "nope")
+
+
+async def test_path_ids_distinguish_days_rule_none():
+    ids = await _ids("none", "path", [HRRR_D1, HRRR_D2])
+    assert ids == [
+        "hrrr.20261214_conus_hrrr.t12z.wrfsfcf00",
+        "hrrr.20261215_conus_hrrr.t12z.wrfsfcf00",
+    ]
+
+
+async def test_path_ids_distinguish_days_shared_basename_with_idx():
+    paths = [HRRR_D1, HRRR_D1 + ".idx", HRRR_D2, HRRR_D2 + ".idx"]
+    ids = await _ids("shared_basename", "path", paths)
+    assert ids == [
+        "hrrr.20261214_conus_hrrr.t12z.wrfsfcf00",
+        "hrrr.20261215_conus_hrrr.t12z.wrfsfcf00",
+    ]
+
+
+async def test_stem_and_absent_key_keep_colliding_ids():
+    for item_id in ("stem", None):
+        for rule in ("none", "shared_basename"):
+            ids = await _ids(rule, item_id, [HRRR_D1, HRRR_D2])
+            assert ids == ["hrrr.t12z.wrfsfcf00"] * 2
+
+
+async def test_path_id_for_top_level_file_equals_stem():
+    assert await _ids("none", "path", ["a.tif"]) == ["a"]
+    assert await _ids("shared_basename", "path", ["a.tif", "a.xml"]) == ["a"]
+
+
+async def test_path_id_strips_leading_markers():
+    assert await _ids("none", "path", ["./d1/a.tif"]) == ["d1_a"]
+    assert await _ids("none", "path", ["/d1/a.tif"]) == ["d1_a"]
+
+
+async def test_path_id_never_empty():
+    assert await _ids("none", "path", ["/.."]) == ["item"]

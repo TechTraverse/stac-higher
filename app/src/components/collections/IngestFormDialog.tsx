@@ -47,6 +47,9 @@ interface IngestFormState {
   pollFrequency: string;
   storageMode: "copy" | "reference";
   groupingRule: "none" | "shared_basename";
+  /** Where the item id comes from: the file name alone, or its directory too
+   * (names that repeat across dated directories, e.g. HRRR). */
+  itemIdFrom: "stem" | "path";
   metadataStrategy: "raster_auto" | "sidecar" | "defaults_only" | "extractor";
   /** The extractor process id, when `metadataStrategy` is "extractor". */
   extractorProcessId: string;
@@ -86,6 +89,7 @@ function emptyForm(): IngestFormState {
     pollFrequency: "300",
     storageMode: "copy",
     groupingRule: "none",
+    itemIdFrom: "stem",
     metadataStrategy: "raster_auto",
     extractorProcessId: "",
     builtinId: "",
@@ -124,6 +128,7 @@ function formFromAssociation(a: Association): IngestFormState {
     pollFrequency: String(c.poll_frequency_seconds),
     storageMode: c.storage_mode,
     groupingRule: c.grouping.rule,
+    itemIdFrom: c.grouping.item_id,
     metadataStrategy: c.metadata.strategy,
     extractorProcessId: c.metadata.extractor?.process_id ?? "",
     builtinId: "",
@@ -154,7 +159,7 @@ function buildConfig(form: IngestFormState) {
     exclude: splitCsv(form.exclude),
     poll_frequency_seconds: Number(form.pollFrequency),
     storage_mode: form.storageMode,
-    grouping: { rule: form.groupingRule },
+    grouping: { rule: form.groupingRule, item_id: form.itemIdFrom },
     metadata: {
       strategy: form.metadataStrategy,
       ...(form.metadataStrategy === "extractor" && form.extractorProcessId
@@ -481,6 +486,27 @@ export function IngestFormDialog({
                   <SelectItem value="shared_basename">shared basename</SelectItem>
                 </SelectContent>
               </Select>
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="df-item-id">Item id from</Label>
+              <Select
+                value={form.itemIdFrom}
+                onValueChange={(v) =>
+                  update({ itemIdFrom: v as IngestFormState["itemIdFrom"] })
+                }
+              >
+                <SelectTrigger id="df-item-id" aria-label="Item id from">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="stem">File name</SelectItem>
+                  <SelectItem value="path">Path and file name</SelectItem>
+                </SelectContent>
+              </Select>
+              <p className="text-xs text-muted-foreground">
+                Use the path when file names repeat across folders (one per
+                day), or each day replaces the last.
+              </p>
             </div>
             <div className="space-y-1.5">
               <Label htmlFor="df-metadata">Metadata</Label>

@@ -545,8 +545,16 @@ grouping `shared_basename`. `shared_basename` groups files that share a
 stem (`scene.tif` + `scene.xml`) and, since X-7, a file whose name is
 another settled file's full name plus `.idx`, `.aux.xml`, `.sha256` or
 `.md5` (`x.grib2.idx`, `x.tif.aux.xml`, and the checksum files delivery
-writes). The item id is the primary's stem: `hrrr.t04z.wrfsfcf00` for the
-pair above. A sidecar with no primary beside it stays an item of its own,
+writes). By default the item id is the primary's stem:
+`hrrr.t04z.wrfsfcf00` for the pair above. **A standing HRRR association
+needs `grouping.item_id: "path"`.** HRRR filenames carry no date
+(`hrrr.20261214/conus/hrrr.t12z.wrfsfcf00.grib2`), so under the default the
+same cycle on two days gets the same id and each day's items replace the
+last. `"path"` keeps the directories in the id
+(`hrrr.20261214_conus_hrrr.t12z.wrfsfcf00`, `/` becomes `_`); ids are
+relative to the association's source path, so a file directly in it keeps its
+stem id, and sidecars never change a group's id. An association without the
+setting keeps `"stem"`. A sidecar with no primary beside it stays an item of its own,
 named as before (`y.grib2.idx` → `y.grib2`). A file that settles after its
 product was emitted also becomes an item of its own, so set
 `timeout_seconds` above the gap between the files' arrival (gate B used
