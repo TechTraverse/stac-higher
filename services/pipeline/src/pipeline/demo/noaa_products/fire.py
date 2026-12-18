@@ -2,20 +2,24 @@
 
 What it proves (the "sibling and history" pattern, current functionality only):
 
-* The source collection ingests three L1b band files per scan (C07 3.9 um,
-  C14 11.2 um, C15 12.3 um) in COPY mode, one item per file.
+* The source collection ingests four L1b band files per scan (C06 2.2 um,
+  C07 3.9 um, C14 11.2 um, C15 12.3 um) in COPY mode, one item per file.
 * A run is triggered by ANY of those items. It lists its source collection's
   canonical prefix (`assets/{collection}/`), which the run credentials allow,
   to find the SIBLING bands of the same scan by the `_sYYYYDDDHHMMSSt` token.
   An incomplete scan writes nothing; the last band to land completes it.
-* The same listing finds the PREVIOUS scan's C07 file, for a 5-minute
-  temporal difference.
+* The same listing finds the PREVIOUS scan's C07 file, to tell a one-scan
+  transient from something that was already warm five minutes earlier.
 
-The detection itself is deliberately simple (a contextual 3.9/11.2 um test,
-after the shape of the NOAA FDC algorithm, without its ancillary inputs):
-it is here to exercise the platform, and to be scored against NOAA's own
-ABI-L2-FDCC. Outputs, per scan: a categorical fire-mask COG in the native
-fixed-grid projection, and a GeoParquet table of fire pixels.
+The detection is a contextual 3.9/11.2 um test after the shape of the NOAA
+FDC algorithm, without its ancillary inputs (no land/water, land-cover or
+solar-farm mask, no weather model, no 12-hour history: GitHub #347). The
+2.2 um band stands in for NOAA's 0.64 um band to screen cloud and sun glint,
+and at night it sees a fire's own glow. `detect()` states every rule;
+`validation/score_fire.py` scores it against NOAA's ABI-L2-FDCC and the
+README has the numbers. Outputs, per scan: a categorical fire-mask COG in
+the native fixed-grid projection, and a GeoParquet table of fire pixels with
+fire radiative power.
 
 Runs as `inline_python` on the `stactools` platform image (netCDF4, pyproj,
 rasterio, geopandas, pyarrow).
@@ -31,7 +35,8 @@ import tempfile
 import numpy as np
 
 OUTPUT_COLLECTION = "__OUTPUT_COLLECTION__"
-BANDS = ("C07", "C14", "C15")
+REFLECTIVE_BAND = "C06"  # 2.2 um, native 2 km: see README "Why band 6"
+BANDS = ("C07", "C14", "C15", REFLECTIVE_BAND)
 NAME = re.compile(
     r"OR_ABI-L1b-Rad(?P<scene>C|F|M\d)-M(?P<mode>\d)(?P<band>C\d\d)_(?P<sat>G\d\d)_s(?P<start>\d{14})"
 )
@@ -40,6 +45,18 @@ NAME = re.compile(
 NO_FIRE, FIRE_LOW, FIRE_NOMINAL, FIRE_HIGH, CLOUD, NODATA = 0, 1, 2, 3, 100, 255
 WINDOW_RADIUS = 7  # 15 x 15 pixels = 30 km at nadir
 CLOUD_BT14_K = 265.0
+BRIGHT_REFLECTANCE = 0.30  # 2.2 um reflectance (sun-angle corrected) of a cloud
+MIN_BT7_NIGHT_K, MIN_BT7_DAY_K = 285.0, 295.0
+MIN_DIFF_K = 4.0
+CONTEXT_FLOOR_K = 6.0
+SIGMAS_BT7, SIGMAS_DIFF = 3.0, 3.5
+STRONG_K = 20.0  # a 3.9 um excess this large overrides the cloud-edge tests
+COLDER_11_K = 3.0
+CLOUDY_NEIGHBOURS = 8  # of the 25 pixels of the surrounding 5 x 5
+REFLECTED_SLOPE = 150.0  # K of 3.9 - 11.2 um excess per unit of 2.2 um reflectance
+GLINT_DEG = 10.0
+NIGHT_GLOW = 0.004  # 2.2 um reflectance factor a fire's own emission reaches at night
+PERSIST_SHARE = 0.3  # of the excess, already there in the previous scan
 
 
 # --------------------------------------------------------------------------- #
@@ -71,8 +88,36 @@ def read_l1b(path):
             "y_scale": float(y.scale_factor),
             "y_offset": float(y.add_offset),
             "shape": rad.shape,
+            "planck": (fk1, fk2, bc1, bc2),
         }
     return bt.astype("float32"), grid
+
+
+def read_reflectance(path, shape):
+    """Reflectance factor (Rad x kappa0: NOT divided by the cosine of the sun
+    angle; float32, NaN = fill) of a reflective band, block-averaged onto the
+    2 km grid `shape` when the band is finer (1 km or 0.5 km)."""
+    import netCDF4
+
+    with netCDF4.Dataset(path) as nc:
+        nc.set_auto_maskandscale(True)
+        refl = np.ma.filled(nc["Rad"][:].astype("float32"), np.nan) * float(nc["kappa0"][0])
+    return block_mean(refl, shape)
+
+
+def block_mean(a, shape):
+    """`a` averaged over whole blocks onto `shape` (NaN where a block has no data)."""
+    if a.shape == tuple(shape):
+        return a.astype("float32")
+    fr, fc = a.shape[0] // shape[0], a.shape[1] // shape[1]
+    if fr < 1 or (fr * shape[0], fc * shape[1]) != a.shape or fr != fc:
+        raise ValueError(f"cannot average {a.shape} onto {tuple(shape)}")
+    blocks = a.reshape(shape[0], fr, shape[1], fc)
+    ok = np.isfinite(blocks)
+    n = ok.sum(axis=(1, 3))
+    with np.errstate(invalid="ignore", divide="ignore"):
+        mean = np.where(ok, blocks, 0.0).sum(axis=(1, 3)) / n
+    return np.where(n > 0, mean, np.nan).astype("float32")
 
 
 def grid_crs(grid):
@@ -134,6 +179,99 @@ def solar_zenith(lon, lat, when):
     return np.degrees(np.arccos(np.clip(cos_z, -1.0, 1.0))).astype("float32")
 
 
+def glint_angle(lon, lat, when, grid):
+    """Degrees between the satellite's line of sight and the mirror
+    reflection of the sun off a level surface: small means sun glint."""
+    day = when.timetuple().tm_yday
+    hour = when.hour + when.minute / 60.0 + when.second / 3600.0
+    g = 2.0 * math.pi / 365.0 * (day - 1 + (hour - 12.0) / 24.0)
+    eqtime = 229.18 * (
+        0.000075
+        + 0.001868 * math.cos(g)
+        - 0.032077 * math.sin(g)
+        - 0.014615 * math.cos(2 * g)
+        - 0.040849 * math.sin(2 * g)
+    )
+    decl = (
+        0.006918
+        - 0.399912 * math.cos(g)
+        + 0.070257 * math.sin(g)
+        - 0.006758 * math.cos(2 * g)
+        + 0.000907 * math.sin(2 * g)
+        - 0.002697 * math.cos(3 * g)
+        + 0.001480 * math.sin(3 * g)
+    )
+    subsolar = math.radians(-(hour * 60.0 + eqtime - 720.0) / 4.0)
+    sun = (
+        math.cos(decl) * math.cos(subsolar),
+        math.cos(decl) * math.sin(subsolar),
+        math.sin(decl),
+    )
+    lam, phi = np.radians(lon.astype("float64")), np.radians(lat.astype("float64"))
+    up = np.stack([np.cos(phi) * np.cos(lam), np.cos(phi) * np.sin(lam), np.sin(phi)])
+    a, e2 = grid["a"], 1.0 - grid["b"] ** 2 / grid["a"] ** 2
+    n = a / np.sqrt(1.0 - e2 * np.sin(phi) ** 2)
+    ground = np.stack([up[0] * n, up[1] * n, up[2] * n * (1.0 - e2)])
+    sat_lon, sat_r = math.radians(grid["lon_0"]), grid["h"] + a
+    view = np.stack(
+        [sat_r * math.cos(sat_lon) - ground[0], sat_r * math.sin(sat_lon) - ground[1], -ground[2]]
+    )
+    view /= np.sqrt((view * view).sum(axis=0))
+    up_dot_sun = up[0] * sun[0] + up[1] * sun[1] + up[2] * sun[2]
+    mirror = 2.0 * up_dot_sun * up - np.array(sun).reshape(3, 1, 1)
+    cos_g = (view * mirror).sum(axis=0)
+    return np.degrees(np.arccos(np.clip(cos_g, -1.0, 1.0))).astype("float32")
+
+
+def pixel_area_m2(grid, lon=None, lat=None):
+    """Ground area of each fixed-grid pixel (m^2, NaN off the disk): the
+    parallelogram spanned by the steps to the neighbouring pixel centres."""
+    if lon is None or lat is None:
+        lon, lat = lonlat(grid)
+    a, b = grid["a"], grid["b"]
+    lam, phi = np.radians(lon.astype("float64")), np.radians(lat.astype("float64"))
+    e2 = 1.0 - (b * b) / (a * a)
+    n = a / np.sqrt(1.0 - e2 * np.sin(phi) ** 2)
+    xyz = np.stack(
+        [n * np.cos(phi) * np.cos(lam), n * np.cos(phi) * np.sin(lam), n * (1 - e2) * np.sin(phi)]
+    )
+    along_rows, along_cols = np.gradient(xyz, axis=1), np.gradient(xyz, axis=2)
+    cross = np.cross(along_rows, along_cols, axis=0)
+    return np.sqrt((cross * cross).sum(axis=0)).astype("float32")
+
+
+SIGMA = 5.670374e-8  # W m-2 K-4
+#: Wooster et al. (2003): between ~600 and 1500 K a black body's 3.9 um
+#: radiance is close to FRP_A * T^4 (W m-2 sr-1 um-1 K-4, GOES-R ABI band 7).
+FRP_A = 3.0e-9
+PLANCK_C1 = 1.191042e-5  # mW m-2 sr-1 (cm-1)-4
+
+
+def radiance_3p9(bt, grid):
+    """Band 7 spectral radiance (W m-2 sr-1 um-1) for brightness temperature
+    `bt`, from the file's own Planck constants."""
+    fk1, fk2, bc1, bc2 = grid["planck"]
+    wavenumber = (fk1 / PLANCK_C1) ** (1.0 / 3.0)  # cm-1
+    with np.errstate(invalid="ignore", over="ignore"):
+        per_wavenumber = fk1 / np.expm1(fk2 / (bc1 + bc2 * np.asarray(bt, dtype="float64")))
+    return per_wavenumber * 1e-3 * wavenumber**2 / 1e4
+
+
+def fire_radiative_power(bt7, bg_bt7, area_m2, grid):
+    """Fire radiative power per pixel (MW), the MIR radiance method:
+
+        FRP = pixel area x (sigma / a) x (L_3.9 - L_3.9 background)
+
+    Limits: no atmospheric correction (so biased low, more at large view
+    angles); the background is the window mean used by the detection; band 7
+    saturates near 411 K, so the largest fires are under-reported; a pixel
+    with no usable background gets NaN.
+    """
+    excess = radiance_3p9(bt7, grid) - radiance_3p9(bg_bt7, grid)
+    frp = np.asarray(area_m2, dtype="float64") * (SIGMA / FRP_A) * excess * 1e-6
+    return np.where(frp > 0, frp, 0.0 * frp).astype("float32")
+
+
 # --------------------------------------------------------------------------- #
 # detection
 # --------------------------------------------------------------------------- #
@@ -162,38 +300,129 @@ def background(values, ok, r=WINDOW_RADIUS):
     return mean.astype("float32"), std.astype("float32")
 
 
-def detect(bt7, bt14, bt15, sza, bt7_prev=None):
-    """Fire mask (uint8) and a dict of per-fire-pixel columns."""
+def day_weight(sza):
+    """How much of the DAY thresholds applies: 1 for sun angles up to 80
+    degrees, 0 from 90 degrees on, and in between proportional to the cosine
+    of the sun angle, as the sunlight reflected at 3.9 um is."""
+    with np.errstate(invalid="ignore"):
+        w = np.cos(np.radians(sza)) / math.cos(math.radians(80.0))
+    return np.clip(np.nan_to_num(w, nan=0.0), 0.0, 1.0).astype("float32")
+
+
+def blend(night, day, w):
+    """A threshold that moves from its night value to its day value with `w`."""
+    return night + (day - night) * w
+
+
+def max3(a):
+    """Largest finite value on each pixel and its 8 neighbours (NaN if none)."""
+    p = np.pad(a, 1, constant_values=np.nan)
+    out = np.full(a.shape, np.nan, dtype="float32")
+    rows, cols = a.shape
+    for dr in range(3):
+        for dc in range(3):
+            out = np.fmax(out, p[dr : dr + rows, dc : dc + cols])
+    return out
+
+
+def context(bt7, bt14, sza, refl=None):
+    """What every test needs: validity, the day weight, the cloud mask and
+    each pixel's clear-background statistics.
+
+    The background leaves out cloud and "background fires" (MODIS-style:
+    clearly hot pixels, 3.9 um above 310 K at night / 325 K by day and 10 /
+    20 K above 11.2 um). Where the 15 x 15 window has too few clear pixels
+    the statistics come from a 31 x 31 window instead.
+    """
     valid = np.isfinite(bt7) & np.isfinite(bt14) & np.isfinite(sza)
-    day = sza < 85.0
-    with np.errstate(invalid="ignore"):
+    w = day_weight(sza)
+    with np.errstate(invalid="ignore", divide="ignore"):
         d = bt7 - bt14
-        split = bt14 - bt15 if bt15 is not None else np.zeros_like(bt14)
-        cloud = valid & (
-            (bt14 < CLOUD_BT14_K) | (day & (bt14 < 285.0) & (d > 20.0) & (bt7 < 310.0))
-        )
-        # potential fire pixels: left out of every background
-        potential = (
-            valid & ~cloud & np.where(day, (bt7 > 290.0) & (d > 8.0), (bt7 > 285.0) & (d > 4.0))
-        )
-    bg_ok = valid & ~cloud & ~potential
-    # cloud edges are the main source of 3.9 um false alarms without a visible band
-    near_cloud = _box(cloud, 2) > 0
-    m7, s7 = background(bt7, bg_ok)
-    md, sd = background(d, bg_ok)
+        cloud = valid & (bt14 < CLOUD_BT14_K)
+        if refl is not None:
+            cos = np.cos(np.radians(sza))
+            lit = np.isfinite(refl) & (cos > 0.1)
+            cloud |= valid & lit & (refl > BRIGHT_REFLECTANCE * cos)
+            refl0 = np.where(np.isfinite(refl), refl, 0.0).astype("float32")
+        hot = valid & (bt7 > blend(310.0, 325.0, w)) & (d > blend(10.0, 20.0, w))
+    bg_ok = valid & ~cloud & ~hot
+    out = {"valid": valid, "w": w, "d": d, "cloud": cloud}
+    fields = {"m7": bt7, "md": d, "m14": bt14}
+    if refl is not None:
+        fields["mr"] = refl0
+    near = {k: background(v, bg_ok) for k, v in fields.items()}
+    need_wide = ~np.isfinite(near["m7"][0]) & valid
+    wide = (
+        {k: background(v, bg_ok, 2 * WINDOW_RADIUS + 1) for k, v in fields.items()}
+        if need_wide.any()
+        else near
+    )
+    for k in fields:
+        mean = np.where(need_wide, wide[k][0], near[k][0])
+        std = np.where(need_wide, wide[k][1], near[k][1])
+        out[k], out["s" + k[1:]] = mean.astype("float32"), std.astype("float32")
+    if refl is not None:
+        out["refl"] = refl0
+    return out
+
+
+def detect(bt7, bt14, bt15, sza, bt7_prev=None, refl=None, glint=None):
+    """Fire mask (uint8) and a dict of per-fire-pixel columns.
+
+    A pixel is a fire when ALL of these hold (K = kelvin; "background" is the
+    clear 15 x 15 window of `context`; day and night values are blended by
+    `day_weight` across the terminator, never switched):
+
+    1. hot enough to consider: 3.9 um above 285 K (night) / 295 K (day), and
+       at least 4 K above 11.2 um, and not cold cloud;
+    2. contextual: both the 3.9 um temperature and the 3.9 - 11.2 um
+       difference stand above the background by 6 K and by 3 / 3.5 standard
+       deviations;
+    3. not reflected sunlight (needs `refl`, 2.2 um): the excess in the
+       difference is more than REFLECTED_SLOPE x the pixel's excess 2.2 um
+       reflectance. Cloud and glint brighten 2.2 um far more per kelvin at
+       3.9 um than a fire does;
+    4. not sun glint (needs `glint`): glint angle of 10 degrees or more while
+       the sun is up.
+
+    and, unless the 3.9 um excess is STRONG (over 20 K), also:
+
+    5. not a cloud edge: at most 3 K colder than the background at 11.2 um,
+       and at most 8 cloudy pixels in the surrounding 5 x 5.
+
+    `bt7_prev` (the previous scan) marks one-scan transients: a detection
+    that is not strong and whose neighbourhood was not already warm five
+    minutes earlier is kept, flagged `persistent = False`, at low confidence.
+    """
+    c = context(bt7, bt14, sza, refl)
+    valid, w, d, cloud = c["valid"], c["w"], c["d"], c["cloud"]
+    split = bt14 - bt15 if bt15 is not None else np.full_like(bt14, np.nan)
+    cloudy_neighbours = _box(cloud, 2)
     with np.errstate(invalid="ignore"):
-        k7 = bt7 - m7
-        kd = d - md
-        contextual = (
-            potential
-            & (k7 > np.maximum(3.5 * s7, np.where(day, 8.0, 4.0)))
-            & (kd > np.maximum(3.5 * sd, np.where(day, 8.0, 4.0)))
-            & ~near_cloud
+        k7, kd, k14 = bt7 - c["m7"], d - c["md"], bt14 - c["m14"]
+        strong = k7 > STRONG_K
+        fire = (
+            valid
+            & (bt14 >= CLOUD_BT14_K)
+            & (bt7 > blend(MIN_BT7_NIGHT_K, MIN_BT7_DAY_K, w))
+            & (d > MIN_DIFF_K)
+            & (k7 > np.maximum(SIGMAS_BT7 * c["s7"], CONTEXT_FLOOR_K))
+            & (kd > np.maximum(SIGMAS_DIFF * c["sd"], CONTEXT_FLOOR_K))
+            & (strong | ((k14 > -COLDER_11_K) & (cloudy_neighbours <= CLOUDY_NEIGHBOURS)))
         )
-        absolute = valid & ~cloud & np.where(day, bt7 > 335.0, bt7 > 315.0) & (d > 15.0)
-        fire = contextual | absolute
-        high = fire & (absolute | (kd > 25.0))
-        low = fire & ~high & day & (kd < 10.0)
+        glow = np.zeros(bt7.shape, dtype=bool)
+        if refl is not None:
+            excess = c["refl"] - c["mr"]
+            fire &= (w == 0) | (kd > REFLECTED_SLOPE * excess)
+            glow = (w == 0) & (c["refl"] > NIGHT_GLOW)
+        if glint is not None:
+            fire &= ~((glint < GLINT_DEG) & (sza < 90.0))
+        persistent = np.ones(bt7.shape, dtype=bool)
+        if bt7_prev is not None and bt7_prev.shape == bt7.shape:
+            warm_before = max3(bt7_prev) - c["m7"]
+            persistent = strong | ~np.isfinite(warm_before) | (warm_before > PERSIST_SHARE * k7)
+        high = fire & ((strong & (kd > STRONG_K)) | (glow & persistent))
+        low = fire & ~high & (~persistent | (cloudy_neighbours > 0))
     mask = np.full(bt7.shape, NO_FIRE, dtype="uint8")
     mask[~valid] = NODATA
     mask[cloud] = CLOUD
@@ -209,11 +438,15 @@ def detect(bt7, bt14, bt15, sza, bt7_prev=None):
         "bt_3p9_k": bt7[rows, cols],
         "bt_11p2_k": bt14[rows, cols],
         "bt_diff_k": d[rows, cols],
-        "bg_bt_3p9_k": m7[rows, cols],
-        "bg_bt_diff_k": md[rows, cols],
+        "bg_bt_3p9_k": c["m7"][rows, cols],
+        "bg_bt_diff_k": c["md"][rows, cols],
         "split_window_k": split[rows, cols],
         "solar_zenith_deg": sza[rows, cols],
+        "persistent": persistent[rows, cols],
     }
+    if refl is not None:
+        table["reflectance_2p2"] = c["refl"][rows, cols]
+        table["bg_reflectance_2p2"] = c["mr"][rows, cols]
     if bt7_prev is not None and bt7_prev.shape == bt7.shape:
         table["bt_3p9_change_k"] = (bt7 - bt7_prev)[rows, cols]
     return mask, table
@@ -303,6 +536,16 @@ def previous_c07(s3, bucket, root, m, start):
     return best
 
 
+def read_object(s3, bucket, key, tmp, read, *args):
+    """Download one object, read it with `read(path, *args)`, delete the copy."""
+    path = os.path.join(tmp, "band.nc")
+    s3.download_file(bucket, key, path)
+    try:
+        return read(path, *args)
+    finally:
+        os.remove(path)
+
+
 def main():
     import boto3
 
@@ -341,22 +584,23 @@ def main():
         when = scan_time(start)
         out_id = f"{sat}_ABI_Rad{scene}_s{start}_fire"
         with tempfile.TemporaryDirectory() as tmp:
-            bts = {}
-            for band, key in found.items():
-                path = os.path.join(tmp, f"{band}.nc")
-                s3.download_file(bucket, key, path)
-                bts[band], grid = read_l1b(path)
-                os.remove(path)
+            bt7, grid = read_object(s3, bucket, found["C07"], tmp, read_l1b)
+            bt14, _ = read_object(s3, bucket, found["C14"], tmp, read_l1b)
+            bt15, _ = read_object(s3, bucket, found["C15"], tmp, read_l1b)
+            refl = read_object(s3, bucket, found[REFLECTIVE_BAND], tmp, read_reflectance, bt7.shape)
             prev = previous_c07(s3, bucket, root, m, start)
-            bt7_prev = None
-            if prev:
-                path = os.path.join(tmp, "prev.nc")
-                s3.download_file(bucket, prev[1], path)
-                bt7_prev, _ = read_l1b(path)
-                os.remove(path)
+            bt7_prev = read_object(s3, bucket, prev[1], tmp, read_l1b)[0] if prev else None
             lon, lat = lonlat(grid)
             sza = solar_zenith(lon, lat, when)
-            mask, table = detect(bts["C07"], bts["C14"], bts["C15"], sza, bt7_prev)
+            glint = glint_angle(lon, lat, when, grid)
+            mask, table = detect(bt7, bt14, bt15, sza, bt7_prev, refl=refl, glint=glint)
+            rows, cols = table["row"], table["col"]
+            table["frp_mw"] = fire_radiative_power(
+                table["bt_3p9_k"],
+                table["bg_bt_3p9_k"],
+                pixel_area_m2(grid, lon, lat)[rows, cols],
+                grid,
+            )
             mask_name, points_name = write_outputs(tmp, out_id, mask, table, grid, lon, lat, when)
             for name in (mask_name, points_name):
                 s3.upload_file(os.path.join(tmp, name), out_bucket, f"{prefix}{name}")
@@ -376,8 +620,9 @@ def main():
                 "processing:level": "L2",
                 "fire:pixel_count": int(table["row"].size),
                 "fire:high_confidence_count": int((table["confidence"] == "high").sum()),
+                "fire:frp_total_mw": round(float(np.nansum(table["frp_mw"])), 1),
                 "fire:previous_scan": prev[0] if prev else None,
-                "fire:algorithm": "demo-contextual-0.1",
+                "fire:algorithm": "demo-contextual-0.2",
             },
             "assets": {
                 "mask": {
