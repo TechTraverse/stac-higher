@@ -2,7 +2,7 @@
 
     cd services/pipeline
     uv run python -m pipeline.demo.noaa_products.validation.score_fire \
-        --cache ~/.cache/stac-higher-fire --sample holdout
+        --cache ~/.cache/stac-higher-fire --sample new-holdout
 
 Offline tool, not part of CI and not platform code. For every scan of a
 sample it downloads, over anonymous HTTPS from the public `noaa-goes19`
@@ -51,12 +51,19 @@ START = re.compile(r"_s(\d{14})_")
 
 #: Scans scored per hour: the CONUS scans that start at these minutes.
 MINUTES = (1, 21, 41)
-#: name -> ((first hour UTC, hours), ...). Thresholds were chosen on `tune`
-#: only; `holdout` is what the README reports.
+#: name -> ((first hour UTC, hours), ...). Thresholds are chosen on `tune`
+#: only. `old-holdout` was held out in round one of #354 and has been looked
+#: at since, so it is no longer a true hold-out; `new-holdout` (one spring,
+#: one autumn day, named on 2026-12-20 before any of it was scored) is what
+#: the README reports.
 SAMPLES = {
     "tune": (("2026-12-14T00", 24), ("2026-08-10T00", 24)),
-    "holdout": (("2026-12-16T00", 24), ("2026-08-12T00", 24)),
+    "old-holdout": (("2026-12-16T00", 24), ("2026-08-12T00", 24)),
+    "new-holdout": (("2026-04-15T00", 24), ("2026-10-14T00", 24)),
 }
+#: The days fire.KNOWN_HEAT_SOURCES is built from: every day thresholds may
+#: be chosen on, never the new hold-out.
+SAMPLES["history"] = SAMPLES["tune"] + SAMPLES["old-holdout"]
 
 HIGH_QUALITY = (10, 11, 13, 30, 31, 33)
 ALL_FIRE = (10, 11, 12, 13, 14, 15, 30, 31, 32, 33, 34, 35)
@@ -229,7 +236,9 @@ def compare(ours: np.ndarray, fdc_mask: np.ndarray, sza: np.ndarray) -> dict:
     return out
 
 
-def score_scan(scan: dict, cache: str, fire_module: str | None, dump: str | None) -> dict:
+def score_scan(
+    scan: dict, cache: str, fire_module: str | None, dump: str | None, collect: bool = False
+) -> dict:
     fire = load_fire(fire_module)
     cache_dir = Path(cache)
     paths = {name: cache_dir / key for name, key in scan["keys"].items()}
@@ -248,6 +257,8 @@ def score_scan(scan: dict, cache: str, fire_module: str | None, dump: str | None
     wanted = inspect.signature(fire.detect).parameters
     if "glint" in wanted:
         available["glint"] = fire.glint_angle(lon, lat, fire.scan_time(scan["start"]), grid)
+    if "known_heat" in wanted and not collect:
+        available["known_heat"] = fire.known_heat_mask(grid)
     mask, table = fire.detect(**{k: v for k, v in available.items() if k in wanted})
     ours = np.zeros(mask.shape, dtype=bool)
     ours[table["row"], table["col"]] = True
@@ -255,6 +266,17 @@ def score_scan(scan: dict, cache: str, fire_module: str | None, dump: str | None
     if fdc_mask.shape != ours.shape:
         raise SystemExit(f"scan {scan['start']}: FDC grid {fdc_mask.shape} != L1b {ours.shape}")
     result = {"start": scan["start"], "regimes": compare(ours, fdc_mask, sza)}
+    if "persistent_hotspot" in table:
+        kept = ours.copy()
+        flagged = table["persistent_hotspot"]
+        kept[table["row"][flagged], table["col"][flagged]] = False
+        result["regimes_without_known_heat"] = compare(kept, fdc_mask, sza)
+    if collect:
+        matched = near(np.isin(fdc_mask, ALL_FIRE))[table["row"], table["col"]]
+        result["detections"] = [
+            [int(r), int(c), round(float(lon[r, c]), 4), round(float(lat[r, c]), 4), bool(m)]
+            for r, c, m in zip(table["row"], table["col"], matched, strict=True)
+        ]
 
     if hasattr(fire, "fire_radiative_power"):
         frp = fire.fire_radiative_power(
@@ -278,13 +300,13 @@ def score_scan(scan: dict, cache: str, fire_module: str | None, dump: str | None
     return result
 
 
-def totals(results: list[dict]) -> dict:
+def totals(results: list[dict], key: str = "regimes") -> dict:
     out = {name: dict.fromkeys(COUNTS, 0) for name in (*REGIMES, "all")}
     for result in results:
         for name in REGIMES:
             for count in COUNTS:
-                out[name][count] += result["regimes"][name][count]
-                out["all"][count] += result["regimes"][name][count]
+                out[name][count] += result[key][name][count]
+                out["all"][count] += result[key][name][count]
     return out
 
 
@@ -293,11 +315,27 @@ def share(part: int, whole: int) -> str:
 
 
 def report(results: list[dict]) -> str:
+    text = table_text(results, "regimes")
+    if all("regimes_without_known_heat" in result for result in results):
+        text += "\n\nwithout detections at known non-fire heat sources (fire.KNOWN_HEAT_SOURCES):\n"
+        text += table_text(results, "regimes_without_known_heat")
+    pairs = np.array([p for r in results for p in r.get("frp", [])], dtype="float64")
+    if pairs.size:
+        ratio = pairs[:, 0] / pairs[:, 1]
+        text += (
+            f"\nFRP on {len(pairs)} pixels both report: median ours/NOAA {np.median(ratio):.2f}"
+            f" (quartiles {np.percentile(ratio, 25):.2f}-{np.percentile(ratio, 75):.2f}),"
+            f" log-log correlation {np.corrcoef(*np.log(pairs).T)[0, 1]:.2f}"
+        )
+    return text
+
+
+def table_text(results: list[dict], key: str) -> str:
     lines = [
         f"{'':<11}{'recall, NOAA high-quality':>22}{'recall, all NOAA fire':>24}"
         f"{'ours with no NOAA fire':>24}{'... none within 3 px':>22}{'... NOAA says clear':>21}"
     ]
-    for name, row in totals(results).items():
+    for name, row in totals(results, key).items():
         lines.append(
             f"{name:<11}{share(row['noaa_hq_found'], row['noaa_hq']):>22}"
             f"{share(row['noaa_all_found'], row['noaa_all']):>24}"
@@ -305,21 +343,55 @@ def report(results: list[dict]) -> str:
             f"{share(row['ours_unmatched_far'], row['ours']):>22}"
             f"{share(row['ours_unmatched_noaa_clear'], row['ours']):>21}"
         )
-    pairs = np.array([p for r in results for p in r.get("frp", [])], dtype="float64")
-    if pairs.size:
-        ratio = pairs[:, 0] / pairs[:, 1]
-        lines.append(
-            f"FRP on {len(pairs)} pixels both report: median ours/NOAA {np.median(ratio):.2f}"
-            f" (quartiles {np.percentile(ratio, 25):.2f}-{np.percentile(ratio, 75):.2f}),"
-            f" log-log correlation {np.corrcoef(*np.log(pairs).T)[0, 1]:.2f}"
-        )
     return "\n".join(lines)
+
+
+#: A pixel goes into fire.KNOWN_HEAT_SOURCES when the detection fired there in
+#: at least this many of the sample's scans, on at least this many days, and
+#: NOAA reported no fire of any code within one pixel in ANY of those scans.
+KNOWN_HEAT_MIN_SCANS = 6
+KNOWN_HEAT_MIN_DAYS = 2
+
+
+def known_heat_sources(results: list[dict]) -> list[tuple[float, float]]:
+    """(lon, lat) of the pixels that meet the KNOWN_HEAT_* criteria."""
+    seen: dict[tuple[int, int], dict] = {}
+    for result in results:
+        day = result["start"][:7]
+        for row, col, lon, lat, matched in result["detections"]:
+            entry = seen.setdefault((row, col), {"scans": 0, "days": set(), "matched": False})
+            entry["scans"] += 1
+            entry["days"].add(day)
+            entry["matched"] |= matched
+            entry["at"] = (lon, lat)
+    return sorted(
+        entry["at"]
+        for entry in seen.values()
+        if entry["scans"] >= KNOWN_HEAT_MIN_SCANS
+        and len(entry["days"]) >= KNOWN_HEAT_MIN_DAYS
+        and not entry["matched"]
+    )
+
+
+def write_known_heat(path: Path, sources: list, header: str) -> None:
+    """Replace the generated block between the BEGIN/END markers of fire.py."""
+    text = path.read_text()
+    begin, end = "# BEGIN KNOWN_HEAT_SOURCES\n", "# END KNOWN_HEAT_SOURCES"
+    if text.count(begin) != 1 or text.count(end) != 1:
+        raise SystemExit(f"{path}: no single KNOWN_HEAT_SOURCES block")
+    import textwrap
+
+    rows = "".join(f"    ({lon:.4f}, {lat:.4f}),\n" for lon, lat in sources)
+    comment = "".join(f"# {line}\n" for line in textwrap.wrap(header, 76))
+    block = f"{comment}KNOWN_HEAT_SOURCES = (\n{rows})  # fmt: skip\n"
+    head, rest = text.split(begin)
+    path.write_text(head + begin + block + end + rest.split(end, 1)[1])
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--cache", required=True, help="download directory, outside the repo")
-    parser.add_argument("--sample", choices=sorted(SAMPLES), default="holdout")
+    parser.add_argument("--sample", choices=sorted(SAMPLES), default="new-holdout")
     parser.add_argument("--fire-module", help="score this copy of fire.py instead")
     parser.add_argument("--extra-bands", default="", help="comma list, downloaded but not scored")
     parser.add_argument("--only", help="regex on the scan-start token, e.g. '^2026222(1[5-9]|2)'")
@@ -327,7 +399,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json", help="write per-scan counts here")
     parser.add_argument("--dump", help="write per-detection tables (.npz) here")
     parser.add_argument("--workers", type=int, default=6)
+    parser.add_argument(
+        "--build-known-heat",
+        action="store_true",
+        help="rebuild fire.KNOWN_HEAT_SOURCES from this sample (never from a hold-out)",
+    )
     args = parser.parse_args(argv)
+    if args.build_known_heat and args.sample == "new-holdout":
+        raise SystemExit("build the known-heat table from tuning days, never the hold-out")
 
     cache = Path(args.cache).expanduser().resolve()
     repo = Path(__file__).resolve().parents[7]
@@ -365,11 +444,26 @@ def main(argv: list[str] | None = None) -> int:
                 [str(cache)] * len(scans),
                 [args.fire_module] * len(scans),
                 [args.dump] * len(scans),
+                [args.build_known_heat] * len(scans),
             )
         )
-    print(report(results))
     if args.json:
         Path(args.json).write_text(json.dumps({"sample": args.sample, "scans": results}))
+    if args.build_known_heat:
+        sources = known_heat_sources(results)
+        module = Path(args.fire_module or load_fire(None).__file__)
+        days = sorted({result["start"][:7] for result in results})
+        write_known_heat(
+            module,
+            sources,
+            f"{len(sources)} pixels from --sample {args.sample} (scan days {', '.join(days)}):"
+            f" >= {KNOWN_HEAT_MIN_SCANS} scans on >= {KNOWN_HEAT_MIN_DAYS} days, never NOAA fire."
+            f" Rebuild: python -m pipeline.demo.noaa_products.validation.score_fire"
+            f" --sample {args.sample} --cache DIR --build-known-heat",
+        )
+        print(f"wrote {len(sources)} known heat sources to {module}")
+        return 0
+    print(report(results))
     return 0
 
 

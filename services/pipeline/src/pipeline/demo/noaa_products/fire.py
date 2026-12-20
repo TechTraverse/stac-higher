@@ -43,8 +43,15 @@ NAME = re.compile(
 
 # mask classes
 NO_FIRE, FIRE_LOW, FIRE_NOMINAL, FIRE_HIGH, CLOUD, NODATA = 0, 1, 2, 3, 100, 255
+CONFIDENCE = np.array(["low", "nominal", "high"])  # mask classes 1, 2, 3
+KNOWN_HEAT = 4  # a detection at a known persistent non-fire heat source (KNOWN_HEAT_SOURCES)
 WINDOW_RADIUS = 7  # 15 x 15 pixels = 30 km at nadir
-CLOUD_BT14_K = 265.0
+CLOUD_BT14_K = 265.0  # the cold-cloud threshold over warm ground; it never rises above this
+CLEAR_BLOCK = 50  # pixels (100 km): the block over which the clear-ground temperature is taken
+CLEAR_PERCENTILE = 90.0  # of 11.2 um in a block: the warmest ten percent is taken as clear ground
+CLOUD_BELOW_CLEAR_K = 20.0  # cold cloud: this much colder at 11.2 um than the clear ground
+COLDEST_CLOUD_TEST_K = 230.0  # the cold-cloud threshold never falls below this
+MIN_BT7_ABOVE_CLEAR_K = 15.0  # 3.9 um minimum over cold ground: the clear-ground 11.2 um + this
 BRIGHT_REFLECTANCE = 0.30  # 2.2 um reflectance (sun-angle corrected) of a cloud
 MIN_BT7_NIGHT_K, MIN_BT7_DAY_K = 285.0, 295.0
 MIN_DIFF_K = 4.0
@@ -325,6 +332,95 @@ def max3(a):
     return out
 
 
+# Persistent heat sources that are not fires (gas flares, industry, ...): the
+# pixel centres (lon, lat) where this detection fired again and again while
+# NOAA's FDC, which has a land-cover mask, called no fire within one pixel.
+# A detection on or next to one is kept but flagged `persistent_hotspot` and
+# mapped to KNOWN_HEAT instead of a fire class. GENERATED, do not edit by
+# hand: the rebuild command and the criteria are in the header line.
+# BEGIN KNOWN_HEAT_SOURCES
+# 2 pixels from --sample history (scan days 2026222, 2026224, 2026348,
+# 2026350): >= 6 scans on >= 2 days, never NOAA fire. Rebuild: python -m
+# pipeline.demo.noaa_products.validation.score_fire --sample history --cache
+# DIR --build-known-heat
+KNOWN_HEAT_SOURCES = (
+    (-115.2520, 28.0808),
+    (-115.2199, 28.0791),
+)  # fmt: skip
+# END KNOWN_HEAT_SOURCES
+
+
+def known_heat_mask(grid, sources=None):
+    """True on and next to the pixels of `sources` (default
+    KNOWN_HEAT_SOURCES) on this scan's fixed grid."""
+    sources = KNOWN_HEAT_SOURCES if sources is None else sources
+    mask = np.zeros(grid["shape"], dtype=bool)
+    if not len(sources):
+        return mask
+    import pyproj
+
+    lon, lat = np.asarray(sources, dtype="float64").T
+    x, y = pyproj.Proj(grid_crs(grid))(lon, lat)
+    h = grid["h"]
+    with np.errstate(invalid="ignore"):
+        col = np.rint((x / h - grid["x_offset"]) / grid["x_scale"])
+        row = np.rint((y / h - grid["y_offset"]) / grid["y_scale"])
+    rows, cols = grid["shape"]
+    ok = np.isfinite(col) & np.isfinite(row)
+    row, col = row[ok].astype("int64"), col[ok].astype("int64")
+    for dr in (-1, 0, 1):
+        for dc in (-1, 0, 1):
+            r, c = row + dr, col + dc
+            inside = (r >= 0) & (r < rows) & (c >= 0) & (c < cols)
+            mask[r[inside], c[inside]] = True
+    return mask
+
+
+def clear_reference(bt14, valid, block=CLEAR_BLOCK):
+    """A smooth estimate of the CLEAR-ground 11.2 um temperature (K) around
+    each pixel, taken from the scan itself: the CLEAR_PERCENTILE of valid
+    pixels in each `block` x `block` tile, then the warmest of the tile and
+    its 8 neighbours (so a tile that is all cloud borrows from a clear one
+    next to it). NaN where no tile nearby has enough valid pixels."""
+    rows, cols = bt14.shape
+    nr, nc = -(-rows // block), -(-cols // block)
+    padded = np.full((nr * block, nc * block), np.nan, dtype="float32")
+    padded[:rows, :cols] = np.where(valid, bt14, np.nan)
+    tiles = padded.reshape(nr, block, nc, block).transpose(0, 2, 1, 3).reshape(nr, nc, -1)
+    enough = np.isfinite(tiles).sum(axis=-1) >= 0.1 * block * block
+    ref = np.full((nr, nc), np.nan, dtype="float32")
+    if enough.any():
+        ref[enough] = np.nanpercentile(tiles[enough], CLEAR_PERCENTILE, axis=-1)
+    ref = max3(ref)
+    return np.repeat(np.repeat(ref, block, axis=0), block, axis=1)[:rows, :cols]
+
+
+def cold_cloud_threshold(clear, w):
+    """The 11.2 um temperature under which a pixel is cold cloud.
+
+    By day it is CLOUD_BT14_K: sunlit ice cloud is bright at 3.9 um and
+    dark at 2.2 um, so only its cold top gives it away. At night a cloud
+    cannot look hot at 3.9 um, and the threshold follows the scene: over
+    cold ground it drops to CLOUD_BELOW_CLEAR_K under the clear-ground
+    temperature (never below COLDEST_CLOUD_TEST_K), so a cold winter night
+    is not all cloud. Blended by the day weight across the terminator;
+    unknown clear ground keeps CLOUD_BT14_K."""
+    with np.errstate(invalid="ignore"):
+        scene = np.clip(clear - CLOUD_BELOW_CLEAR_K, COLDEST_CLOUD_TEST_K, CLOUD_BT14_K)
+    scene = np.where(np.isfinite(clear), scene, CLOUD_BT14_K)
+    return blend(scene, CLOUD_BT14_K, w).astype("float32")
+
+
+def min_bt7(clear, w):
+    """The 3.9 um temperature a fire pixel must exceed: MIN_BT7_NIGHT_K /
+    MIN_BT7_DAY_K blended by the day weight, lowered over cold ground to the
+    clear-ground 11.2 um temperature + MIN_BT7_ABOVE_CLEAR_K (+ the day-night
+    difference by day)."""
+    fixed = blend(MIN_BT7_NIGHT_K, MIN_BT7_DAY_K, w)
+    scene = clear + MIN_BT7_ABOVE_CLEAR_K + (MIN_BT7_DAY_K - MIN_BT7_NIGHT_K) * w
+    return np.where(np.isfinite(clear), np.minimum(fixed, scene), fixed).astype("float32")
+
+
 def context(bt7, bt14, sza, refl=None):
     """What every test needs: validity, the day weight, the cloud mask and
     each pixel's clear-background statistics.
@@ -336,9 +432,11 @@ def context(bt7, bt14, sza, refl=None):
     """
     valid = np.isfinite(bt7) & np.isfinite(bt14) & np.isfinite(sza)
     w = day_weight(sza)
+    clear = clear_reference(bt14, valid)
+    cold = cold_cloud_threshold(clear, w)
     with np.errstate(invalid="ignore", divide="ignore"):
         d = bt7 - bt14
-        cloud = valid & (bt14 < CLOUD_BT14_K)
+        cloud = valid & (bt14 < cold)
         if refl is not None:
             cos = np.cos(np.radians(sza))
             lit = np.isfinite(refl) & (cos > 0.1)
@@ -346,7 +444,7 @@ def context(bt7, bt14, sza, refl=None):
             refl0 = np.where(np.isfinite(refl), refl, 0.0).astype("float32")
         hot = valid & (bt7 > blend(310.0, 325.0, w)) & (d > blend(10.0, 20.0, w))
     bg_ok = valid & ~cloud & ~hot
-    out = {"valid": valid, "w": w, "d": d, "cloud": cloud}
+    out = {"valid": valid, "w": w, "d": d, "cloud": cloud, "clear": clear, "cold": cold}
     fields = {"m7": bt7, "md": d, "m14": bt14}
     if refl is not None:
         fields["mr"] = refl0
@@ -366,7 +464,7 @@ def context(bt7, bt14, sza, refl=None):
     return out
 
 
-def detect(bt7, bt14, bt15, sza, bt7_prev=None, refl=None, glint=None):
+def detect(bt7, bt14, bt15, sza, bt7_prev=None, refl=None, glint=None, known_heat=None):
     """Fire mask (uint8) and a dict of per-fire-pixel columns.
 
     A pixel is a fire when ALL of these hold (K = kelvin; "background" is the
@@ -393,6 +491,10 @@ def detect(bt7, bt14, bt15, sza, bt7_prev=None, refl=None, glint=None):
     `bt7_prev` (the previous scan) marks one-scan transients: a detection
     that is not strong and whose neighbourhood was not already warm five
     minutes earlier is kept, flagged `persistent = False`, at low confidence.
+
+    `known_heat` (see `known_heat_mask`) marks pixels next to a known
+    persistent non-fire heat source: a detection there stays in the table,
+    flagged `persistent_hotspot`, but the mask gives it KNOWN_HEAT.
     """
     c = context(bt7, bt14, sza, refl)
     valid, w, d, cloud = c["valid"], c["w"], c["d"], c["cloud"]
@@ -403,8 +505,8 @@ def detect(bt7, bt14, bt15, sza, bt7_prev=None, refl=None, glint=None):
         strong = k7 > STRONG_K
         fire = (
             valid
-            & (bt14 >= CLOUD_BT14_K)
-            & (bt7 > blend(MIN_BT7_NIGHT_K, MIN_BT7_DAY_K, w))
+            & (bt14 >= c["cold"])
+            & (bt7 > min_bt7(c["clear"], w))
             & (d > MIN_DIFF_K)
             & (k7 > np.maximum(SIGMAS_BT7 * c["s7"], CONTEXT_FLOOR_K))
             & (kd > np.maximum(SIGMAS_DIFF * c["sd"], CONTEXT_FLOOR_K))
@@ -429,12 +531,15 @@ def detect(bt7, bt14, bt15, sza, bt7_prev=None, refl=None, glint=None):
     mask[fire] = FIRE_NOMINAL
     mask[low] = FIRE_LOW
     mask[high] = FIRE_HIGH
+    confidence = mask.copy()
+    hotspot = fire & known_heat if known_heat is not None else np.zeros(bt7.shape, dtype=bool)
+    mask[hotspot] = KNOWN_HEAT
 
     rows, cols = np.nonzero(fire)
     table = {
         "row": rows.astype("int32"),
         "col": cols.astype("int32"),
-        "confidence": np.array(["low", "nominal", "high"])[mask[rows, cols].astype("int8") - 1],
+        "confidence": CONFIDENCE[confidence[rows, cols].astype("int8") - 1],
         "bt_3p9_k": bt7[rows, cols],
         "bt_11p2_k": bt14[rows, cols],
         "bt_diff_k": d[rows, cols],
@@ -443,6 +548,7 @@ def detect(bt7, bt14, bt15, sza, bt7_prev=None, refl=None, glint=None):
         "split_window_k": split[rows, cols],
         "solar_zenith_deg": sza[rows, cols],
         "persistent": persistent[rows, cols],
+        "persistent_hotspot": hotspot[rows, cols],
     }
     if refl is not None:
         table["reflectance_2p2"] = c["refl"][rows, cols]
@@ -593,7 +699,10 @@ def main():
             lon, lat = lonlat(grid)
             sza = solar_zenith(lon, lat, when)
             glint = glint_angle(lon, lat, when, grid)
-            mask, table = detect(bt7, bt14, bt15, sza, bt7_prev, refl=refl, glint=glint)
+            mask, table = detect(
+                bt7, bt14, bt15, sza, bt7_prev, refl=refl, glint=glint,
+                known_heat=known_heat_mask(grid),
+            )  # fmt: skip
             rows, cols = table["row"], table["col"]
             table["frp_mw"] = fire_radiative_power(
                 table["bt_3p9_k"],
@@ -618,9 +727,14 @@ def main():
                 "platform": source_item["properties"].get("platform"),
                 "instruments": ["abi"],
                 "processing:level": "L2",
-                "fire:pixel_count": int(table["row"].size),
-                "fire:high_confidence_count": int((table["confidence"] == "high").sum()),
-                "fire:frp_total_mw": round(float(np.nansum(table["frp_mw"])), 1),
+                "fire:pixel_count": int((~table["persistent_hotspot"]).sum()),
+                "fire:high_confidence_count": int(
+                    ((table["confidence"] == "high") & ~table["persistent_hotspot"]).sum()
+                ),
+                "fire:known_heat_count": int(table["persistent_hotspot"].sum()),
+                "fire:frp_total_mw": round(
+                    float(np.nansum(table["frp_mw"][~table["persistent_hotspot"]])), 1
+                ),
                 "fire:previous_scan": prev[0] if prev else None,
                 "fire:algorithm": "demo-contextual-0.2",
             },
@@ -629,7 +743,8 @@ def main():
                     "href": mask_name,
                     "type": "image/tiff; application=geotiff; profile=cloud-optimized",
                     "roles": ["data"],
-                    "title": "Fire mask (0 none, 1 low, 2 nominal, 3 high, 100 cloud)",
+                    "title": "Fire mask (0 none, 1 low, 2 nominal, 3 high, 4 known non-fire heat"
+                    " source, 100 cloud)",
                 },
                 "pixels": {
                     "href": points_name,

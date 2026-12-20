@@ -443,3 +443,157 @@ def test_the_harness_refuses_a_cache_inside_the_repository():
     with pytest.raises(SystemExit, match="outside the repository"):
         score_fire.main(["--cache", str(inside), "--plan-only"])
     assert not inside.exists()
+
+
+# --------------------------------------------------------------------------- #
+# round 2: cold scenes
+# --------------------------------------------------------------------------- #
+
+
+def test_clear_reference_takes_the_warm_end_of_each_tile_and_borrows_from_neighbours():
+    bt14 = np.full((100, 150), 250.0, "float32")
+    bt14[:50, :50] = np.linspace(240.0, 260.0, 2500, dtype="float32").reshape(50, 50)
+    bt14[50:, 100:] = 220.0  # a tile of cold cloud next to clear tiles
+    valid = np.ones(bt14.shape, dtype=bool)
+    valid[:50, 100:] = False  # a tile with no data
+    ref = fire.clear_reference(bt14, valid, block=50)
+    assert ref.shape == bt14.shape
+    assert ref[0, 0] == pytest.approx(258.0, abs=0.1)  # 90th percentile of its tile
+    assert ref[99, 149] == pytest.approx(250.0)  # the cloud tile borrows the clear one
+    assert ref[0, 149] == pytest.approx(250.0)  # the empty tile too
+    assert np.isnan(fire.clear_reference(bt14, np.zeros_like(valid), block=50)).all()
+
+
+@pytest.mark.parametrize(
+    ("clear", "w", "expected"),
+    [
+        (300.0, 0.0, 265.0),  # warm ground: never above CLOUD_BT14_K
+        (270.0, 0.0, 250.0),  # cold ground at night: 20 K under it
+        (240.0, 0.0, 230.0),  # never below COLDEST_CLOUD_TEST_K
+        (270.0, 1.0, 265.0),  # by day: the fixed threshold
+        (270.0, 0.5, 257.5),  # across the terminator: blended
+        (np.nan, 0.0, 265.0),  # unknown ground
+    ],
+)
+def test_the_cold_cloud_threshold_follows_the_ground_at_night_only(clear, w, expected):
+    out = fire.cold_cloud_threshold(np.array([clear], "float32"), np.array([w], "float32"))
+    assert out[0] == pytest.approx(expected)
+
+
+@pytest.mark.parametrize(
+    ("clear", "w", "expected"),
+    [(300.0, 0.0, 285.0), (300.0, 1.0, 295.0), (260.0, 0.0, 275.0), (260.0, 1.0, 285.0),
+     (np.nan, 0.0, 285.0)],
+)  # fmt: skip
+def test_the_3p9_um_minimum_drops_over_cold_ground_and_never_rises(clear, w, expected):
+    out = fire.min_bt7(np.array([clear], "float32"), np.array([w], "float32"))
+    assert out[0] == pytest.approx(expected)
+
+
+@pytest.mark.parametrize(("sun", "found"), [(120.0, True), (60.0, False)])
+def test_a_fire_on_cold_ground_is_found_at_night_and_not_thrown_away_as_cloud(sun, found):
+    # a winter night at 255 K: every pixel is under the old fixed 265 K threshold
+    bt7, bt14, bt15, sza = scene(surface_k=255.0, sun=sun)
+    bt14[30, 30], bt7[30, 30] = 258.0, 285.0
+    mask, table = fire.detect(bt7, bt14, bt15, sza)
+    assert (fires(table) == [(30, 30)]) is found
+    if found:
+        assert (mask == fire.CLOUD).sum() == 0
+    else:
+        assert (mask == fire.CLOUD).all()  # by day the fixed threshold stands
+
+
+# --------------------------------------------------------------------------- #
+# round 2: known non-fire heat sources
+# --------------------------------------------------------------------------- #
+
+
+def small_grid():
+    pytest.importorskip("pyproj")
+    return {**GRID, "x_offset": -5.6e-05 * 10, "y_offset": 5.6e-05 * 10, "shape": (21, 21)}
+
+
+def test_known_heat_mask_marks_the_source_pixel_and_its_neighbours():
+    grid = small_grid()
+    lon, lat = fire.lonlat(grid)
+    mask = fire.known_heat_mask(grid, [(float(lon[4, 7]), float(lat[4, 7])), (0.0, 89.0)])
+    assert mask.sum() == 9 and mask[3:6, 6:9].all()  # the pole is off this grid
+    assert not fire.known_heat_mask(grid, []).any()
+    assert fire.known_heat_mask(grid).shape == (21, 21)  # the committed table
+
+
+def test_a_detection_at_a_known_heat_source_is_kept_flagged_not_counted_as_fire():
+    bt7, bt14, bt15, sza = scene()
+    bt7[20, 20] = bt7[40, 40] = 325.0
+    known = np.zeros(bt7.shape, dtype=bool)
+    known[19:22, 19:22] = True
+    mask, table = fire.detect(bt7, bt14, bt15, sza, known_heat=known)
+    assert fires(table) == [(20, 20), (40, 40)]
+    assert table["persistent_hotspot"].tolist() == [True, False]
+    assert table["confidence"].tolist() == ["high", "high"]  # the evidence is still reported
+    assert mask[20, 20] == fire.KNOWN_HEAT and mask[40, 40] == fire.FIRE_HIGH
+    _, table = fire.detect(bt7, bt14, bt15, sza)
+    assert not table["persistent_hotspot"].any()
+
+
+def test_the_committed_known_heat_table_is_lon_lat_pairs_on_the_conus_sector():
+    for lon, lat in fire.KNOWN_HEAT_SOURCES:
+        assert -152.0 <= lon <= -52.0 and 14.0 <= lat <= 57.0
+
+
+def detections(start, *rows):
+    return {"start": start, "detections": [[r, c, -100.0 - r, 30.0 + c, m] for r, c, m in rows]}
+
+
+def test_known_heat_sources_need_many_scans_several_days_and_no_noaa_fire():
+    day1 = [detections(f"2026001{n:07d}", (1, 1, False), (2, 2, False), (3, 3, False))
+            for n in range(4)]  # fmt: skip
+    day2 = [detections(f"2026002{n:07d}", (1, 1, False), (2, 2, True), (4, 4, False))
+            for n in range(4)]  # fmt: skip
+    # (1,1): 8 scans, 2 days, never matched -> in; (2,2): matched once -> out;
+    # (3,3) and (4,4): one day each -> out
+    assert score_fire.known_heat_sources(day1 + day2) == [(-101.0, 31.0)]
+    assert score_fire.known_heat_sources(day1) == []
+
+
+def test_write_known_heat_replaces_only_the_generated_block(tmp_path):
+    module = tmp_path / "fire_copy.py"
+    module.write_text(
+        "A = 1\n# BEGIN KNOWN_HEAT_SOURCES\nKNOWN_HEAT_SOURCES = ()\n"
+        "# END KNOWN_HEAT_SOURCES\nB = 2\n"
+    )
+    score_fire.write_known_heat(module, [(-115.25, 28.08)], "1 pixel from a test")
+    text = module.read_text()
+    scope: dict = {}
+    exec(text, scope)
+    assert scope["KNOWN_HEAT_SOURCES"] == ((-115.25, 28.08),)
+    assert text.startswith("A = 1\n") and text.endswith("B = 2\n") and "# 1 pixel from" in text
+    module.write_text("no block here\n")
+    with pytest.raises(SystemExit, match="KNOWN_HEAT_SOURCES block"):
+        score_fire.write_known_heat(module, [], "x")
+
+
+def test_the_known_heat_table_is_never_built_from_the_hold_out(tmp_path):
+    with pytest.raises(SystemExit, match="never the hold-out"):
+        score_fire.main(["--cache", str(tmp_path), "--sample", "new-holdout", "--build-known-heat"])
+
+
+def test_report_shows_the_known_heat_effect_as_its_own_table():
+    fdc = np.full((5, 5), 100, dtype="int16")
+    sza = np.full((5, 5), 30.0, "float32")
+    ours = np.zeros((5, 5), dtype=bool)
+    ours[2, 2] = True
+    result = {
+        "start": "x",
+        "regimes": score_fire.compare(ours, fdc, sza),
+        "regimes_without_known_heat": score_fire.compare(np.zeros_like(ours), fdc, sza),
+    }
+    text = score_fire.report([result])
+    first, second = text.split("without detections at known non-fire heat sources")
+    assert "1/1" in first and "1/1" not in second
+
+
+def test_the_new_hold_out_days_are_spring_and_autumn_and_unused_for_tuning():
+    days = {first[:10] for first, _ in score_fire.SAMPLES["new-holdout"]}
+    assert days == {"2026-04-15", "2026-10-14"}
+    assert not days & {first[:10] for first, _ in score_fire.SAMPLES["history"]}
