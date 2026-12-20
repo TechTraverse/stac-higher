@@ -21,13 +21,23 @@ There are two references:
   **not** check that we read glmtools' definitions correctly; only glmtools
   can.
 
-## The hour
+## The hours
 
-`2026-351-20`: 17 December 2026, 20:00–21:00 UTC, GOES-19, 180 files, 59 MB.
-Mid-afternoon over South America in the wet season, so the disk is as busy as
-it gets: about 91 000 flashes and 3.0 million events, storms from the Amazon
-to northern Argentina, and the sunset terminator crossing the eastern limb
-(where the noisy pixel described in the main README sits).
+All GOES-19, 180 files an hour (179 in the last):
+
+- `2026-351-20`: 17 December 20–21 UTC, 59 MB. Mid-afternoon over South
+  America in the wet season, so the disk is as busy as it gets: 91 000 flashes
+  and 3.0 million events, storms from the Amazon to northern Argentina. The
+  main comparison.
+- `2026-352-23`: 18 December 23–24 UTC, 84 MB, 96 000 flashes. Evening storms
+  over the Argentina–Paraguay border; holds the live 271 / 300 maxima.
+- `2026-352-04`: 18 December 04–05 UTC, 50 MB, 36 000 flashes. Night over the
+  Americas. Used only to check the noisy-pixel screen.
+- `2026-353-13`: 19 December 13–14 UTC, 38 MB, 18 000 flashes. Morning over
+  the Americas, the quietest time of day. Used only to check the screen.
+
+`screen` hours are run through `glm_grid.prepare` and summarised by hand;
+the harness has no subcommand for that.
 
 ## Commands
 
@@ -65,6 +75,9 @@ V reference --cache $C --hour $H --minutes 5 --out $C/ref-5min \
 V compare --a $C/stamp-5min --b $C/glmtools-5min-npz     # before
 V compare --a $C/ours-5min  --b $C/glmtools-5min-npz     # after
 V compare --a $C/ours-5min  --b $C/ref-5min
+V reference --cache $C --hour $H --minutes 5 --out $C/ref-joined-5min \
+    --corner-lut $C/glmtools/glmtools/io/G16_corner_lut_fixedgrid.pickle --join-boxes
+V compare --a $C/ours-5min  --b $C/ref-joined-5min
 V bench --cache $C --hour $H --window 2055 --minutes 5   # time and peak memory, COG included
 ```
 
@@ -85,23 +98,40 @@ correlation:
   and the share of cells within 5 % and 20 % of B.
 - for `mfa`, over cells lit on both sides: the share within 1 % and 10 %.
 
-## Results (2026-12-18, hour above, 12 five-minute windows, unscreened)
+## Results (unscreened, 12 five-minute windows per hour)
 
-Against the independent `reference`:
+`reference` assigns events to pixels the way glmtools does (plain 28 µrad
+boxes); with `--join-boxes` it joins touching boxes as `glm_grid.py` does.
+That is the one deliberate difference from glmtools (see the main README).
 
-| | lit-cell CSI | FED r | FED cells within 5 % | TOE r | MFA within 1 % |
+Hour `2026-351-20` (17 December 20 UTC), the first of two busy hours:
+
+| A vs B | lit-cell CSI | FED r | FED total A/B | FED cells within 5 % | TOE r | MFA within 1 % |
+|---|---|---|---|---|---|---|
+| fixed 4 × 4 stamp (PR #353) vs glmtools-style reference | 0.647 | 0.548 | 0.979 | 17.9 % | 0.351 | 48.3 % |
+| real footprint, no parallax vs glmtools-style reference | 0.695 | 0.625 | 1.002 | 15.1 % | 0.421 | 54.5 % |
+| this code vs glmtools-style reference | 0.999 | 0.990 | 0.943 | 84.6 % | 0.9999 | 99.8 % |
+| this code vs `--join-boxes` reference | 0.999 | 0.9999 | 1.004 | 96.5 % | 0.9999 | 99.8 % |
+
+Hour `2026-352-23` (18 December 23 UTC), the second busy hour, which held the
+live 271 / 300 maxima:
+
+| A vs B | lit-cell CSI | FED r | FED total A/B | FED cells within 5 % | peak FED A / B |
 |---|---|---|---|---|---|
-| fixed 4 × 4 stamp, no parallax (PR #353) | 0.647 | 0.548 | 17.9 % | 0.351 | 48.3 % |
-| real footprint, no parallax | 0.695 | 0.625 | 15.1 % | 0.421 | 54.5 % |
-| real footprint + parallax (this code) | 0.999 | 0.9999 | 96.4 % | 0.9999 | 99.8 % |
+| fixed stamp vs glmtools-style reference | 0.706 | 0.775 | 0.966 | 18.4 % | 265 / 328.5 |
+| this code vs glmtools-style reference | 0.999 | 0.991 | 0.940 | 83.5 % | 243 / 328.5 |
+| this code vs `--join-boxes` reference | 0.999 | 1.0000 | 1.005 | 96.4 % | 243 / 243 |
 
-FED mean absolute error fell from 80 % of the mean to 0.5 %. The 60 one-minute
-windows score the same (CSI 0.998, FED r 0.9998). Parallax is most of it: the
-median event moved 3.7 grid cells (7 km), the largest 5.6.
+The 60 one-minute windows of the first hour score the same as its 5-minute
+windows. Parallax is most of the gain: the median event moved 3.7 grid cells
+(7 km), the largest 5.6. Joining boxes takes about 6 % off total FED and
+makes the busiest cells a quarter lower, because in about one pixel in ten
+the events straddled a box edge and were counted as two pixels.
 
-What is left between this code and `reference` is the footprint shortcut:
-total FED is 0.4 % high (the rectangles' area is not exactly the
-quadrilaterals'), and cells on the boundary between two CCD zones differ most.
+Against the `--join-boxes` reference, what is left is the footprint
+shortcut. Total FED is 0.4–0.5 % high, because the rectangles' area is not
+exactly the quadrilaterals', and cells on the boundary between two CCD zones
+differ most.
 
 **Against glmtools itself: not measured yet.** glmtools and lmatools were
 installed as above, and its sources were read to take the definitions, the

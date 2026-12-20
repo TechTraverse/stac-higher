@@ -183,8 +183,12 @@ class CornerLookup:
         return offset + np.stack([x, y], axis=1)[:, None, :]
 
 
-def reference_file(grids, lcfa, lookup: CornerLookup) -> None:
-    """Grid one file the way glmtools' fixed-grid, split-event path does."""
+def reference_file(grids, lcfa, lookup: CornerLookup, join_boxes: bool = False) -> None:
+    """Grid one file the way glmtools' fixed-grid, split-event path does.
+
+    With `join_boxes`, events are assigned to pixels with `glm_grid.pixel_ids`
+    (boxes that touch are one pixel) instead of glmtools' plain boxing; that
+    is the one piece of code this then shares with `glm_grid.py`."""
     import shapely
 
     fed, toe, mfa = grids
@@ -211,6 +215,8 @@ def reference_file(grids, lcfa, lookup: CornerLookup) -> None:
     # glmtools' event lookup: events boxed at 28 microradians are one pixel
     step = glm_grid.PIXEL_ID_STEP
     box = np.stack([np.floor((x + 0.31) / step), np.floor((y + 0.31) / step)]).astype("int64")
+    if join_boxes:
+        box = glm_grid.pixel_ids(x, y)[None, :]
     _, pixel = np.unique(box, axis=1, return_inverse=True)
     pixel = pixel.reshape(-1)
     n = int(pixel.max()) + 1
@@ -251,7 +257,7 @@ def reference(args) -> None:
         started = time.perf_counter()
         grids = glm_grid.new_grids(SAT)
         for path in files:
-            reference_file(grids, glm_grid.read_lcfa(str(path)), lookup)
+            reference_file(grids, glm_grid.read_lcfa(str(path)), lookup, args.join_boxes)
         fed, toe, mfa = grids
         mfa[~np.isfinite(mfa)] = np.nan
         save(Path(args.out).expanduser(), window, fed, toe, mfa)
@@ -456,7 +462,9 @@ def main() -> None:
         (("--no-screen",), {"action": "store_true", "help": "grid every flash, as glmtools does"}),
     )  # fmt: skip
     command("reference", reference, cache, hour, minutes, out,
-            (("--corner-lut",), {"required": True}))  # fmt: skip
+            (("--corner-lut",), {"required": True}),
+            (("--join-boxes",), {"action": "store_true",
+                                 "help": "pixels as glm_grid assigns them"}))  # fmt: skip
     command("glmtools", glmtools, (("--netcdf",), {"required": True}), out)
     command("compare", compare, (("--a",), {"required": True}), (("--b",), {"required": True}),
             (("--json",), {"help": "also write per-window scores here"}))  # fmt: skip

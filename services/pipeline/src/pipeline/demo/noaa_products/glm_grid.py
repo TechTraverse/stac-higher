@@ -34,12 +34,13 @@ scipy are not in the `stactools` image:
    microradians on average, 8 at worst, against a 56 microradian cell.)
 3. **Screening.** `prepare()` drops flashes and groups flagged as out of time
    order, flashes with an event outside the instrument's field of view,
-   orphaned events, and "repeating pixel" flashes (one pixel reporting many
-   single-pixel flashes in one file: a noisy pixel, not a storm). L2 carries
-   no flag for sun glint or for subarray-boundary false events; those are NOT
-   screened here.
-4. **Gridding.** Events are reduced to GLM pixels, and each pixel's rectangle
-   is split over the cells it overlaps (`accumulate()`).
+   orphaned events, and the one-pixel flashes of noisy pixels (many such
+   flashes at one pixel, or a few with no other lightning nearby; in a window,
+   a pixel caught in one file is screened in all). L2 carries no flag for sun
+   glint or for subarray-boundary false events; those are NOT screened here.
+4. **Gridding.** Events are reduced to GLM pixels (`pixel_ids()`: boxes of
+   look angle, joined where they touch, which glmtools does not do), and each
+   pixel's rectangle is split over the cells it overlaps (`accumulate()`).
 
 Input handling is narrow on purpose (GeoXO carries no lightning mapper):
 everything below `read_lcfa()` works on a plain dict of arrays — events
@@ -62,7 +63,7 @@ import numpy as np
 OUTPUT_COLLECTION = "__OUTPUT_COLLECTION__"
 #: "file" = one item per 20-second LCFA file; "1min" / "5min" = one per window.
 MODE = "__MODE__"
-ALGORITHM = "demo-grid-0.2"
+ALGORITHM = "demo-grid-0.3"
 NAME = re.compile(r"OR_GLM-L2-LCFA_(?P<sat>G\d\d)_s(?P<start>\d{14})")
 
 #: The ABI 2 km FULL-DISK fixed grid (GOES-R PUG vol. 3, L1b): GRS80 earth,
@@ -126,9 +127,12 @@ PIXEL_HEIGHT_URAD = (
 #: Look angles beyond this (radians) are outside the field of view the pixel
 #: table covers; glmtools drops a flash that has any such event, and so do we.
 FIELD_OF_VIEW = 0.1349
-#: Events whose look angles fall in the same box of this size (radians) are
-#: the same GLM pixel: well under the smallest pixel, well over the jitter.
-#: glmtools' `get_lutevents` uses the same step.
+#: Events are told apart by GLM pixel by boxing their look angles at this step
+#: (radians), as glmtools' `get_lutevents` does, and then — unlike glmtools —
+#: joining boxes that touch (see `pixel_ids`). A box is well under the
+#: smallest pixel (150 microradians) and the events of one pixel scatter over
+#: a few microradians, so one pixel's events can straddle a box edge but two
+#: pixels' boxes never touch.
 PIXEL_ID_STEP = 28e-6
 #: Screening. `flash_quality_flag` / `group_quality_flag` values: 0 good;
 #: 1 events out of time order (or parent flash abnormal); 3 event count over
@@ -140,12 +144,25 @@ DROP_QUALITY = (1,)
 #: MIN_GROUPS_PER_FLASH = 2 would also drop single-group flashes (glmtools
 #: `--ngroups`); 1 keeps them.
 MIN_GROUPS_PER_FLASH = 1
-#: A pixel that reports this many flashes confined to that one pixel within a
-#: single 20-second file is treated as a noisy pixel and those flashes are
-#: dropped. A heuristic, not an L2 flag: in the hour used for validation one
-#: pixel near the limb produced 12-23 such flashes in every file while no
-#: other pixel exceeded 7.
+#: Noisy-pixel screen (a heuristic, not an L2 flag). A pixel's "one-pixel
+#: flashes" — flashes no other pixel saw — are dropped when, in one 20-second
+#: file, there are REPEAT_LIMIT of them, or ISOLATED_LIMIT of them with no
+#: other lightning within ISOLATION_RADIUS (radians, about 3 pixels).
+#: Measured on four hours (2026-12-17 20 UTC, 12-18 04 and 23 UTC, 12-19
+#: 13 UTC): one GOES-19 pixel at lon -28.5, lat 21.35 reported 3-23 such
+#: flashes in nearly every file, at every time of day, with nothing else
+#: within 3 pixels. Everywhere else a pixel had at most 6 in a file, and
+#: those sat inside storms; the most found with nothing nearby was 3.
+#: In a window (1 or 5 minutes), a pixel caught in any file is also stripped
+#: of its isolated one-pixel flashes in the window's other files, however few:
+#: in a quiet hour the pixel above fell to 1-3 a file in half the files.
+#: Pixels within SPOT_MATCH (radians, under half the smallest pixel) of each
+#: other in two files are the same pixel. A single 20-second file has no
+#: other files to learn from, so the per-file product keeps those leftovers.
 REPEAT_LIMIT = 8
+ISOLATED_LIMIT = 4
+ISOLATION_RADIUS = 6.5e-4
+SPOT_MATCH = 7e-5
 #: An overlap smaller than this fraction of a cell does not light it.
 MIN_OVERLAP = 1e-6
 
@@ -268,34 +285,84 @@ def _lookup(keys, ids):
 
 def pixel_ids(x, y):
     """An integer per event that is the same for events seen by the same GLM
-    pixel (fixed-grid angles boxed at PIXEL_ID_STEP)."""
+    pixel.
+
+    Look angles are boxed at PIXEL_ID_STEP and boxes that touch (including
+    diagonally) are joined. Boxing alone, as glmtools does, splits a pixel
+    whose events straddle a box edge into two "pixels" a few microradians
+    apart; both are then gridded and every flash that pixel saw is counted
+    twice in the cells under it. In one storm on 2026-12-18 that turned 209
+    flashes into a flash extent density of 300.
+    """
     side = int(0.62 / PIXEL_ID_STEP) + 1
     with np.errstate(invalid="ignore"):
         ix = np.floor((np.nan_to_num(x) + 0.31) / PIXEL_ID_STEP).astype("int64")
         iy = np.floor((np.nan_to_num(y) + 0.31) / PIXEL_ID_STEP).astype("int64")
-    return iy * side + ix
+    boxes, of_event = np.unique(iy * side + ix, return_inverse=True)
+    label = np.arange(boxes.size)
+    neighbours = [dy * side + dx for dy in (-1, 0, 1) for dx in (-1, 0, 1) if dy or dx]
+    while True:  # give each box the smallest label among the boxes it touches
+        before = label.copy()
+        for step in neighbours:
+            at = np.clip(np.searchsorted(boxes, boxes + step), 0, boxes.size - 1)
+            touching = boxes[at] == boxes + step
+            label[touching] = np.minimum(label[touching], label[at[touching]])
+        label = label[label]
+        if (label == before).all():
+            return boxes[label][of_event.reshape(-1)]
 
 
-def repeating_pixel_flashes(flash, pixel, n_flashes):
-    """Per-flash mask of flashes confined to one pixel that shares that pixel
-    with at least REPEAT_LIMIT - 1 other such flashes."""
+def repeating_pixel_flashes(flash, pixel, n_flashes, x, y, known=None):
+    """The one-pixel flashes of noisy pixels, and where those pixels are.
+
+    A pixel is noisy with REPEAT_LIMIT or more one-pixel flashes, or
+    ISOLATED_LIMIT or more and no event of any other flash within
+    ISOLATION_RADIUS, or — given `known`, an (n, 2) array of noisy-pixel
+    positions from other files — any number, isolated, within SPOT_MATCH of
+    one of them. Arguments are per event (flash row, pixel id, fixed-grid
+    angles). Returns (per-flash mask, (m, 2) positions of the noisy pixels).
+    """
+    known = np.zeros((0, 2)) if known is None else np.asarray(known, "float64").reshape(-1, 2)
     pairs = np.unique(np.stack([flash, pixel]), axis=1)  # (flash, pixel) once
     single = np.bincount(pairs[0], minlength=n_flashes) == 1
     lone = single[pairs[0]]
-    _, inverse, count = np.unique(pairs[1][lone], return_inverse=True, return_counts=True)
+    spots, inverse, count = np.unique(pairs[1][lone], return_inverse=True, return_counts=True)
+    inverse = inverse.reshape(-1)
+    if spots.size == 0:
+        return np.zeros(n_flashes, bool), np.zeros((0, 2))
+    of_spot = np.searchsorted(spots, pixel)  # events -> spot row (where it is one)
+    is_lone = single[flash] & (spots[np.clip(of_spot, 0, spots.size - 1)] == pixel)
+    n = spots.size
+    cx = np.bincount(of_spot[is_lone], x[is_lone], minlength=n) / np.maximum(
+        np.bincount(of_spot[is_lone], minlength=n), 1
+    )
+    cy = np.bincount(of_spot[is_lone], y[is_lone], minlength=n) / np.maximum(
+        np.bincount(of_spot[is_lone], minlength=n), 1
+    )
+    noisy = count >= REPEAT_LIMIT
+    candidate = (count >= ISOLATED_LIMIT) & ~noisy
+    if known.size:
+        match = np.hypot(cx[:, None] - known[:, 0], cy[:, None] - known[:, 1]) < SPOT_MATCH
+        candidate |= match.any(axis=1) & ~noisy
+    for k in np.flatnonzero(candidate):
+        own = is_lone & (of_spot == k)  # this pixel's one-pixel flashes
+        near = np.hypot(x[~own] - cx[k], y[~own] - cy[k]) < ISOLATION_RADIUS
+        noisy[k] = not near.any()
     out = np.zeros(n_flashes, bool)
-    out[pairs[0][lone][count[inverse.reshape(-1)] >= REPEAT_LIMIT]] = True
-    return out
+    out[pairs[0][lone][noisy[inverse]]] = True
+    return out, np.stack([cx[noisy], cy[noisy]], axis=1)
 
 
-def prepare(lcfa, sat, screen=True):
+def prepare(lcfa, sat, screen=True, noisy_spots=None):
     """Navigate and screen one file's events.
 
     Returns `(events, stats)`. `events` is None when nothing survives, else a
     dict of per-event arrays `x`, `y` (fixed-grid radians), `energy` (fJ),
     `flash` (row in the file's flash arrays), `pixel` (see `pixel_ids`), plus
     per-flash `area` (km^2).
-    `stats["gridded"]` is a per-flash mask of the flashes that were kept.
+    `stats["gridded"]` is a per-flash mask of the flashes that were kept and
+    `stats["noisy_spots"]` the positions of the noisy pixels found (see
+    `repeating_pixel_flashes`, which also takes `noisy_spots`).
     """
     n_flashes = int(np.asarray(lcfa["flash_id"]).size)
     stats = {
@@ -308,6 +375,7 @@ def prepare(lcfa, sat, screen=True):
         "events": int(np.asarray(lcfa["event_lat"]).size),
         "events_gridded": 0,
         "gridded": np.zeros(n_flashes, bool),
+        "noisy_spots": np.zeros((0, 2)),
     }
     if stats["events"] == 0 or n_flashes == 0:
         return None, stats
@@ -335,7 +403,9 @@ def prepare(lcfa, sat, screen=True):
         keep &= ~np.isin(np.asarray(lcfa["group_quality_flag"]), DROP_QUALITY)[group]
         of_group, known = _lookup(lcfa["group_parent_flash_id"], lcfa["flash_id"])
         flash_ok &= np.bincount(of_group[known], minlength=n_flashes) >= MIN_GROUPS_PER_FLASH
-        repeating = repeating_pixel_flashes(flash[keep], pixel[keep], n_flashes)
+        repeating, stats["noisy_spots"] = repeating_pixel_flashes(
+            flash[keep], pixel[keep], n_flashes, x[keep], y[keep], noisy_spots
+        )
         stats["flashes_repeating_pixel"] = int((repeating & flash_ok).sum())
         flash_ok &= ~repeating
 
@@ -424,16 +494,24 @@ def grid(parts, sat, screen=True, with_stats=False):
     glmtools does: flash ids are only unique within a file, and a flash that
     spans two files is two flashes in L2.
 
+    Noisy pixels found in any file of a window are screened in all of them
+    (see SPOT_MATCH), so with screening a window is prepared twice.
+
     `fed` and `toe` are 0 and `mfa` NaN where there was no lightning. With
     `with_stats` also returns the summed screening counts and, for the last
     part, the per-flash `gridded` mask.
     """
     if isinstance(parts, dict):
         parts = [parts]
+    spots = None
+    if screen and len(parts) > 1:
+        found = [prepare(lcfa, sat)[1]["noisy_spots"] for lcfa in parts]
+        spots = np.concatenate(found) if found else None
     grids = new_grids(sat)
     total = {}
     for lcfa in parts:
-        events, stats = prepare(lcfa, sat, screen=screen)
+        events, stats = prepare(lcfa, sat, screen=screen, noisy_spots=spots)
+        stats.pop("noisy_spots")
         for key, value in stats.items():
             total[key] = value if key == "gridded" else total.get(key, 0) + value
         if events is not None:

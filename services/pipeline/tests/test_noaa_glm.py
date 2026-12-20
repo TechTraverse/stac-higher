@@ -266,23 +266,77 @@ def test_events_whose_group_or_flash_is_missing_are_dropped():
     assert events["x"].size == 1 and stats["events_gridded"] == 1
 
 
-def test_a_pixel_repeating_single_pixel_flashes_is_screened_as_noise():
-    def repeats(n):
-        return [{"events": [NADIR]} for _ in range(n)]
+def repeats(n, at=NADIR):
+    """n flashes, each a single event at `at`: one-pixel flashes."""
+    return [{"events": [at]} for _ in range(n)]
 
-    _, below = g.prepare(lcfa(repeats(g.REPEAT_LIMIT - 1)), SAT)
+
+#: A flash over two pixels next to NADIR's (within ISOLATION_RADIUS of it,
+#: but not on it): real lightning nearby.
+STORM = {"events": [(LON_0 + 0.08, 0.0, 1e-15), (LON_0 + 0.16, 0.0, 1e-15)], "area": 128e6}
+
+
+def test_a_pixel_with_many_one_pixel_flashes_is_screened_even_inside_a_storm():
+    _, below = g.prepare(lcfa([*repeats(g.REPEAT_LIMIT - 1), STORM]), SAT)
     assert below["flashes_repeating_pixel"] == 0 and below["gridded"].all()
 
-    # at the limit they go; a flash there that spans two pixels is a storm, and stays
-    neighbour = (LON_0 + 0.08, 0.0, 1e-15)
-    storm = {"events": [NADIR, neighbour], "area": 2 * PIXEL_KM2 * 1e6}
-    events, stats = g.prepare(lcfa([*repeats(g.REPEAT_LIMIT), storm]), SAT)
+    events, stats = g.prepare(lcfa([*repeats(g.REPEAT_LIMIT), STORM]), SAT)
     assert stats["flashes_repeating_pixel"] == g.REPEAT_LIMIT
-    assert stats["gridded"].tolist() == [False] * g.REPEAT_LIMIT + [True]
+    assert stats["gridded"].tolist() == [False] * g.REPEAT_LIMIT + [True]  # the storm stays
     assert events["x"].size == 2
+    assert stats["noisy_spots"].shape == (1, 2)
 
     _, unscreened = g.prepare(lcfa(repeats(g.REPEAT_LIMIT)), SAT, screen=False)
     assert unscreened["gridded"].all()
+
+
+def test_an_isolated_pixel_is_screened_at_fewer_one_pixel_flashes():
+    _, few = g.prepare(lcfa(repeats(g.ISOLATED_LIMIT - 1)), SAT)
+    assert few["flashes_repeating_pixel"] == 0
+    _, alone = g.prepare(lcfa(repeats(g.ISOLATED_LIMIT)), SAT)
+    assert alone["flashes_repeating_pixel"] == g.ISOLATED_LIMIT
+    assert not alone["gridded"].any()
+    # the same count with lightning nearby is a storm making small flashes
+    _, stormy = g.prepare(lcfa([*repeats(g.ISOLATED_LIMIT), STORM]), SAT)
+    assert stormy["flashes_repeating_pixel"] == 0 and stormy["gridded"].all()
+
+
+def test_a_noisy_pixel_found_in_one_file_is_screened_in_the_rest_of_the_window():
+    caught = lcfa(repeats(g.ISOLATED_LIMIT))  # caught on its own
+    leftover = lcfa(repeats(1))  # too few to tell on its own
+    under_a_storm = lcfa([*repeats(1), STORM])  # not isolated: kept
+    *_, stats = g.grid([caught, leftover, under_a_storm], SAT, with_stats=True)
+    assert stats["flashes_repeating_pixel"] == g.ISOLATED_LIMIT + 1
+    assert stats["flashes_gridded"] == 2  # under_a_storm's two flashes
+    # a file on its own has nothing to learn from
+    _, _, _, alone = g.grid(leftover, SAT, with_stats=True)
+    assert alone["flashes_repeating_pixel"] == 0 and alone["flashes_gridded"] == 1
+    # without screening nothing is dropped
+    _, _, _, raw = g.grid([caught, leftover], SAT, screen=False, with_stats=True)
+    assert raw["flashes_gridded"] == g.ISOLATED_LIMIT + 1
+
+
+def test_events_of_one_pixel_either_side_of_a_box_edge_are_one_pixel():
+    edge = 15000 * g.PIXEL_ID_STEP - 0.31  # a box edge, about 0.11 rad east
+    x = np.array([edge - 3e-6, edge + 3e-6, edge + 150e-6, edge + 153e-6])
+    y = np.full(4, 0.01)
+    ids = g.pixel_ids(x, y)
+    assert ids[0] == ids[1]  # straddles the edge: one pixel
+    assert ids[2] == ids[3] and ids[2] != ids[0]  # 150 microradians on: the next pixel
+    # gridded, one flash seen by one pixel lights each cell once, not twice
+    events = {
+        "x": x[:2],
+        "y": y[:2],
+        "energy": np.ones(2),
+        "flash": np.zeros(2, "int64"),
+        "pixel": ids[:2],
+        "area": np.array([PIXEL_KM2]),
+    }
+    pix = g.pixels(events)
+    assert pix["flashes"].tolist() == [1.0]
+    grids = g.new_grids(SAT)
+    g.accumulate(grids, pix, SAT)
+    assert float(grids[0].max()) == pytest.approx(1.0)
 
 
 # --------------------------------------------------------------------------- reading

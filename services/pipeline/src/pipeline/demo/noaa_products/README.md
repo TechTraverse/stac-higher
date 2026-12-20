@@ -71,23 +71,39 @@ per file, 60 one-minute, 12 five-minute), and nothing here sets retention.
   match within one pixel: 297 of NOAA's 352 high-quality fire pixels found
   (84%); 550 of our 980 detections had a NOAA counterpart (56%), worst near
   sunset.
-- Lightning, offline, on one busy hour (17 December 2026 20–21 UTC, 180
-  files, 91 000 flashes; method and commands in `validation/README.md`),
-  cell by cell against an independent exact reimplementation of glmtools'
-  method: lit cells agree at CSI 0.999 and flash extent density at r = 0.9999
-  with 96 % of cells within 5 % (the fixed 4 × 4 stamp without parallax that
-  this replaced: CSI 0.65, r = 0.55, 18 %). Parallax was most of the error:
-  the median event moved 3.7 grid cells. **The run of glmtools itself is
-  still owed**, so this shows the arithmetic is right, not that our reading
-  of glmtools is.
-- A full-disk 5-minute window (15 files, 300 000 events) took 3.3 s and
-  1.3 GB at peak, almost all of it writing the COG; a 1-minute window 2.7 s.
+- Lightning, offline, on two busy hours (17 December 2026 20–21 UTC and
+  18 December 23–24 UTC, 180 files and about 93 000 flashes each; method and
+  commands in `validation/README.md`), cell by cell against an independent
+  exact reimplementation of glmtools' method: lit cells agree at CSI 0.999
+  and flash extent density at r = 0.9999, with 96 % of cells within 5 % (the
+  fixed 4 × 4 stamp without parallax that this replaced: CSI 0.65–0.71,
+  r = 0.55–0.77, 18 %). Parallax was most of the error: the median event
+  moved 3.7 grid cells. **The run of glmtools itself is still owed**, so this
+  shows the arithmetic is right, not that our reading of glmtools is.
+- Deliberately unlike glmtools, events are assigned to GLM pixels by joining
+  touching 28 µrad boxes (see "What is simplified"). Plain boxing split about
+  one pixel in ten and counted its flashes twice. That was behind the two
+  live 5-minute maxima of exactly 271 and 300 on 18 December at 23:25 and
+  23:30 UTC: a real storm on the Argentina–Paraguay border (−57.0, −26.1 and
+  −58.8, −26.0), seen by one pixel whose events straddled a box edge. 209 and
+  177 distinct flashes lit those cells; the values were whole numbers because
+  the cells lay wholly inside the pixel. A glmtools-style count there is
+  328.5; ours is now 209, and total flash extent density is about 6 % below
+  glmtools-style boxing on both hours.
+- A full-disk 5-minute window (15 files, 490 000 events) took 3.7 s and
+  1.35 GB at peak, almost all of it writing the COG; a 1-minute window 2.9 s.
   Measured on a laptop outside the container, against the revision's 600 s
   and 4096 MB.
-- Screening dropped 2 681 of the hour's 91 458 flashes, every one of them
-  from a single pixel near the eastern limb that reported 12–23 one-pixel
-  flashes in each 20-second file all hour; unscreened, that pixel was the
-  brightest cell on the disk. 941 of 1.2 million groups were dropped as out
+- The noisy-pixel screen was checked on four hours on three days, busy and
+  quiet, night and day (17 December 20 UTC; 18 December 04 and 23 UTC;
+  19 December 13 UTC). It dropped flashes from **one pixel only**, the same
+  one every hour: GOES-19 at −28.5, 21.35, over the Atlantic west of the
+  Sahara, with nothing else within 3 pixels. That was 2 750–2 850 flashes an
+  hour in three hours (3–8 % of the disk's flashes) and 1 070 in the quiet
+  hour. Unscreened it was the brightest cell on the disk. In the quiet hour
+  it fell to 1–3 a file, so the per-file product keeps 138 of its flashes
+  that hour. 5-minute windows keep none, and 1-minute windows keep up to 9 in
+  15 of 60 windows. Separately, 941 of 1.2 million groups were dropped as out
   of time order, and 796 flashes flagged as too big or too long were kept.
 
 ## What is simplified
@@ -113,13 +129,27 @@ per file, 60 one-minute, 12 five-minute), and nothing here sets retention.
     NOAA changes it, the grid shifts until the constant follows. The
     ellipsoid is one cloud-top height for all lightning: a storm lower or
     higher than it is still misplaced, by up to a cell or two.
+  - *Pixels.* Events are grouped into GLM pixels by boxing their look
+    angles at 28 µrad, as glmtools does, and then joining boxes that touch,
+    which glmtools does not. On the four hours checked, joined pixels stayed
+    at least 148 µrad apart (the smallest real pitch is about 152) and no
+    event lay more than 11 µrad from its pixel's centre. If navigation
+    jitter ever grew to a third of a pixel, two pixels could join.
   - *Screening.* Dropped: flashes and groups flagged as out of time order,
     flashes with an event outside the field of view, orphaned events, and
-    flashes from a pixel that reports 8 or more one-pixel flashes in one
-    20-second file. The last is a heuristic tuned on one hour, not an L2
-    flag. Kept, and counted in `glm:flashes_degraded`: flashes flagged as
-    over the event-count or duration threshold, which are real lightning cut
-    into pieces, so a very active core counts some flashes twice.
+    the one-pixel flashes of noisy pixels. A pixel is noisy with 8 or more
+    one-pixel flashes in a 20-second file, or 4 or more with no other
+    lightning within about 3 pixels. In a 1- or 5-minute window, a pixel
+    caught in any file also loses its isolated one-pixel flashes in the
+    other files. These are heuristics checked on four hours, not L2 flags.
+    In real storms a pixel had at most 6 one-pixel flashes in a file, and
+    those sat among other lightning; the most found alone was 3. A small,
+    isolated cell making 4 or more one-pixel flashes in 20 seconds would be
+    dropped. The per-file product cannot learn from neighbouring files, so
+    it keeps a noisy pixel's leftovers when that pixel is quiet. Kept, and
+    counted in `glm:flashes_degraded`: flashes flagged as over the
+    event-count or duration threshold, which are real lightning cut into
+    pieces, so a very active core counts some flashes twice.
   - *Not screened, because L2 cannot say.* Sun glint and solar intrusion,
     false events along the CCD's subarray boundaries, radiation hits and
     platform-disturbance streaks carry no flag in LCFA (the ground system's
