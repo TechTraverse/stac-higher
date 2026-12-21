@@ -212,13 +212,14 @@ class ProcrastinateQueue(QueueBackend):
         )
         return {str(r["status"]): int(r["n"]) for r in rows}
 
-    async def retry_stalled(self, job_name: str) -> int:
+    async def retry_stalled(self, job_name: str | None = None) -> int:
         await self._ensure_open()
         manager = self.app.job_manager
         # Heartbeat-based: 'doing' jobs whose worker row is gone (pruned —
         # also after STALLED_WORKER_SECONDS, see run_worker) or silent for
         # STALLED_WORKER_SECONDS. Returns the jobs requeued or closed failed;
-        # a skipped job (ConnectorException) does not count.
+        # a skipped job (ConnectorException) does not count. task_name=None
+        # means every task (#227).
         stalled = list(
             await manager.get_stalled_jobs(
                 task_name=job_name, seconds_since_heartbeat=STALLED_WORKER_SECONDS
@@ -243,7 +244,7 @@ class ProcrastinateQueue(QueueBackend):
                     "stalled job not recovered; skipped",
                     exc_info=True,
                     extra={
-                        "job_name": job_name,
+                        "job_name": job.task_name,
                         "job_id": job.id,
                         "lock": job.lock,
                         "attempts": job.attempts,
@@ -254,7 +255,7 @@ class ProcrastinateQueue(QueueBackend):
             logger.warning(
                 "stalled job recovered",
                 extra={
-                    "job_name": job_name,
+                    "job_name": job.task_name,
                     "job_id": job.id,
                     "lock": job.lock,
                     "attempts": job.attempts,

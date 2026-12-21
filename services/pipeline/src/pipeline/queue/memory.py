@@ -142,10 +142,10 @@ class InMemoryQueue(QueueBackend):
         self.jobs.append(job)
         return job
 
-    async def retry_stalled(self, job_name: str) -> int:
+    async def retry_stalled(self, job_name: str | None = None) -> int:
         recovered = 0
         for job in self.jobs:
-            if job.name != job_name or not job.stalled:
+            if not job.stalled or (job_name is not None and job.name != job_name):
                 continue
             job.stalled = False
             covered = job.queueing_lock is not None and any(

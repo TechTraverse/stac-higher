@@ -1518,6 +1518,12 @@ Rows of an active link are never pruned (I-36: the retention sweeps remove soft-
 - Mitigated by: migration 037; `pipeline.loadgen.index_probe` (the seeded `EXPLAIN` check); `tests/test_integration_record_tables.py` (each statement can still use its index).
 - Tracked in: `docs/superpowers/plans/2026-12-15-issue-226-record-table-indexes.md` ("Not changed, and why").
 
+### I-210 · A job whose worker blocks its event loop for more than 300 s is run twice 🟡
+The minute `pipeline.stalled_job_recovery` (#227) requeues every `doing` job whose worker has not heartbeated for 300 s, for every task. A worker that is alive but stuck in synchronous code (or in a thread: I-202) stops heartbeating, so its job is requeued while still running and runs twice at once. This generalizes I-144's cause from cube appends to every task. The job timeouts of #224 do not close it: a timeout cancels only at an `await`.
+- Mitigated by: the idempotent claims every job type already takes (ledger compare-and-set, queueing and run locks); the shared stall cap (`MAX_STALLED_ATTEMPTS`, 3) on Procrastinate's single `attempts` counter; `process_trigger` and `deliver` prefer a duplicate to a loss.
+- Related: I-144, I-202, #224.
+- Tracked in: `services/pipeline/src/pipeline/jobs/stalled_jobs.py`.
+
 ## Map page (V queue, 2026-09-07)
 
 ### I-115 · Layer opacity slider has no accessible name 🟡
@@ -1780,6 +1786,9 @@ hook (a `dead` extractor run) after that transaction commits. A worker
 killed in that window leaves a `succeeded` row nobody publishes, or a dead
 extractor's ingest rows `extracting` until the ingest stall sweep fails
 them. Pre-existing (the old blocking path had the same window), now stated.
+A crash *during* `process_finalize` is recovered since #227 (the minute
+stalled-job recovery requeues it); only the window before the enqueue remains
+(GitHub #327).
 Fix candidates: a `finalize_enqueued_at` column the run tick sweeps, or an
 outbox row written in the verdict transaction.
 - Tracked in: `services/pipeline/src/pipeline/process/reconcile.py` (`_after_commit`).
@@ -2484,13 +2493,14 @@ maintenance writes no ledger row. If a run deterministically kills its worker
 (for example, GC running out of memory on a very large repository):
 - the dead job keeps the lock until its heartbeat is `STALLED_WORKER_SECONDS`
   (300 s) old;
-- the next 5-minute `cube_kick` requeues it (`retry_stalled`), and a requeued
+- the minute stalled-job recovery (`stalled_jobs`, #227) or the next 5-minute
+  `cube_kick` requeues it (`retry_stalled`), and a requeued
   job keeps its place ahead of the waiting append;
 - after `MAX_STALLED_ATTEMPTS` (3) requeues, it is closed `failed`, and the
   appends run;
 - the next hour's tick starts a fresh job, and the cycle repeats.
 
-The cost: the sink's appends wait up to about 20–40 minutes each hour, and then
+The cost (the requeue now comes about 6 minutes after the kill, not up to 10): the sink's appends wait up to about 20–40 minutes each hour, and then
 catch up. No step is lost (the rows stay `pending`), and nothing is deleted
 twice. The sink's `last_maintained_at` stops advancing, and `last_maintenance`
 keeps the last run that finished, so a stuck sink shows up as stale

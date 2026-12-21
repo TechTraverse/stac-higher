@@ -173,3 +173,84 @@ async def test_a_handler_that_never_returns_is_cancelled_and_retried(queue):
         )
         (status,) = await cur.fetchone()
     assert status == "failed"
+
+
+async def test_stalled_job_recovery_requeues_every_task_type(queue):
+    """#227 against real Procrastinate: 'doing' jobs of ANY task on a dead
+    worker (row gone, or heartbeat older than the horizon) go back to
+    'todo'; one at the stall cap is closed 'failed'; a live worker's job is
+    left alone."""
+    import psycopg
+
+    from pipeline.config import Settings
+    from pipeline.jobs import stalled_jobs
+    from pipeline.queue.procrastinate_backend import (
+        MAX_STALLED_ATTEMPTS,
+        STALLED_WORKER_SECONDS,
+    )
+
+    await queue.setup()
+
+    async def handler(**kw):
+        pass
+
+    for name in ("jobs.trigger", "jobs.finalize", "jobs.capped", "jobs.live"):
+        queue.register_task(handler, name=name, timeout_seconds=None)
+    trigger = await queue.enqueue("jobs.trigger", {"items": [{"item_id": "a"}]})
+    finalize = await queue.enqueue("jobs.finalize", {"run_id": "r1"})
+    capped = await queue.enqueue("jobs.capped", {})
+    live = await queue.enqueue("jobs.live", {})
+    jobs = f'"{SCHEMA}".procrastinate_jobs'
+    workers = f'"{SCHEMA}".procrastinate_workers'
+    async with await psycopg.AsyncConnection.connect(
+        DATABASE_URL, autocommit=True, options=f"-c search_path={SCHEMA},public"
+    ) as conn:
+        cur = await conn.execute(
+            f"INSERT INTO {workers} (last_heartbeat)"
+            " VALUES (now() - make_interval(secs => %s)) RETURNING id",
+            (STALLED_WORKER_SECONDS + 1,),
+        )
+        dead_worker = (await cur.fetchone())[0]
+        cur = await conn.execute(f"INSERT INTO {workers} DEFAULT VALUES RETURNING id")
+        live_worker = (await cur.fetchone())[0]
+        # A SIGKILLed worker keeps its row with a stale heartbeat...
+        await conn.execute(
+            f"UPDATE {jobs} SET status = 'doing', worker_id = %s WHERE id = ANY(%s)",
+            (dead_worker, [int(trigger.job_id), int(capped.job_id)]),
+        )
+        # ...or the row is already pruned (worker_id NULL).
+        await conn.execute(
+            f"UPDATE {jobs} SET status = 'doing', worker_id = NULL WHERE id = %s",
+            (int(finalize.job_id),),
+        )
+        await conn.execute(
+            f"UPDATE {jobs} SET attempts = %s WHERE id = %s",
+            (MAX_STALLED_ATTEMPTS, int(capped.job_id)),
+        )
+        await conn.execute(
+            f"UPDATE {jobs} SET status = 'doing', worker_id = %s WHERE id = %s",
+            (live_worker, int(live.job_id)),
+        )
+
+    stalled_jobs.register(queue, Settings.from_env(env={}))
+    assert await stalled_jobs.recover_stalled_jobs(queue) == 3
+    await queue.aclose()
+
+    ids = {
+        int(trigger.job_id): "trigger",
+        int(finalize.job_id): "finalize",
+        int(capped.job_id): "capped",
+        int(live.job_id): "live",
+    }
+    async with await psycopg.AsyncConnection.connect(DATABASE_URL) as conn:
+        cur = await conn.execute(
+            f"SELECT id, status::text, attempts FROM {jobs} WHERE id = ANY(%s)", (list(ids),)
+        )
+        rows = {ids[r[0]]: (r[1], r[2]) for r in await cur.fetchall()}
+    assert rows == {
+        "trigger": ("todo", 1),
+        "finalize": ("todo", 1),
+        # finish_job on a 'doing' job bumps attempts once more
+        "capped": ("failed", MAX_STALLED_ATTEMPTS + 1),
+        "live": ("doing", 0),
+    }
