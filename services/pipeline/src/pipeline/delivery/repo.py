@@ -194,6 +194,41 @@ _TARGET_COLUMNS = "cc.id, cc.collection_id, cc.config"
 _CONNECTION_COLUMNS = "c.id, c.name, c.protocol, c.config, c.credentials, c.host_key, c.enabled"
 
 
+
+# ---------------------------------------------------------------------------
+# The retry sweep's two every-minute statements (#226). Module constants so
+# `pipeline.loadgen.index_probe` EXPLAINs the text the repo runs and
+# tests/test_integration_record_tables.py can check each still fits its index.
+# ---------------------------------------------------------------------------
+
+#: (limit). delivery_log_next_attempt_idx (migration 011).
+LIST_DUE_RETRIES_SQL = (
+    "SELECT id, association_id, item_id, attempts, item_created_at"
+    " FROM stac_higher.delivery_log"
+    " WHERE status = 'failed' AND next_attempt_at IS NOT NULL"
+    " AND next_attempt_at <= now()"
+    " ORDER BY next_attempt_at LIMIT %s"
+)
+
+#: (older_than_seconds, limit). delivery_log_stalled_idx (migration 037): its
+#: predicate is this status list and its column this ORDER BY, so the oldest
+#: stalled rows come straight off the index. Change them together.
+SWEEP_STALLED_DELIVERIES_SQL = (
+    "UPDATE stac_higher.delivery_log dl SET"
+    "   status = 'failed',"
+    "   error = 'stalled in ' || dl.status"
+    "     || '; recovered by the delivery stall sweep',"
+    "   next_attempt_at = now(), updated_at = now()"
+    " FROM ("
+    "   SELECT id, status AS prev, association_id"
+    "   FROM stac_higher.delivery_log"
+    "   WHERE status IN ('pending', 'delivering')"
+    "     AND updated_at < now() - make_interval(secs => %s)"
+    "   ORDER BY updated_at LIMIT %s FOR UPDATE) o"
+    " WHERE dl.id = o.id"
+    " RETURNING dl.association_id, o.prev"
+)
+
 @dataclass
 class PgDeliveryRepo(DeliveryRepo):
     database_url: str
@@ -490,14 +525,7 @@ class PgDeliveryRepo(DeliveryRepo):
 
     async def list_due_retries(self, limit: int) -> list[RetryRow]:  # pragma: no cover
         async with await self._connect() as conn:
-            cur = await conn.execute(
-                "SELECT id, association_id, item_id, attempts, item_created_at"
-                " FROM stac_higher.delivery_log"
-                " WHERE status = 'failed' AND next_attempt_at IS NOT NULL"
-                " AND next_attempt_at <= now()"
-                " ORDER BY next_attempt_at LIMIT %s",
-                (limit,),
-            )
+            cur = await conn.execute(LIST_DUE_RETRIES_SQL, (limit,))
             rows = await cur.fetchall()
         return [
             RetryRow(
@@ -586,20 +614,7 @@ class PgDeliveryRepo(DeliveryRepo):
             # upsert_pending keeps the count for pending/delivering rows, so
             # max_attempts dead-lettering still converges.
             cur = await conn.execute(
-                "UPDATE stac_higher.delivery_log dl SET"
-                "   status = 'failed',"
-                "   error = 'stalled in ' || dl.status"
-                "     || '; recovered by the delivery stall sweep',"
-                "   next_attempt_at = now(), updated_at = now()"
-                " FROM ("
-                "   SELECT id, status AS prev, association_id"
-                "   FROM stac_higher.delivery_log"
-                "   WHERE status IN ('pending', 'delivering')"
-                "     AND updated_at < now() - make_interval(secs => %s)"
-                "   ORDER BY updated_at LIMIT %s FOR UPDATE) o"
-                " WHERE dl.id = o.id"
-                " RETURNING dl.association_id, o.prev",
-                (older_than_seconds, limit),
+                SWEEP_STALLED_DELIVERIES_SQL, (older_than_seconds, limit)
             )
             swept = [(str(r[0]), r[1]) for r in await cur.fetchall()]
             for association_id in sorted({a for a, _ in swept}):

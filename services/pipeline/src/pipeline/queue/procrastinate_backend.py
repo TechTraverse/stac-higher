@@ -33,6 +33,7 @@ from pipeline.queue.interface import (
     QueueConnectionError,
     RetrySpec,
 )
+from pipeline.queue.slots import SLOTS, SlotTracker
 from pipeline.queue.timeouts import with_timeout
 
 logger = logging.getLogger(__name__)
@@ -82,12 +83,15 @@ class ProcrastinateQueue(QueueBackend):
         # M3-G: a ``procrastinate.jobs.DeleteJobCondition`` name — "never" |
         # "successful" | "always". Failed jobs are kept by default.
         delete_jobs: str = "successful",
+        # #329: where running jobs are recorded for the health check.
+        slots: SlotTracker = SLOTS,
     ) -> None:
         if not schema.isidentifier():
             raise ValueError(f"invalid schema name: {schema!r}")
         self.database_url = database_url
         self.schema = schema
         self.delete_jobs = delete_jobs
+        self.slots = slots
         self._opened = False
         #: #224: each registered job's timeout (None = exempt), for the
         #: start-up guard test and for #329's health thresholds.
@@ -122,9 +126,13 @@ class ProcrastinateQueue(QueueBackend):
             else False
         )
         # M2-H: run/duration/outcome metrics for every task, centrally. The
-        # timeout (#224) sits inside them, so a timeout is counted as one.
-        handler = instrument_handler(with_timeout(func, name, timeout_seconds), name)
+        # timeout (#224) sits inside them, so a timeout is counted as one;
+        # the slot (#329) is held around the timeout, for the whole attempt.
+        handler = instrument_handler(
+            self.slots.holding(with_timeout(func, name, timeout_seconds), queue), name
+        )
         self.timeouts[name] = timeout_seconds
+        self.slots.note_timeout(queue, timeout_seconds)
         self.app.task(handler, name=name, retry=strategy, queue=queue)
 
     def register_periodic(
@@ -132,8 +140,12 @@ class ProcrastinateQueue(QueueBackend):
     ) -> None:
         # queueing_lock: if a previous tick is still waiting, skip instead of
         # piling up (procrastinate's periodic deferrer handles the skip).
-        handler = instrument_handler(with_timeout(func, name, timeout_seconds), name)
+        # No queue named: Procrastinate runs it on QUEUE_DEFAULT (#329).
+        handler = instrument_handler(
+            self.slots.holding(with_timeout(func, name, timeout_seconds), QUEUE_DEFAULT), name
+        )
         self.timeouts[name] = timeout_seconds
+        self.slots.note_timeout(QUEUE_DEFAULT, timeout_seconds)
         task = self.app.task(handler, name=name, queueing_lock=name)
         self.app.periodic(cron=cron)(task)
 
@@ -336,6 +348,9 @@ class ProcrastinateQueue(QueueBackend):
                 f" bytes_concurrency={bytes_concurrency})"
             )
         await self._ensure_open()
+        # #329: the health check compares running jobs against these.
+        self.slots.configure(QUEUE_DEFAULT, capacity=concurrency - bytes_concurrency)
+        self.slots.configure(QUEUE_BYTES, capacity=bytes_concurrency)
         loop = asyncio.get_running_loop()
         stop_requested = asyncio.Event()
         previous_handlers = {

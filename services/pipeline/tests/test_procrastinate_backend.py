@@ -665,3 +665,95 @@ async def test_retry_stalled_without_a_name_asks_for_every_task(queue, monkeypat
         if r.getMessage() == "stalled job recovered"
     }
     assert names == {1: "pipeline.cube_append", 2: "pipeline.process_trigger"}
+
+
+# --- #329: slot tracking for the stuck-worker health check -------------------
+
+
+def test_registration_notes_each_timeout_under_its_queue():
+    from pipeline.queue.interface import QUEUE_BYTES, QUEUE_DEFAULT
+    from pipeline.queue.slots import SlotTracker
+
+    slots = SlotTracker()
+    queue = ProcrastinateQueue(DSN, schema="procrastinate_test", slots=slots)
+
+    async def handler(**kw):
+        pass
+
+    queue.register_task(handler, name="jobs.cheap", timeout_seconds=600)
+    queue.register_task(handler, name="jobs.run", timeout_seconds=3000)
+    queue.register_task(handler, name="jobs.exempt", timeout_seconds=None)
+    queue.register_task(handler, name="jobs.heavy", queue=QUEUE_BYTES, timeout_seconds=1500)
+    report = slots.saturated(0.0, grace_seconds=300)
+    assert report[QUEUE_DEFAULT].window == 3300
+    assert report[QUEUE_BYTES].window == 1800
+
+
+def test_periodics_run_on_the_default_queue_and_count_towards_its_window():
+    """Procrastinate puts a task with no queue on ``default``; the tracker
+    files a periodic's timeout and slot there, so the two must agree."""
+    from pipeline.queue.interface import QUEUE_BYTES, QUEUE_DEFAULT
+    from pipeline.queue.slots import SlotTracker
+
+    slots = SlotTracker()
+    queue = ProcrastinateQueue(DSN, schema="procrastinate_test", slots=slots)
+
+    async def tick(timestamp: int):
+        pass
+
+    queue.register_periodic(tick, name="jobs.tick", cron="* * * * *", timeout_seconds=600)
+    assert queue.app.tasks["jobs.tick"].queue == QUEUE_DEFAULT
+    report = slots.saturated(0.0, grace_seconds=300)
+    assert report[QUEUE_DEFAULT].window == 900
+    assert QUEUE_BYTES not in report
+
+
+async def test_a_running_handler_holds_a_slot_of_its_queue():
+    from pipeline.queue.interface import QUEUE_BYTES, QUEUE_DEFAULT
+    from pipeline.queue.slots import SlotTracker
+
+    slots = SlotTracker()
+    queue = ProcrastinateQueue(DSN, schema="procrastinate_test", slots=slots)
+    seen: dict[str, dict[str, int]] = {}
+
+    def in_flight() -> dict[str, int]:
+        return {q: s.in_flight for q, s in slots.saturated(0.0, grace_seconds=0).items()}
+
+    async def heavy():
+        seen["heavy"] = in_flight()
+
+    async def tick(timestamp: int):
+        seen["tick"] = in_flight()
+
+    queue.register_task(heavy, name="jobs.heavy", queue=QUEUE_BYTES, timeout_seconds=10)
+    queue.register_periodic(tick, name="jobs.tick", cron="* * * * *", timeout_seconds=10)
+    await queue.app.tasks["jobs.heavy"].func()
+    await queue.app.tasks["jobs.tick"].func(timestamp=1)
+    assert seen["heavy"] == {QUEUE_BYTES: 1, QUEUE_DEFAULT: 0}
+    assert seen["tick"] == {QUEUE_BYTES: 0, QUEUE_DEFAULT: 1}
+    assert in_flight() == {QUEUE_BYTES: 0, QUEUE_DEFAULT: 0}
+
+
+async def test_run_worker_tells_the_tracker_each_queues_slots(monkeypatch):
+    from pipeline.queue.slots import SlotTracker
+
+    slots = SlotTracker()
+    queue = ProcrastinateQueue(DSN, schema="procrastinate_test", slots=slots)
+
+    async def fake_run_worker_async(**kwargs):
+        pass
+
+    async def fake_open():
+        pass
+
+    monkeypatch.setattr(queue.app, "run_worker_async", fake_run_worker_async)
+    monkeypatch.setattr(queue, "_ensure_open", fake_open)
+    await queue.run_worker(concurrency=12, bytes_concurrency=4)
+    report = slots.saturated(0.0, grace_seconds=0)
+    assert {name: s.capacity for name, s in report.items()} == {"default": 8, "bytes": 4}
+
+
+def test_the_process_wide_tracker_is_the_default():
+    from pipeline.queue.slots import SLOTS
+
+    assert ProcrastinateQueue(DSN, schema="procrastinate_test").slots is SLOTS

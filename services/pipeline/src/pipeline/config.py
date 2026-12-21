@@ -29,6 +29,12 @@ Env contract (documented in README.md):
   run. Each must stay
   ``JOB_TIMEOUT_MARGIN_SECONDS`` below the stall window that re-drives the
   same work, or start-up fails (``check_job_timeouts``).
+- ``HEALTH_HEARTBEAT_STALE_SECONDS`` — how long without a heartbeat tick (one
+  a minute) before ``/health`` and ``/livez`` fail (#329, default 300, at
+  least 120). Also the start-up grace before the first tick.
+- ``HEALTH_SLOT_GRACE_SECONDS`` — added to a queue's longest job timeout to
+  give the window after which a queue with every slot busy is reported stuck
+  (#329, default 300, at least 60).
 - ``FLOW_STATS_FLUSH_SECONDS`` — how long ITEMIZE's per-item flow_stats deltas
   are summed in memory before one rollup write per association (default 2.0).
 - ``QUEUE_DELETE_JOBS`` — the workers' per-job deletion policy (M3-G): ``never`` |
@@ -73,6 +79,9 @@ S3 in cloud; distinct from per-connection endpoints):
   logs a WARNING (the staleness bound on partition statistics, spec §4.6).
 - ``PGSTAC_QUEUE_HISTORY_DAYS`` — ``pgstac.query_queue_history`` rows older
   than this are pruned by the same tick (pgstac never prunes it).
+- ``DISPATCH_GIVE_UP_SECONDS`` — how long the dispatcher keeps retrying a
+  catalog change that fails with an unexpected error before it stores it in
+  ``dispatch_dead_letters`` and moves on (#252; default 3600, at least 60).
 - ``CUBE_SNAPSHOT_RETENTION_SECONDS`` — ``pipeline.cube_maintain_sink`` expires
   cube snapshots older than this, then garbage-collects with the same cutoff
   (virtual cube spec §10; at least 300).
@@ -188,6 +197,13 @@ DEFAULT_GC_COLLECT_TICK_BUDGET_SECONDS = 240
 # GC_BACKLOG_ALERT_SECONDS.
 DEFAULT_GC_BACKLOG_ALERT_MARKS = 1000
 DEFAULT_GC_BACKLOG_ALERT_SECONDS = 3600
+# #252: how long the dispatcher keeps retrying a catalog change that fails
+# with an unexpected error before it gives up and stores it in
+# dispatch_dead_letters. Counted as time spent in retry cool-offs (15 s
+# doubling to 5 min), so the default hour is 16 retries. Below a minute a
+# brief failover would already store rows and raise the dispatch_dead alert.
+DEFAULT_DISPATCH_GIVE_UP_SECONDS = 3600
+MIN_DISPATCH_GIVE_UP_SECONDS = 60
 #: A due item-scoped asset_gc mark whose catalog item still exists is only
 #: superseded once it is this far overdue (seconds). Younger than that, the
 #: retention sweep may be between its mark and its delete (grace 0 makes the
@@ -405,6 +421,17 @@ DEFAULT_PROCESS_JOB_TIMEOUT_SECONDS = 3000
 #: How far below its stall window a timeout must sit: one sweep tick (the
 #: sweeps run every minute) plus clock skew between worker and database.
 JOB_TIMEOUT_MARGIN_SECONDS = 120
+
+# --- Stuck-worker health check (#329) ---
+#: No heartbeat tick (every minute) for this long fails /health and /livez:
+#: five missed ticks. The floor keeps one late tick from tripping it.
+DEFAULT_HEALTH_HEARTBEAT_STALE_SECONDS = 300
+MIN_HEALTH_HEARTBEAT_STALE_SECONDS = 120
+#: A queue's saturation window is its longest job timeout plus this, so the
+#: window can never sit below a timeout: a job cancelled at its timeout has
+#: this long to give its slot back before the queue is called stuck.
+DEFAULT_HEALTH_SLOT_GRACE_SECONDS = 300
+MIN_HEALTH_SLOT_GRACE_SECONDS = 60
 
 # --- Queue-table retention (M3-G, spec §3 / S-F) ---
 # Procrastinate keeps every finished job and its ~3 events forever unless told
@@ -690,6 +717,16 @@ def _parse_cube_retention(raw: str | None) -> int:
     return value
 
 
+def _parse_dispatch_give_up(raw: str | None) -> int:
+    value = int(raw) if raw not in (None, "") else DEFAULT_DISPATCH_GIVE_UP_SECONDS
+    if value < MIN_DISPATCH_GIVE_UP_SECONDS:
+        raise ValueError(
+            "DISPATCH_GIVE_UP_SECONDS must be >= "
+            f"{MIN_DISPATCH_GIVE_UP_SECONDS}, got {value}"
+        )
+    return value
+
+
 def _parse_cube_warn_bytes(raw: str | None) -> int:
     value = int(raw) if raw not in (None, "") else DEFAULT_CUBE_REPO_WARN_BYTES
     if value < 1:
@@ -745,6 +782,16 @@ def _parse_positive_int(name: str, raw: str | None, default: int) -> int:
         return default
     if not _SECONDS.fullmatch(value) or int(value) < 1:
         raise ValueError(f"{name} must be a whole number >= 1, got {raw!r}")
+    return int(value)
+
+
+def _parse_int_at_least(name: str, raw: str | None, default: int, floor: int) -> int:
+    """A whole number >= ``floor``; blank means the default."""
+    value = _optional(raw)
+    if value is None:
+        return default
+    if not _SECONDS.fullmatch(value) or int(value) < floor:
+        raise ValueError(f"{name} must be a whole number >= {floor}, got {raw!r}")
     return int(value)
 
 
@@ -815,6 +862,8 @@ class Settings:
     #: M3-F asset_gc_backlog alert threshold (per collection) and age.
     gc_backlog_alert_marks: int = DEFAULT_GC_BACKLOG_ALERT_MARKS
     gc_backlog_alert_seconds: int = DEFAULT_GC_BACKLOG_ALERT_SECONDS
+    #: #252: the dispatcher's retry budget for a failing catalog change.
+    dispatch_give_up_seconds: int = DEFAULT_DISPATCH_GIVE_UP_SECONDS
     #: pgstac query-queue drain (M3-A) — see the DEFAULT_PGSTAC_QUEUE_* constants.
     pgstac_queue_drainer: str = DEFAULT_PGSTAC_QUEUE_DRAINER
     pgstac_queue_stale_seconds: int = DEFAULT_PGSTAC_QUEUE_STALE_SECONDS
@@ -900,6 +949,9 @@ class Settings:
     job_timeout_seconds: int = DEFAULT_JOB_TIMEOUT_SECONDS
     transfer_job_timeout_seconds: int = DEFAULT_TRANSFER_JOB_TIMEOUT_SECONDS
     process_job_timeout_seconds: int = DEFAULT_PROCESS_JOB_TIMEOUT_SECONDS
+    #: Stuck-worker health check (#329).
+    health_heartbeat_stale_seconds: int = DEFAULT_HEALTH_HEARTBEAT_STALE_SECONDS
+    health_slot_grace_seconds: int = DEFAULT_HEALTH_SLOT_GRACE_SECONDS
     #: Queue-table retention (M3-G) — see the DEFAULT_QUEUE_* constants.
     queue_delete_jobs: str = DEFAULT_QUEUE_DELETE_JOBS
     queue_retention_hours: int = DEFAULT_QUEUE_RETENTION_HOURS
@@ -1001,6 +1053,9 @@ class Settings:
             ),
             gc_backlog_alert_seconds=int(
                 env.get("GC_BACKLOG_ALERT_SECONDS", str(DEFAULT_GC_BACKLOG_ALERT_SECONDS))
+            ),
+            dispatch_give_up_seconds=_parse_dispatch_give_up(
+                env.get("DISPATCH_GIVE_UP_SECONDS")
             ),
             pgstac_queue_drainer=_parse_pgstac_queue_drainer(env.get("PGSTAC_QUEUE_DRAINER")),
             pgstac_queue_stale_seconds=int(
@@ -1139,6 +1194,18 @@ class Settings:
                 "PROCESS_JOB_TIMEOUT_SECONDS",
                 env.get("PROCESS_JOB_TIMEOUT_SECONDS"),
                 DEFAULT_PROCESS_JOB_TIMEOUT_SECONDS,
+            ),
+            health_heartbeat_stale_seconds=_parse_int_at_least(
+                "HEALTH_HEARTBEAT_STALE_SECONDS",
+                env.get("HEALTH_HEARTBEAT_STALE_SECONDS"),
+                DEFAULT_HEALTH_HEARTBEAT_STALE_SECONDS,
+                MIN_HEALTH_HEARTBEAT_STALE_SECONDS,
+            ),
+            health_slot_grace_seconds=_parse_int_at_least(
+                "HEALTH_SLOT_GRACE_SECONDS",
+                env.get("HEALTH_SLOT_GRACE_SECONDS"),
+                DEFAULT_HEALTH_SLOT_GRACE_SECONDS,
+                MIN_HEALTH_SLOT_GRACE_SECONDS,
             ),
         )
         check_job_timeouts(settings)

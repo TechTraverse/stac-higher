@@ -695,6 +695,19 @@ def test_gc_collect_and_backlog_settings_defaults_and_env():
     assert (s.gc_backlog_alert_marks, s.gc_backlog_alert_seconds) == (5, 60)
 
 
+def test_dispatch_give_up_seconds_default_env_and_lower_bound():
+    """#252: the dispatcher's retry budget before a change is stored."""
+    import pytest
+
+    from pipeline.config import Settings
+
+    assert Settings.from_env({}).dispatch_give_up_seconds == 3600
+    assert Settings.from_env({"DISPATCH_GIVE_UP_SECONDS": "600"}).dispatch_give_up_seconds == 600
+    assert Settings.from_env({"DISPATCH_GIVE_UP_SECONDS": ""}).dispatch_give_up_seconds == 3600
+    with pytest.raises(ValueError, match="DISPATCH_GIVE_UP_SECONDS must be >= 60"):
+        Settings.from_env({"DISPATCH_GIVE_UP_SECONDS": "59"})
+
+
 # --- #224: job timeouts and the stall windows they must stay under ----------
 
 
@@ -780,3 +793,37 @@ def test_queue_delete_jobs_rejects_an_unknown_condition():
 
     with pytest.raises(ValueError, match="QUEUE_DELETE_JOBS"):
         Settings.from_env({"QUEUE_DELETE_JOBS": "sometimes"})
+
+
+# --- #329: health thresholds --------------------------------------------------
+
+
+def test_health_threshold_defaults():
+    settings = Settings.from_env(env={})
+    assert settings.health_heartbeat_stale_seconds == 300
+    assert settings.health_slot_grace_seconds == 300
+
+
+def test_health_thresholds_are_read_from_the_environment():
+    settings = Settings.from_env(
+        env={"HEALTH_HEARTBEAT_STALE_SECONDS": "120", "HEALTH_SLOT_GRACE_SECONDS": "60"}
+    )
+    assert settings.health_heartbeat_stale_seconds == 120  # the floor itself
+    assert settings.health_slot_grace_seconds == 60
+
+
+@pytest.mark.parametrize(
+    ("name", "bad", "floor"),
+    [
+        ("HEALTH_HEARTBEAT_STALE_SECONDS", "119", 120),
+        ("HEALTH_HEARTBEAT_STALE_SECONDS", "0", 120),
+        ("HEALTH_HEARTBEAT_STALE_SECONDS", "soon", 120),
+        ("HEALTH_SLOT_GRACE_SECONDS", "59", 60),
+        ("HEALTH_SLOT_GRACE_SECONDS", "-1", 60),
+    ],
+)
+def test_a_health_threshold_below_its_floor_fails_startup(name, bad, floor):
+    """One late heartbeat tick, or one slow cancellation, must not restart
+    the pod."""
+    with pytest.raises(ValueError, match=rf"{name} must be a whole number >= {floor}"):
+        Settings.from_env(env={name: bad})

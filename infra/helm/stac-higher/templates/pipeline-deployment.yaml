@@ -67,11 +67,18 @@ spec:
             initialDelaySeconds: 10
             periodSeconds: 10
             timeoutSeconds: 5
+          # /livez, never /health (#329): /health is 503 while the database is
+          # unreachable, and a restart does not fix that. /livez fails only
+          # when the workers are stuck (a queue with every slot busy past its
+          # window, or no heartbeat while the database is reachable).
           livenessProbe:
-            tcpSocket:
+            httpGet:
+              path: /livez
               port: http
             initialDelaySeconds: 30
             periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 3
           resources:
             {{- toYaml $p.resources | nindent 12 }}
           securityContext:

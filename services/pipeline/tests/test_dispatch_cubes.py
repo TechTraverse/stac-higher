@@ -10,6 +10,7 @@ from pipeline.config import Settings
 from pipeline.cubes.repo import REASON_NO_DATETIME
 from pipeline.delivery.matcher import DeliverAssociation
 from pipeline.dispatcher.loop import dispatch_once, dispatch_until_empty
+from pipeline.dispatcher.replay import ReplayDispatchRepo
 from pipeline.dispatcher.repo import ItemEvent
 from pipeline.jobs.cubes import JOB_CUBE_APPEND, cube_append_enqueuer, enqueue_cube_append
 from pipeline.jobs.cubes import register as register_cube_jobs
@@ -235,6 +236,7 @@ async def test_a_missing_cube_table_is_quiet_and_does_not_stall_deliveries(caplo
     assert recs[0].sqlstate == "42P01" and recs[0].affected_events == 3
     assert recs[0].exc_info is None
     assert child._value.get() == before
+    assert h.repo.dead_letters == {}  # nothing was lost, so nothing is stored
     # Not remembered across claims: the next claim looks again and heals.
     h.cubes.lookup_error = None
     h.add(_event(4, "d"), _item("d"))
@@ -265,6 +267,12 @@ async def test_an_undefined_column_skips_appends_with_one_error_and_a_true_count
     assert recs[0].sqlstate == "42703" and recs[0].affected_events == 3
     assert recs[0].exc_info is not None
     assert child._value.get() - before == 3
+    # #252: the skipped cube part of each event is stored for replay.
+    rows = h.repo.open_dead_letters()
+    assert [(d.event_id, d.reason, d.parts) for d in rows] == [
+        (n, "schema_error", ("cube_appends",)) for n in (1, 2, 3)
+    ]
+    assert rows[0].error == "UndefinedColumn (42703)"
 
 
 @pytest.mark.parametrize(
@@ -321,36 +329,27 @@ def _broken_cube_item(item_id):
     return item
 
 
-async def test_deterministic_cube_error_defers_then_dispatches_the_rest_on_final_handling(
+async def test_a_data_shape_error_in_the_cube_part_is_stored_at_once_and_the_rest_dispatch(
     caplog,
 ):
+    """#252 (D5): an odd item is bad data, not a temporary fault. No retries:
+    the delivery that computed goes out on the first handling, exactly once,
+    and the cube part is stored for replay."""
     h = Harness()
     h.deliver_to("d1")
     h.add(_event(1, "a"), _broken_cube_item("a"))
-    # Earlier attempts defer the WHOLE event: nothing enqueued.
-    await h.dispatch()
-    assert h.deliveries == [] and h.repo.processed == []
-    assert h.repo.released == [([1], 15)]
-    # Run the retries up to the cap (5 retries = 6 handlings).
-    from pipeline.dispatcher.loop import MAX_VISIBILITY_ATTEMPTS
-
-    for _ in range(MAX_VISIBILITY_ATTEMPTS - 1):
-        h.repo.make_due([1])
-        await h.dispatch()
-        assert h.deliveries == [] and h.repo.processed == []
-    h.repo.make_due([1])
     with caplog.at_level("ERROR"):
         await h.dispatch()
-    # Final handling: the delivery that was fully computed still goes out,
-    # exactly once; the failed cube part is dropped and named in the log.
     assert len(h.deliveries) == 1
     assert [i["item_id"] for i in h.deliveries[0][0]["items"]] == ["a"]
-    assert h.repo.processed == [1]
+    assert h.repo.processed == [1] and h.repo.released == []
     assert h.cubes.ledger == {}
     rec = next(r for r in caplog.records if r.levelname == "ERROR")
     assert rec.dropped_parts == ["cube appends"]
     assert rec.dispatched_parts == ["deliveries"]  # process runs not wired here
     assert rec.event_id == 1
+    (row,) = h.repo.open_dead_letters()
+    assert row.reason == "bad_data" and row.parts == ("cube_appends",)
 
 
 def _deliver_to_plain(h, association_id="d2"):
@@ -398,6 +397,11 @@ async def test_a_permanent_append_recording_error_does_not_stall_the_batch(caplo
     assert recs[0].sqlstate == "42501" and recs[0].affected_events == 2
     assert recs[0].exc_info is not None
     assert child._value.get() - before == 2
+    # #252: stored for the two events that fed the cube, not the third.
+    assert [(d.event_id, d.reason, d.parts) for d in h.repo.open_dead_letters()] == [
+        (1, "schema_error", ("cube_appends",)),
+        (2, "schema_error", ("cube_appends",)),
+    ]
 
 
 async def test_a_temporary_append_recording_error_defers_only_the_cube_events():
@@ -425,9 +429,10 @@ async def test_a_temporary_append_recording_error_defers_only_the_cube_events():
 
 
 async def test_a_persistent_append_recording_error_gives_up_at_the_cap(caplog):
-    """Same cap as every other unexpected error (#253): 5 retries, then the
-    final handling dispatches the rest, drops the cube part and says so."""
-    from pipeline.dispatcher.loop import MAX_VISIBILITY_ATTEMPTS
+    """Same budget as every other unexpected error (#253, #252): once it is
+    spent, the final handling dispatches the rest, stores the cube part for
+    replay and says so."""
+    from _dispatch_fake import GIVE_UP_ATTEMPTS
     from pipeline.metrics import DISPATCH_DROPPED_PARTS
 
     child = DISPATCH_DROPPED_PARTS.labels(part="cube_appends", reason="final_handling")
@@ -437,10 +442,11 @@ async def test_a_persistent_append_recording_error_gives_up_at_the_cap(caplog):
     h.deliver_to("d1")
     h.add(_event(1, "a"), _item("a"))
     await h.dispatch()
-    for _ in range(MAX_VISIBILITY_ATTEMPTS - 1):
+    for _ in range(GIVE_UP_ATTEMPTS - 1):
         h.repo.make_due([1])
         await h.dispatch()
         assert h.deliveries == [] and h.repo.processed == []
+    assert h.repo.dead_letters == {}
     h.repo.make_due([1])
     with caplog.at_level("ERROR"):
         await h.dispatch()
@@ -451,6 +457,23 @@ async def test_a_persistent_append_recording_error_gives_up_at_the_cap(caplog):
     assert rec.event_ids == [1] and rec.affected_events == 1
     assert rec.exc_info is not None
     assert child._value.get() - before == 1
+    (row,) = h.repo.open_dead_letters()
+    assert row.reason == "retry_cap" and row.parts == ("cube_appends",)
+    assert row.error == "RuntimeError"
+    # #252: the replay offers only the cube part; the delivery is not resent.
+    h.cubes.record_error_exc = None
+    h.repo.request_replay([1])
+    await dispatch_once(
+        ReplayDispatchRepo(h.repo),
+        h._deliver,
+        enqueue_finalize=h._finalize,
+        mark_delete_gc=_noop,
+        cube_repo=h.cubes,
+        enqueue_cube_appends=cube_append_enqueuer(h.queue),
+    )
+    assert len(h.deliveries) == 1
+    assert [r.item_id for r in h.cubes.rows("s1")] == ["a"]
+    assert h.repo.open_dead_letters() == []
 
 
 async def test_a_failed_sink_wake_after_the_ledger_write_retries_idempotently():

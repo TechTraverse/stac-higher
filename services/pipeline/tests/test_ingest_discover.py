@@ -411,3 +411,122 @@ async def test_the_cap_does_not_count_files_already_in_the_ledger():
 
     assert await repo.get_latest_ledger("assoc1", "b.tif") is not None
     assert result.deferred_by_cap == 0
+
+
+# --- #226: one ledger lookup per tick, not one per listed file -------------- #
+
+
+class _PerFileRepo(FakeIngestRepo):
+    """The pre-#226 read: every path looked up on its own. The reference the
+    batched lookup has to match."""
+
+    async def get_latest_ledger_many(self, association_id, source_paths):
+        found = {}
+        for path in source_paths:
+            row = await self.get_latest_ledger(association_id, path)
+            if row is not None:
+                found[path] = row
+        return found
+
+
+def _ledger_snapshot(repo: FakeIngestRepo) -> list[tuple]:
+    return sorted(
+        (r.source_path, r.version, r.status, r.fingerprint, r.size, r.source_mtime)
+        for r in repo.rows.values()
+    )
+
+
+async def test_discover_reads_the_ledger_once_per_tick():
+    repo = FakeIngestRepo()
+    cfg = parse_ingest_config(
+        {"source_path": "products/", "include": ["*.tif"], "settle": "two_polls"}
+    )
+    adapter = FakeAdapter(
+        entries=[_entry(f"products/f{i}.tif", etag=f"e{i}") for i in range(25)]
+        + [_entry("products/notes.txt", etag="n"), _entry("products/sub", is_dir=True)]
+    )
+    await discover_stage(repo, _assoc({}), cfg, adapter)
+    assert repo.get_latest_ledger_calls == 0
+    # one call, carrying exactly the files that passed the filters, in order
+    assert repo.get_latest_ledger_many_calls == [[f"f{i}.tif" for i in range(25)]]
+
+    await discover_stage(repo, _assoc({}), cfg, adapter)
+    assert repo.get_latest_ledger_calls == 0
+    assert len(repo.get_latest_ledger_many_calls) == 2
+
+
+async def test_discover_with_nothing_to_look_up_writes_nothing():
+    cfg = parse_ingest_config({"source_path": "products/", "include": ["*.tif"]})
+    for entries in ([], [_entry("products/notes.txt", etag="n")]):
+        repo = FakeIngestRepo()
+        result = await discover_stage(repo, _assoc({}), cfg, FakeAdapter(entries=entries))
+        assert repo.rows == {}
+        assert repo.get_latest_ledger_calls == 0
+        # an empty batch is not worth a query
+        assert repo.get_latest_ledger_many_calls == []
+        assert result.new_seen == 0
+
+
+async def test_batched_lookup_gives_the_same_ticks_as_per_file_lookups():
+    """Three ticks over a listing that changes: new files, an unchanged one
+    that settles, one that changes while seen, one re-ingested after it was
+    itemized (so its path has two versions), one capped out, one filtered."""
+    cfg = parse_ingest_config(
+        {
+            "source_path": "products/",
+            "include": ["*.tif"],
+            "settle": "two_polls",
+            "max_files_per_poll": 3,
+        }
+    )
+    ticks = [
+        [_entry("products/a.tif", etag="a1"), _entry("products/b.tif", etag="b1"),
+         _entry("products/c.tif", etag="c1"), _entry("products/d.tif", etag="d1"),
+         _entry("products/skip.txt", etag="s")],
+        [_entry("products/a.tif", etag="a1"), _entry("products/b.tif", etag="b2"),
+         _entry("products/c.tif", etag="c1"), _entry("products/d.tif", etag="d1")],
+        [_entry("products/a.tif", etag="a2"), _entry("products/b.tif", etag="b2"),
+         _entry("products/c.tif", etag="c1"), _entry("products/d.tif", etag="d1"),
+         _entry("products/a.tif", etag="a2")],  # a duplicate listing entry
+    ]
+    batched, per_file = FakeIngestRepo(), _PerFileRepo()
+    for index, entries in enumerate(ticks):
+        results = []
+        for repo in (batched, per_file):
+            if index == 2:
+                # a.tif was itemized between polls, so its change is a re-ingest
+                row = await repo.get_latest_ledger("assoc1", "a.tif")
+                await repo.set_ledger_fields(row.id, status="itemized")
+            results.append(
+                await discover_stage(repo, _assoc({}), cfg, FakeAdapter(entries=entries))
+            )
+        assert results[0] == results[1]
+        assert _ledger_snapshot(batched) == _ledger_snapshot(per_file)
+    # the scenario did exercise several versions of one path
+    assert max(r.version for r in batched.rows.values()) >= 2
+    assert per_file.get_latest_ledger_calls > 0
+
+
+async def test_fake_batched_lookup_matches_per_file_lookup():
+    repo = FakeIngestRepo()
+    for path, versions in (("a.tif", 3), ("b.tif", 1)):
+        for version in range(1, versions + 1):
+            await repo.insert_ledger_version(
+                "assoc1", path, version=version, status="itemized", size=1,
+                fingerprint=f"{path}-{version}",
+            )
+    # another link's row under the same path must not leak in
+    await repo.insert_ledger_version(
+        "other", "a.tif", version=9, status="seen", size=1, fingerprint="x"
+    )
+    assert await repo.get_latest_ledger_many("assoc1", []) == {}
+    paths = ["a.tif", "b.tif", "missing.tif", "a.tif"]
+    many = await repo.get_latest_ledger_many("assoc1", paths)
+    expected = {}
+    for path in paths:
+        row = await repo.get_latest_ledger("assoc1", path)
+        if row is not None:
+            expected[path] = row
+    assert many == expected
+    assert many["a.tif"].version == 3
+    assert "missing.tif" not in many

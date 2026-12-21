@@ -51,6 +51,30 @@ migration number), and the read path then coalesces the column with the
 current lookup.
 - Tracked in: `app/src/lib/processes/storage.ts` (`requesterColumn`); `docs/processes.md` "Test runs".
 
+### I-208 · Given-up catalog changes have no UI panel, no retention, and can be many 🟡
+A catalog change the dispatcher gives up on is stored in
+`stac_higher.dispatch_dead_letters` and raises `dispatch_dead` (#252). Three
+limits were accepted with it:
+- **No panel.** The alert shows in the alerts card, but listing, replaying
+  and dismissing the rows is API-only
+  (`/api/collections/[id]/dispatch-dead-letters`, `.../replay`, `.../dismiss`).
+- **Resolved rows are kept forever.** Nothing prunes the table. In normal
+  operation it holds a handful of rows.
+- **A schema mismatch can store one row per insert.** While the cube tables
+  are unusable with a "lossy" SQLSTATE (42703, 42704, 42501: pipeline newer
+  than the database), the dispatcher cannot tell which collections have a
+  cube sink, so every insert event's cube part is stored (`schema_error`), on
+  every collection. At 30 items/s that is about 100 000 rows an hour until
+  the migration is applied. Replaying them is cheap (`{ "all": true }`, 100
+  per claim; a collection without a sink resolves with no work), but it is one
+  request per collection.
+- An insert or update whose item never became visible (I-38) still drains
+  with only a log line, by design: there is no item to dispatch.
+- Follow-up if wanted: a panel on the collection page (the
+  `IngestFailuresPanel` shape), and a leg in the hourly history sweep that
+  deletes rows resolved longer ago than `HISTORY_RETENTION_DAYS`.
+- Tracked in: `services/pipeline/src/pipeline/dispatcher/loop.py` (`give_up`, the store step); `app/src/lib/dispatch/dead-letters.ts`; `docs/monitoring.md` "Given-up catalog changes".
+
 ---
 
 ## Test & infra gaps
@@ -1484,7 +1508,17 @@ Every job now has a timeout (#224): one attempt is cancelled past it and fails w
 - Mitigated by: the stall sweeps, which already re-drive these rows; the start-up check that keeps every timeout 120 s below its sweep; `pipeline_job_runs_total{outcome="timeout"}`.
 - Tracked in: `services/pipeline/src/pipeline/queue/timeouts.py`; `config.py` (`check_job_timeouts`, `DEFAULT_*JOB_TIMEOUT_SECONDS`).
 
-### I-208 · A job whose worker blocks its event loop for more than 300 s is run twice 🟡
+### I-209 · `ingest_files` and `delivery_log` keep every row of a live link; only the every-minute reads are bounded 🟡
+Rows of an active link are never pruned (I-36: the retention sweeps remove soft-deleted links' rows and itemless terminal deliveries only). At the M3 rate that is about 2.6 million rows a day per link in each table. Migration 037 (#226) makes the pipeline's every-minute statements independent of that history: the recovery and stall sweeps, GROUP's read of settled files, and the monitor's failure, dead-letter and breach checks each go through a partial index holding only the rows in flight, and discovery asks the ledger once per 1,000 listed files. What still grows with history:
+- **The tables and their full indexes.** No pruning, no time partitioning. `delivery_log` cannot be partitioned by time as it is (its `UNIQUE (association_id, item_id)` is the redelivery key, I-36); `ingest_files` could be.
+- **Reads of a whole link**: the delivery panel's "20 newest" (`listDeliveries`, every 15 s while open) sorts every row of the link; the delete-impact counts and the soft-delete marks scan them (bounded by `lib/db/bulk.ts`, #219); the hourly itemless-delivery sweep scans all terminal rows.
+- **Latest version of a file** is still found by probing the unique index for a higher version (once per in-flight row). A "current version" marker column would remove the probe; with the reads now starting from the in-flight rows the saving is small, so it is not built.
+- **Writes pay for the read fix.** Before 037 no index on `ingest_files` named `status`, so a status change could be a heap-only update; now each one writes an entry in every index of the table. The effect on throughput is to be measured with `pipeline.loadgen` (the 2026-09-21 figure predates 037). Two of that table's indexes are prefixes of its unique index, and `delivery_log_retry_idx` serves no query; dropping them would pay some of it back.
+- **Applying 037 to a large table** blocks writes to it while the indexes build: `backend.md`, "Migration 037 on a large database".
+- Mitigated by: migration 037; `pipeline.loadgen.index_probe` (the seeded `EXPLAIN` check); `tests/test_integration_record_tables.py` (each statement can still use its index).
+- Tracked in: `docs/superpowers/plans/2026-12-15-issue-226-record-table-indexes.md` ("Not changed, and why").
+
+### I-210 · A job whose worker blocks its event loop for more than 300 s is run twice 🟡
 The minute `pipeline.stalled_job_recovery` (#227) requeues every `doing` job whose worker has not heartbeated for 300 s, for every task. A worker that is alive but stuck in synchronous code (or in a thread: I-202) stops heartbeating, so its job is requeued while still running and runs twice at once. This generalizes I-144's cause from cube appends to every task. The job timeouts of #224 do not close it: a timeout cancels only at an `await`.
 - Mitigated by: the idempotent claims every job type already takes (ledger compare-and-set, queueing and run locks); the shared stall cap (`MAX_STALLED_ATTEMPTS`, 3) on Procrastinate's single `attempts` counter; `process_trigger` and `deliver` prefer a duplicate to a loss.
 - Related: I-144, I-202, #224.

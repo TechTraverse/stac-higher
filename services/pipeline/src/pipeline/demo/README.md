@@ -77,6 +77,13 @@ Flags exist for every endpoint (`--stac-url`, `--s3-endpoint`, `--database-url`,
 being created and the executor claiming it. Since G-3 that is single-digit
 milliseconds; before it, a run waited for the next minute tick.
 
+## NOAA product worked examples
+
+`pipeline.demo.noaa_products` builds four products from the lowest-level NODD
+files (ABI L1b fire, gridded GLM lightning, VIIRS fire points) with extractors
+and processes only. It has its own seeder and README:
+[`noaa_products/README.md`](noaa_products/README.md). It needs `goes-seed` run first.
+
 ## GOES loop (`goes-seed`)
 
 The same CLI also builds the **GOES worked example** (G-7, spec §9) — the same
