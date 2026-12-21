@@ -194,7 +194,7 @@ poll → DISCOVER → GROUP → FETCH → EXTRACT → ITEMIZE → post-ingest
   an entry with **no** mtime is skipped and counted (`undateable`) once a
   window is set. `path_template` (tokens `{Y}` `{m}` `{d}` `{j}` `{H}`,
   zero-padded, UTC; granularity = the finest token present) is appended to
-  `source_path` and expanded from the window into the prefixes worth listing,
+  `source_path` (which must then be `/` or end with `/`) and expanded from the window into the prefixes worth listing,
   so the LISTING is bounded and not just its result — `"ABI-L2-MCMIPC/"` +
   `"{Y}/{j}/{H}/"` + `{begin: "-6h"}` lists six hourly prefixes of ~12 keys
   instead of one prefix of ~250,000. `max_files_per_poll` caps how many NEW

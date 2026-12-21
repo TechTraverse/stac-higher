@@ -181,6 +181,19 @@ export const ingestConfigSchema = z
           message: "path_template must contain at least one date token, e.g. {Y}/{j}/{H}/",
         });
       }
+      // Same guard as parse_ingest_config (#344): the template is appended to
+      // source_path as a directory, so a partial name would list a prefix that
+      // is not the directory the template describes.
+      if (cfg.source_path !== "/" && !cfg.source_path.endsWith("/")) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["source_path"],
+          message:
+            `source_path "${cfg.source_path}" must be "/" or end with "/" when path_template ` +
+            `is set — the template is appended to it as a directory; write "${cfg.source_path}/" ` +
+            `(or "/" for the bucket root)`,
+        });
+      }
     }
   });
 
