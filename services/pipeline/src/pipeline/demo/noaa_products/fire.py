@@ -736,7 +736,7 @@ def main():
                     float(np.nansum(table["frp_mw"][~table["persistent_hotspot"]])), 1
                 ),
                 "fire:previous_scan": prev[0] if prev else None,
-                "fire:algorithm": "demo-contextual-0.2",
+                "fire:algorithm": "demo-contextual-0.3",
             },
             "assets": {
                 "mask": {

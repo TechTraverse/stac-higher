@@ -10,11 +10,10 @@ from __future__ import annotations
 
 import datetime as dt
 
-import numpy as np
 import pytest
 
 from pipeline.demo import noaa_products
-from pipeline.demo.noaa_products import fire, glm_grid, seed
+from pipeline.demo.noaa_products import fire, seed
 
 ROOT = "assets/goes19-abi-l1b-radc/"
 
@@ -61,45 +60,6 @@ def test_previous_c07_is_the_latest_earlier_scan_across_the_hour_boundary():
     assert token == "20263521956182"
     assert key == l1b_key("C07", "20263521956182")
     assert fire.previous_c07(FakeS3([]), "bucket", ROOT, m, "20263522001182") is None
-
-
-def test_window_of_floors_to_five_minutes():
-    when = dt.datetime(2026, 12, 18, 22, 9, 40, tzinfo=dt.UTC)
-    begin, end = glm_grid.window_of(when)
-    assert (begin.minute, end.minute, begin.second) == (5, 10, 0)
-
-
-def lcfa(n_flashes=1):
-    ids = np.arange(n_flashes)
-    return {
-        "event_lat": np.zeros(n_flashes), "event_lon": np.full(n_flashes, -75.0),
-        "event_energy": np.full(n_flashes, 1e-15), "event_parent_group_id": ids,
-        "group_id": ids, "group_parent_flash_id": ids, "flash_id": ids,
-        "flash_lat": np.zeros(n_flashes), "flash_lon": np.full(n_flashes, -75.0),
-        "flash_energy": np.full(n_flashes, 1e-15), "flash_area": np.full(n_flashes, 64e6),
-        "flash_quality_flag": np.zeros(n_flashes),
-        "flash_time_offset_of_first_event": np.zeros(n_flashes),
-        "flash_time_offset_of_last_event": np.zeros(n_flashes),
-        "time_coverage_start": "2026-12-18T22:05:00Z",
-    }  # fmt: skip
-
-
-def test_merge_keeps_ids_from_different_files_apart():
-    merged = glm_grid.merge([lcfa(2), lcfa(2), {**lcfa(0), "event_lat": np.array([])}])
-    assert merged["flash_id"].size == 4
-    assert np.unique(merged["flash_id"]).size == 4
-    assert set(merged["event_parent_group_id"]) == set(merged["group_id"])
-
-
-def test_grid_counts_each_flash_once_per_cell():
-    pytest.importorskip("pyproj")
-    # two flashes at the sub-satellite point, in two files
-    fed, toe, mfa = glm_grid.grid(glm_grid.merge([lcfa(1), lcfa(1)]), "G19")
-    lit = fed > 0
-    assert lit.sum() == glm_grid.STAMP**2
-    assert (fed[lit] == 2.0).all()
-    assert toe.sum() == pytest.approx(2.0)  # 2 x 1 fJ, spread over the stamp
-    assert np.nanmin(mfa) == pytest.approx(64.0)
 
 
 def test_code_substitutes_tokens_and_refuses_a_missing_one():

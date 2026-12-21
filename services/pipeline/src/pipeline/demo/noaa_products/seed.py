@@ -6,7 +6,7 @@ connection and the runtime images) and CREDENTIALS_MASTER_KEY in the
 environment (the NOAA-21 connection stores a sealed empty envelope).
 
 `stop` disables the three ingest associations; nothing is deleted. Left
-running, the examples store roughly 0.5 GB an hour (see README.md).
+running, the examples store roughly 0.6 GB an hour (see README.md).
 """
 
 from __future__ import annotations
@@ -38,8 +38,9 @@ GROUP, CREATED_BY = "earth-observation", "noaa-products-demo"
 
 L1B, FIRE = "goes19-abi-l1b-radc", "goes19-fire"
 LCFA, GLM_GRID, GLM_5MIN = "goes19-glm-lcfa", "goes19-glm-grid", "goes19-glm-5min"
+GLM_1MIN = "goes19-glm-1min"
 EFIRE, VIIRS_POINTS = "n21-viirs-efire", "n21-viirs-fire-points"
-COLLECTIONS = (L1B, FIRE, LCFA, GLM_GRID, GLM_5MIN, EFIRE, VIIRS_POINTS)
+COLLECTIONS = (L1B, FIRE, LCFA, GLM_GRID, GLM_1MIN, GLM_5MIN, EFIRE, VIIRS_POINTS)
 
 _ID = "57a70000-0000-4000-8000-0000000000{:02x}"
 #: name -> (process id, revision id)
@@ -54,6 +55,7 @@ IDS = {
             "viirs_extractor",
             "viirs_points",
             "glm_5min",
+            "glm_1min",
         )
     )
 }
@@ -131,6 +133,7 @@ COLLECTION_DOCUMENTS = (
     (FIRE, "Active-fire mask (COG) and fire pixels (GeoParquet) derived from ABI L1b.", CONUS),
     (LCFA, "GOES-19 GLM L2 LCFA flashes, copied from NODD.", GLM_DISK),
     (GLM_GRID, "Gridded GLM lightning (COG) and flashes (GeoParquet) per 20 s file.", GLM_DISK),
+    (GLM_1MIN, "1-minute gridded GLM lightning (COG), a fan-in of 3 LCFA files.", GLM_DISK),
     (GLM_5MIN, "5-minute gridded GLM lightning (COG), a fan-in of 15 LCFA files.", GLM_DISK),
     (EFIRE, "NOAA-21 VIIRS I-band active-fire EDR granules, catalogued in place.", WORLD),
     (VIIRS_POINTS, "VIIRS 375 m fire pixels as GeoParquet, one item per granule.", WORLD),
@@ -153,6 +156,10 @@ PROCESSES = (
      "Gridded lightning (FED/TOE/MFA) and flash points per GLM LCFA file.",
      runtime(4096, 600), ("glm_grid.py", {"output_collection": GLM_GRID, "mode": "file"}),
      (LCFA,), (GLM_GRID,)),
+    ("glm_1min", "noaa-glm-1min", "transform",
+     "1-minute gridded lightning; finds the window's 3 LCFA files by S3 key.",
+     runtime(4096, 600), ("glm_grid.py", {"output_collection": GLM_1MIN, "mode": "1min"}),
+     (LCFA,), (GLM_1MIN,)),
     ("glm_5min", "noaa-glm-5min", "transform",
      "5-minute gridded lightning; finds the window's 15 LCFA files by S3 key.",
      runtime(4096, 600), ("glm_grid.py", {"output_collection": GLM_5MIN, "mode": "5min"}),
