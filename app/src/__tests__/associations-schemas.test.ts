@@ -30,6 +30,29 @@ describe("ingestConfigSchema", () => {
     expect(ingestConfigSchema.safeParse({}).success).toBe(false);
   });
 
+  it("refuses a partial-name source_path with a path_template and says what to write (#344)", () => {
+    const r = ingestConfigSchema.safeParse({
+      source_path: "hrrr.",
+      path_template: "{Y}{m}{d}/conus/",
+      window: { begin: "-1d" },
+    });
+    expect(r.success).toBe(false);
+    const issue = !r.success && r.error.issues.find((i) => i.path[0] === "source_path");
+    expect(issue && issue.message).toContain('write "hrrr./"');
+  });
+
+  it("accepts the bucket root and a trailing-slash directory with a path_template", () => {
+    for (const source_path of ["/", "hrrr.2026/", "/out/"]) {
+      expect(
+        ingestConfigSchema.safeParse({
+          source_path,
+          path_template: "{Y}{m}{d}/conus/",
+          window: { begin: "-1d" },
+        }).success,
+      ).toBe(true);
+    }
+  });
+
   it("enforces the 60s poll-frequency floor", () => {
     expect(
       ingestConfigSchema.safeParse({ source_path: "/o", poll_frequency_seconds: 30 })

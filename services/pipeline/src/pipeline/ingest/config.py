@@ -117,9 +117,7 @@ def parse_ingest_config(raw: dict[str, Any]) -> IngestConfig:
     grouping_raw = raw.get("grouping") or {}
     grouping = Grouping(
         rule=_enum(grouping_raw.get("rule"), GROUPING_RULES, "none", "grouping.rule"),
-        timeout_seconds=int(
-            grouping_raw.get("timeout_seconds", DEFAULT_GROUPING_TIMEOUT_SECONDS)
-        ),
+        timeout_seconds=int(grouping_raw.get("timeout_seconds", DEFAULT_GROUPING_TIMEOUT_SECONDS)),
         on_timeout=_enum(
             grouping_raw.get("on_timeout"), ON_TIMEOUT, "ingest_partial", "grouping.on_timeout"
         ),
@@ -157,6 +155,12 @@ def parse_ingest_config(raw: dict[str, Any]) -> IngestConfig:
             validate_template(path_template)
         except WindowError as err:
             raise IngestConfigError(str(err)) from err
+        if source_path != "/" and not source_path.endswith("/"):
+            raise IngestConfigError(
+                f"source_path {source_path!r} must be '/' or end with '/' when path_template "
+                "is set: the template is appended to it as a directory, so write "
+                f"{source_path + '/'!r} (or '/' for the bucket root)"
+            )
 
     # Fail on a bad bound HERE, not on the first poll: a config that cannot
     # produce a window is a configuration error, and the association's writer
