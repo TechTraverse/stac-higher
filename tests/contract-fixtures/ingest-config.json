@@ -13,7 +13,8 @@
     "grouping": {
       "rule": "none",
       "timeout_seconds": 900,
-      "on_timeout": "ingest_partial"
+      "on_timeout": "ingest_partial",
+      "item_id": "stem"
     },
     "metadata": {
       "strategy": "raster_auto",
@@ -41,7 +42,8 @@
         "grouping": {
           "rule": "none",
           "timeout_seconds": 900,
-          "on_timeout": "ingest_partial"
+          "on_timeout": "ingest_partial",
+          "item_id": "stem"
         },
         "metadata": {
           "strategy": "raster_auto",
@@ -122,6 +124,29 @@
         "source_path": "/out",
         "grouping": {
           "rule": "bogus"
+        }
+      },
+      "app": "reject",
+      "pipeline": "reject"
+    },
+    {
+      "name": "grouping item_id path (ids keep the directory, for names that repeat across days)",
+      "config": {
+        "source_path": "/out",
+        "grouping": {
+          "rule": "shared_basename",
+          "item_id": "path"
+        }
+      },
+      "app": "accept",
+      "pipeline": "accept"
+    },
+    {
+      "name": "unknown grouping item_id",
+      "config": {
+        "source_path": "/out",
+        "grouping": {
+          "item_id": "bogus"
         }
       },
       "app": "reject",

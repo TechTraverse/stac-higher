@@ -26,6 +26,7 @@ from pipeline.ingest.window import WindowError, resolve_window, validate_templat
 DEFAULT_POLL_FREQUENCY_SECONDS = 300
 DEFAULT_GROUPING_TIMEOUT_SECONDS = 900
 GROUPING_RULES = ("none", "shared_basename")
+ITEM_ID_SOURCES = ("stem", "path")
 ON_TIMEOUT = ("ingest_partial", "discard")
 STORAGE_MODES = ("copy", "reference")
 
@@ -39,6 +40,10 @@ class Grouping:
     rule: str = "none"
     timeout_seconds: int = DEFAULT_GROUPING_TIMEOUT_SECONDS
     on_timeout: str = "ingest_partial"
+    #: Where GROUP takes the item id from: the primary file's ``stem`` (default)
+    #: or its ``path`` (directory + stem), for sources whose filenames repeat
+    #: across dated directories (HRRR). #323.
+    item_id: str = "stem"
 
 
 SETTLE_MODES = ("auto", "two_polls", "immediate")
@@ -123,6 +128,7 @@ def parse_ingest_config(raw: dict[str, Any]) -> IngestConfig:
         on_timeout=_enum(
             grouping_raw.get("on_timeout"), ON_TIMEOUT, "ingest_partial", "grouping.on_timeout"
         ),
+        item_id=_enum(grouping_raw.get("item_id"), ITEM_ID_SOURCES, "stem", "grouping.item_id"),
     )
 
     poll = int(raw.get("poll_frequency_seconds", DEFAULT_POLL_FREQUENCY_SECONDS))

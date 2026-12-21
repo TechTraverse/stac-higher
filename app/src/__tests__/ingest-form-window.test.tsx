@@ -191,5 +191,36 @@ describe("IngestFormDialog — date window (W-1)", () => {
       path_template: "{Y}/{j}/{H}/",
       max_files_per_poll: 4,
     });
+    // No `item_id` key stored: it loads and saves as "stem" (#323).
+    expect(args.input.config.grouping).toMatchObject({ item_id: "stem" });
+  });
+
+  it("round-trips grouping.item_id: path both ways (#323)", () => {
+    renderDialog(
+      ingestAssociation({
+        source_path: "hrrr/",
+        grouping: { rule: "shared_basename", item_id: "path" },
+      }),
+    );
+    expect(screen.getByRole("combobox", { name: "Item id from" })).toHaveTextContent(
+      "Path and file name",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    const [args] = updateMutate.mock.calls[0];
+    expect(args.input.config.grouping).toMatchObject({
+      rule: "shared_basename",
+      item_id: "path",
+    });
+  });
+
+  it("writes item_id: stem for a new source and lets the operator pick path (#323)", () => {
+    renderDialog();
+    pickConnection();
+    fireEvent.change(screen.getByLabelText("Source path"), { target: { value: "/out" } });
+    fireEvent.click(screen.getByRole("combobox", { name: "Item id from" }));
+    fireEvent.click(screen.getByRole("option", { name: "Path and file name" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add source" }));
+    const [input] = createMutate.mock.calls[0];
+    expect(input.config.grouping).toMatchObject({ item_id: "path" });
   });
 });
