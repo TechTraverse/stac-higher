@@ -764,12 +764,19 @@ silently receive an empty string where a credential was intended.
 - **A rejected item is simply not published.** Nothing is deleted and nothing
   is rolled back: your outputs were never in the catalog to begin with. (This
   differs from push ingest, whose items are already in the catalog when
-  finalize runs.)
+  finalize runs.) **The reason is on the run**: its error line on the process
+  page (the run's `error` in the API) reads
+  `1 of 3 output items were rejected: invalid_item: <item id>: <what was wrong>`,
+  one `reason: id: detail` entry per rejected item. It lists the first 5
+  rejected items, each entry cut to 360 characters (a cut entry ends in `…`),
+  then `(+N more)`. Your run's own log does not carry it — finalize runs after
+  your code has exited.
 - **A run that writes no `.json` at all is a success**, recorded as publishing
   nothing. A filter process that emits nothing for a batch is normal.
 - **If every output is rejected, the run is marked dead** even though your code
   exited 0 — otherwise the flow would report as healthy while publishing
-  nothing.
+  nothing. Its error line lists the reasons the same way
+  (`all 1 output items were rejected: invalid_item: …`).
 - **Relative hrefs must be plain filenames.** `../x.tif` and `a/b.tif` are
   not treated as your files — an item naming one is **rejected**, because
   publishing it verbatim would put a dangling href in the catalog.

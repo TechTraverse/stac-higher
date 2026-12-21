@@ -129,7 +129,7 @@ def l1b_extractor_code() -> str:
 
 
 COLLECTION_DOCUMENTS = (
-    (L1B, "GOES-19 ABI L1b CONUS radiances, bands C07/C14/C15, copied from NODD.", CONUS),
+    (L1B, "GOES-19 ABI L1b CONUS radiances, bands C06/C07/C14/C15, copied from NODD.", CONUS),
     (FIRE, "Active-fire mask (COG) and fire pixels (GeoParquet) derived from ABI L1b.", CONUS),
     (LCFA, "GOES-19 GLM L2 LCFA flashes, copied from NODD.", GLM_DISK),
     (GLM_GRID, "Gridded GLM lightning (COG) and flashes (GeoParquet) per 20 s file.", GLM_DISK),
@@ -216,8 +216,8 @@ def seed() -> int:
             # prefix to find a scan's other bands and the previous scan.
             (L1B, goes, ingest_config(
                 "ABI-L1b-RadC/", storage_mode="copy", extractor_id=IDS["l1b_extractor"][0],
-                window="-1h", max_files=9,
-                include=("**/*C07_G19*", "**/*C14_G19*", "**/*C15_G19*"))),
+                window="-1h", max_files=12,
+                include=("**/*C06_G19*", "**/*C07_G19*", "**/*C14_G19*", "**/*C15_G19*"))),
             # COPY mode for the same reason: the 5-minute fan-in.
             (LCFA, goes, ingest_config(
                 "GLM-L2-LCFA/", storage_mode="copy", extractor_id=IDS["glm_extractor"][0],

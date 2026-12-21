@@ -13,12 +13,16 @@ import pytest
 
 from _process_fake import FakeProcessRepo
 from pipeline.finalize.process_run import (
+    MAX_REJECTION_ENTRY_CHARS,
+    MAX_REJECTIONS_LISTED,
+    MAX_RUN_ERROR_CHARS,
     REASON_INVALID_ITEM,
     REASON_MISSING_ASSET,
     REASON_WRONG_COLLECTION,
     ProcessRunRecorder,
     ProcessRunResolver,
     build_process_request,
+    rejection_summary,
 )
 from pipeline.finalize.seam import (
     PRODUCER_PROCESS_RUN,
@@ -322,6 +326,141 @@ async def test_the_recorder_never_deletes_or_restores_anything():
     # dependency of it, which is the structural version of this guarantee.
     assert len(repo.finished) == 1
     assert not hasattr(recorder, "writer")
+
+
+# ---------------------------------------------------------------------------
+# #351: the run row says WHY an output was rejected
+# ---------------------------------------------------------------------------
+
+
+def rejection(item_id="i1", reason=REASON_INVALID_ITEM, detail=""):
+    return RejectedItem(
+        item_ref=ItemRef(REF_STAGED, "cloud-masks" if item_id else "", item_id),
+        reason=reason,
+        detail=detail,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_run_whose_only_item_fails_validation_records_the_message():
+    """The issue's case, through the real steps: a `geometry` with no `bbox`.
+    The run is `dead` and its error carries the item, the reason code and the
+    validator's own sentence — on one line, because the run row renders it as
+    one paragraph."""
+    from _finalize_fake import FakeObjectStore, FakeWriter, valid_item
+    from pipeline.finalize.seam import ProducerHooks
+    from pipeline.finalize.steps import run_finalize
+
+    class StubPreflight:
+        async def collection_archived(self, collection_id: str) -> bool:
+            return False
+
+        async def has_open_gc_mark(self, prefix: str) -> bool:
+            return False
+
+    document = valid_item(item_id="i1", collection="cloud-masks")
+    document["geometry"] = {"type": "Point", "coordinates": [0, 0]}
+    store = FakeObjectStore(objects={f"{PREFIX}i1.json": json.dumps(document).encode()})
+    writer = FakeWriter()
+    repo = FakeProcessRepo()
+
+    await run_finalize(
+        build_process_request(RUN, OUT),
+        hooks={
+            PRODUCER_PROCESS_RUN: ProducerHooks(
+                resolver=ProcessRunResolver(store=store),
+                recorder=ProcessRunRecorder(repo=repo),
+            )
+        },
+        preflight=StubPreflight(),
+        store=store,
+        writer=writer,
+        asset_href_base="/api/assets",
+    )
+
+    assert writer.upserted == []
+    finished = repo.finished[0]
+    assert finished["status"] == "dead"
+    error = finished["error"]
+    assert error.startswith("all 1 output items were rejected: invalid_item: i1: ")
+    assert "bbox is required if geometry is not null" in error
+    assert "\n" not in error
+
+
+@pytest.mark.asyncio
+async def test_a_partial_rejection_names_the_item_it_lost():
+    repo = FakeProcessRepo()
+    await ProcessRunRecorder(repo=repo).record(
+        build_process_request(RUN, OUT),
+        outcome(
+            upserted=(UpsertedItem("cloud-masks", "i1"),),
+            rejected=(
+                rejection(
+                    "i2",
+                    REASON_MISSING_ASSET,
+                    "item references files the run did not write: data -> mask.tif",
+                ),
+            ),
+        ),
+    )
+    finished = repo.finished[0]
+    assert finished["status"] == "succeeded"
+    assert finished["error"] == (
+        "1 of 2 output items were rejected: missing_asset: i2: "
+        "item references files the run did not write: data -> mask.tif"
+    )
+
+
+def test_an_entry_leaves_out_the_part_it_does_not_have():
+    """An unreadable document has no id (its detail names the key); a
+    rejection may carry no detail."""
+    assert rejection_summary(
+        [
+            rejection("", detail="staging/runs/r/x.json is not a JSON object"),
+            rejection("i2", REASON_WRONG_COLLECTION),
+        ]
+    ) == (
+        "invalid_item: staging/runs/r/x.json is not a JSON object; "
+        "wrong_collection: i2"
+    )
+
+
+@pytest.mark.asyncio
+async def test_the_recorded_error_is_bounded_however_many_items_were_rejected():
+    """Details and ids are user-authored and a run can write any number of
+    documents: the row keeps the first few, cut, and counts the rest."""
+    repo = FakeProcessRepo()
+    await ProcessRunRecorder(repo=repo).record(
+        build_process_request(RUN, OUT),
+        outcome(rejected=tuple(rejection(f"item-{n}", detail="x" * 10_000) for n in range(500))),
+    )
+    error = repo.finished[0]["error"]
+    assert len(error) <= MAX_RUN_ERROR_CHARS
+    head, _, listed = error.partition(": ")
+    assert head == "all 500 output items were rejected"
+    *entries, more = listed.split("; ")
+    assert more == f"(+{500 - MAX_REJECTIONS_LISTED} more)"
+    assert [e.split(": ")[1] for e in entries] == [
+        f"item-{n}" for n in range(MAX_REJECTIONS_LISTED)
+    ]
+    assert all(len(e) == MAX_REJECTION_ENTRY_CHARS and e.endswith("…") for e in entries)
+
+
+@pytest.mark.asyncio
+async def test_rejection_details_stay_out_of_the_log(caplog):
+    """Details carry user strings: the run row has them, the structured log
+    keeps to the closed set of reason codes."""
+    repo = FakeProcessRepo()
+    with caplog.at_level("INFO", logger="pipeline.finalize.process_run"):
+        await ProcessRunRecorder(repo=repo).record(
+            build_process_request(RUN, OUT),
+            outcome(rejected=(rejection("secret-id", detail="user-authored detail"),)),
+        )
+    record = next(r for r in caplog.records if r.message == "process run outputs recorded")
+    assert record.reasons == [REASON_INVALID_ITEM]
+    logged = json.dumps({k: str(v) for k, v in record.__dict__.items()})
+    assert "user-authored detail" not in logged
+    assert "user-authored detail" in repo.finished[0]["error"]
 
 
 # ---------------------------------------------------------------------------

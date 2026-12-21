@@ -1,15 +1,15 @@
 """The NOAA product worked examples (pipeline.demo.noaa_products, GitHub #352).
 
-Covers the pure parts: the detection maths, and — the reason the examples
+Covers the pure parts: the gridding maths, and — the reason the examples
 exist — how a run finds sibling bands, the previous scan and a window's files
-by listing its source collection's prefix.
+by listing its source collection's prefix. The fire detection rules are in
+test_noaa_fire.py.
 """
 
 from __future__ import annotations
 
 import datetime as dt
 
-import numpy as np
 import pytest
 
 from pipeline.demo import noaa_products
@@ -60,43 +60,6 @@ def test_previous_c07_is_the_latest_earlier_scan_across_the_hour_boundary():
     assert token == "20263521956182"
     assert key == l1b_key("C07", "20263521956182")
     assert fire.previous_c07(FakeS3([]), "bucket", ROOT, m, "20263522001182") is None
-
-
-def scene(shape=(60, 60), seed_=0):
-    rng = np.random.default_rng(seed_)
-    bt14 = (288.0 + rng.normal(0, 0.5, shape)).astype("float32")
-    bt7 = (bt14 + 2.0 + rng.normal(0, 0.5, shape)).astype("float32")
-    return bt7, bt14, (bt14 - 1.0).astype("float32"), np.full(shape, 60.0, "float32")
-
-
-def test_detect_finds_a_hot_pixel_and_nothing_else():
-    bt7, bt14, bt15, sza = scene()
-    bt7[30, 30] = 325.0
-    mask, table = fire.detect(bt7, bt14, bt15, sza)
-    assert list(zip(table["row"], table["col"], strict=True)) == [(30, 30)]
-    assert mask[30, 30] in (fire.FIRE_NOMINAL, fire.FIRE_HIGH)
-    assert table["bg_bt_3p9_k"][0] == pytest.approx(290.0, abs=0.5)
-    assert (mask == fire.NO_FIRE).sum() == mask.size - 1
-
-
-def test_detect_masks_cloud_fill_and_cloud_edges():
-    bt7, bt14, bt15, sza = scene()
-    bt14[:10, :] = 240.0  # cold cloud deck
-    bt7[:10, :] = 245.0
-    bt7[11, 30] = 325.0  # a "fire" touching the cloud edge is not trusted
-    bt7[50, 50] = np.nan
-    mask, table = fire.detect(bt7, bt14, bt15, sza)
-    assert (mask[:10, :] == fire.CLOUD).all()
-    assert mask[50, 50] == fire.NODATA
-    assert table["row"].size == 0
-
-
-def test_detect_reports_the_change_since_the_previous_scan():
-    bt7, bt14, bt15, sza = scene()
-    previous = bt7.copy()
-    bt7[30, 30] = 325.0
-    _, table = fire.detect(bt7, bt14, bt15, sza, previous)
-    assert table["bt_3p9_change_k"][0] == pytest.approx(325.0 - previous[30, 30])
 
 
 def test_code_substitutes_tokens_and_refuses_a_missing_one():
