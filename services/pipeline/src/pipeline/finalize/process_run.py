@@ -81,6 +81,16 @@ PROCESS_REJECTION_REASONS = (
     REASON_NO_OUTPUTS,
 )
 
+#: #351 — the bound on what a run's `error` says about its rejected outputs.
+#: Ids and details are user-authored and a run may write any number of
+#: documents, so the row lists the first few rejections, each cut to a fixed
+#: length, and counts the rest. Five entries of 360 characters plus the count
+#: sentence and the `(+N more)` tail stay under the overall cap, which is
+#: applied last as a guard.
+MAX_REJECTIONS_LISTED = 5
+MAX_REJECTION_ENTRY_CHARS = 360
+MAX_RUN_ERROR_CHARS = 2000
+
 #: Item documents are discovered by this suffix.
 ITEM_DOCUMENT_SUFFIX = ".json"
 
@@ -126,6 +136,28 @@ def build_process_request(
         items=(),
         provenance={"run_id": run_id, "input_items": tuple(input_items)},
     )
+
+
+def rejection_summary(rejected: Sequence[RejectedItem]) -> str:
+    """The rejected outputs as one line for the run row's `error` (#351):
+    ``reason: item_id: detail`` per item, joined with ``"; "``.
+
+    An empty part is left out — an unreadable document has no id, and its
+    detail names the key instead. Whitespace is collapsed because a validation
+    detail spans lines and the run row renders `error` as one paragraph.
+    Bounded by the ``MAX_*`` constants above: a longer entry ends in ``…`` and
+    rejections past the listed few become ``(+N more)``.
+    """
+    entries: list[str] = []
+    for r in rejected[:MAX_REJECTIONS_LISTED]:
+        parts = (r.reason, r.item_ref.item_id, r.detail)
+        entry = ": ".join(text for part in parts if (text := " ".join(part.split())))
+        if len(entry) > MAX_REJECTION_ENTRY_CHARS:
+            entry = entry[: MAX_REJECTION_ENTRY_CHARS - 1] + "…"
+        entries.append(entry)
+    if len(rejected) > MAX_REJECTIONS_LISTED:
+        entries.append(f"(+{len(rejected) - MAX_REJECTIONS_LISTED} more)")
+    return "; ".join(entries)
 
 
 def _is_relative(href: object) -> bool:
@@ -398,7 +430,9 @@ class ProcessRunRecorder(OutcomeRecorder):
     never in the catalog, so the only thing to record is that it was not
     published. The run's own status was already decided by its exit code —
     this adds WHAT it produced, and downgrades a run whose every output was
-    rejected so "succeeded" cannot mean "published nothing usable".
+    rejected so "succeeded" cannot mean "published nothing usable". WHY an
+    output was rejected goes into the row's `error` (#351,
+    :func:`rejection_summary`): that text is the only place it is kept.
     """
 
     repo: ProcessRepo
@@ -431,6 +465,9 @@ class ProcessRunRecorder(OutcomeRecorder):
         elif rejected:
             total = len(rejected) + len(upserted)
             error = f"{len(rejected)} of {total} output items were rejected"
+        if error:
+            error = f"{error}: {rejection_summary(outcome.result.rejected)}"
+            error = error[:MAX_RUN_ERROR_CHARS]
 
         PROCESS_OUTPUT_ITEMS.inc(len(upserted))
         await self.repo.finish_run(
@@ -447,8 +484,9 @@ class ProcessRunRecorder(OutcomeRecorder):
                 "run_id": run_id,
                 "upserted": len(upserted),
                 "rejected": len(rejected),
-                # Reasons are OUR closed set, safe to log; details carry user
-                # strings and stay in the ledger.
+                # Reasons are OUR closed set, safe to log. Ids and details
+                # are user strings: they are on the run row's `error` (bounded,
+                # above) and deliberately not here.
                 "reasons": sorted({r["reason"] for r in rejected}),
             },
         )
