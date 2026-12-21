@@ -86,9 +86,7 @@ async def test_new_file_recorded_as_seen():
 async def test_discover_persists_the_listed_mtime():
     repo = FakeIngestRepo()
     cfg = parse_ingest_config({"source_path": "products/", "settle": "two_polls"})
-    adapter = FakeAdapter(
-        entries=[_entry("products/a.tif", etag="v1", mtime=1_700_000_000.0)]
-    )
+    adapter = FakeAdapter(entries=[_entry("products/a.tif", etag="v1", mtime=1_700_000_000.0)])
     await discover_stage(repo, _assoc({}), cfg, adapter)
     row = await repo.get_latest_ledger("assoc1", "a.tif")
     assert row.source_mtime == dt.datetime.fromtimestamp(1_700_000_000.0, tz=dt.UTC)
@@ -480,14 +478,26 @@ async def test_batched_lookup_gives_the_same_ticks_as_per_file_lookups():
         }
     )
     ticks = [
-        [_entry("products/a.tif", etag="a1"), _entry("products/b.tif", etag="b1"),
-         _entry("products/c.tif", etag="c1"), _entry("products/d.tif", etag="d1"),
-         _entry("products/skip.txt", etag="s")],
-        [_entry("products/a.tif", etag="a1"), _entry("products/b.tif", etag="b2"),
-         _entry("products/c.tif", etag="c1"), _entry("products/d.tif", etag="d1")],
-        [_entry("products/a.tif", etag="a2"), _entry("products/b.tif", etag="b2"),
-         _entry("products/c.tif", etag="c1"), _entry("products/d.tif", etag="d1"),
-         _entry("products/a.tif", etag="a2")],  # a duplicate listing entry
+        [
+            _entry("products/a.tif", etag="a1"),
+            _entry("products/b.tif", etag="b1"),
+            _entry("products/c.tif", etag="c1"),
+            _entry("products/d.tif", etag="d1"),
+            _entry("products/skip.txt", etag="s"),
+        ],
+        [
+            _entry("products/a.tif", etag="a1"),
+            _entry("products/b.tif", etag="b2"),
+            _entry("products/c.tif", etag="c1"),
+            _entry("products/d.tif", etag="d1"),
+        ],
+        [
+            _entry("products/a.tif", etag="a2"),
+            _entry("products/b.tif", etag="b2"),
+            _entry("products/c.tif", etag="c1"),
+            _entry("products/d.tif", etag="d1"),
+            _entry("products/a.tif", etag="a2"),
+        ],  # a duplicate listing entry
     ]
     batched, per_file = FakeIngestRepo(), _PerFileRepo()
     for index, entries in enumerate(ticks):
@@ -512,7 +522,11 @@ async def test_fake_batched_lookup_matches_per_file_lookup():
     for path, versions in (("a.tif", 3), ("b.tif", 1)):
         for version in range(1, versions + 1):
             await repo.insert_ledger_version(
-                "assoc1", path, version=version, status="itemized", size=1,
+                "assoc1",
+                path,
+                version=version,
+                status="itemized",
+                size=1,
                 fingerprint=f"{path}-{version}",
             )
     # another link's row under the same path must not leak in
@@ -530,3 +544,104 @@ async def test_fake_batched_lookup_matches_per_file_lookup():
     assert many == expected
     assert many["a.tif"].version == 3
     assert "missing.tif" not in many
+
+
+# --- #344: a bucket-root source path ---------------------------------------- #
+
+_ROOT_TEMPLATE = {
+    "source_path": "/",
+    "path_template": "hrrr.{Y}{m}{d}/conus/",
+    "window": {"begin": "-1d"},
+}
+
+
+async def test_a_root_source_with_a_template_lists_one_prefix_per_day():
+    repo = FakeIngestRepo()
+    cfg = parse_ingest_config(_ROOT_TEMPLATE)
+    adapter = FakeAdapter(entries=[])
+
+    await discover_stage(repo, _assoc({}), cfg, adapter, now=NOW)
+
+    # DISCOVER keeps the root as "/" (it is a real path on SFTP/FTP); every
+    # prefix is the root followed by the template, and the S3 adapter drops
+    # the leading slash (test_s3_adapter_keys).
+    assert adapter.list_calls and all(p.startswith("/hrrr.") for p in adapter.list_calls)
+    assert all(p.endswith("/conus/") for p in adapter.list_calls)
+
+
+async def test_a_root_source_without_a_template_lists_the_root_once():
+    repo = FakeIngestRepo()
+    cfg = parse_ingest_config({"source_path": "/"})
+    adapter = FakeAdapter(entries=[])
+
+    await discover_stage(repo, _assoc({}), cfg, adapter, now=NOW)
+
+    assert adapter.list_calls == ["/"]
+
+
+def test_a_root_association_keeps_the_full_key_as_the_relative_path():
+    key = "hrrr.20261214/conus/hrrr.t12z.wrfsfcf00.grib2"
+    assert relative_source_path(key, "/") == key
+    assert relative_source_path("/" + key, "/") == key
+    # SFTP/FTP: "/" stays a real root-relative path.
+    assert source_fetch_path("/", key) == "/" + key
+
+
+def test_the_reference_href_of_a_root_association_has_no_double_slash():
+    from pipeline.connections.adapters.s3 import S3Adapter
+
+    adapter = S3Adapter(
+        {"bucket": "noaa-hrrr-bdp-pds", "region": "us-east-1", "anonymous": True}, {}
+    )
+    key = "hrrr.20261214/conus/hrrr.t12z.wrfsfcf00.grib2"
+
+    href = adapter.public_object_url(source_fetch_path("/", key))
+
+    assert href == f"https://noaa-hrrr-bdp-pds.s3.us-east-1.amazonaws.com/{key}"
+
+
+def test_the_manifest_source_of_a_root_association_is_rooted_once():
+    from pipeline.process.inputs import source_location
+
+    key = "hrrr.20261214/conus/hrrr.t12z.wrfsfcf00.grib2"
+    assert source_location(None, "/", key) == "/" + key
+
+
+async def test_a_templated_listing_that_matches_nothing_warns_once(caplog):
+    repo = FakeIngestRepo()
+    cfg = parse_ingest_config(_ROOT_TEMPLATE)
+    adapter = FakeAdapter(entries=[])
+
+    with caplog.at_level("WARNING", logger="pipeline.ingest.discover"):
+        await discover_stage(repo, _assoc({}), cfg, adapter, now=NOW)
+
+    warnings = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == 1
+    record = warnings[0]
+    assert record.association_id == "assoc1"
+    assert record.prefixes_listed == len(adapter.list_calls)
+    assert record.first_prefix == adapter.list_calls[0]
+    assert "no entries" in record.getMessage()
+
+
+async def test_entries_filtered_by_the_window_do_not_warn(caplog):
+    repo = FakeIngestRepo()
+    cfg = parse_ingest_config(_ROOT_TEMPLATE)
+    old = _entry("hrrr.20200101/conus/a.grib2", etag="a", mtime=1_000_000.0)
+    adapter = FakeAdapter(entries=[old])
+
+    with caplog.at_level("WARNING", logger="pipeline.ingest.discover"):
+        result = await discover_stage(repo, _assoc({}), cfg, adapter, now=NOW)
+
+    assert result.out_of_window >= 1
+    assert not [r for r in caplog.records if r.levelname == "WARNING"]
+
+
+async def test_a_listing_without_a_template_does_not_warn_when_empty(caplog):
+    repo = FakeIngestRepo()
+    cfg = parse_ingest_config({"source_path": "products/"})
+
+    with caplog.at_level("WARNING", logger="pipeline.ingest.discover"):
+        await discover_stage(repo, _assoc({}), cfg, FakeAdapter(entries=[]), now=NOW)
+
+    assert not [r for r in caplog.records if r.levelname == "WARNING"]
