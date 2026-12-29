@@ -17,5 +17,10 @@
   "devDependencies": {
     "@astrojs/check": "^0.9.10",
     "tsx": "4.23.13"
+  },
+  "overrides": {
+    "svgo": {
+      "css-select": "^7.0.0"
+    }
   }
 }
