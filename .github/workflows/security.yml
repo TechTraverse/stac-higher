@@ -70,7 +70,9 @@ jobs:
           # dismissal. The ignore lapses by itself: after ORJSON_IGNORE_UNTIL
           # the audit runs without it and fails again unless orjson was fixed
           # and the lock bumped. Do not extend the date without re-reading #318.
-          ORJSON_IGNORE_UNTIL=2026-12-31
+          # Extended once, from 2026-12-31 to 2027-01-31: still no fixed orjson
+          # (3.13.0 is the latest release and is affected).
+          ORJSON_IGNORE_UNTIL=2027-01-31
           ignores=()
           if [[ "$(date -u +%F)" < "$ORJSON_IGNORE_UNTIL" || "$(date -u +%F)" == "$ORJSON_IGNORE_UNTIL" ]]; then
             ignores=(--ignore-vuln PYSEC-2026-4403 --ignore-vuln PYSEC-2026-4405 --ignore-vuln PYSEC-2026-4406)
@@ -81,7 +83,19 @@ jobs:
         working-directory: infra/cube-server
         run: |
           uv export --format requirements-txt --no-dev --no-emit-project -o /tmp/cube-requirements.txt
-          uvx pip-audit -r /tmp/cube-requirements.txt --disable-pip
+          # docs/ISSUES.md I-211: pillow 13.0.0 (GHSA-rr9w-vmjp-9cg9 /
+          # CVE-2026-137940, ImageMath INT32_MIN / -1) has no fixed release.
+          # pillow arrives through xpublish-tiles, matplotlib, imageio and
+          # scikit-image; nothing in the cube-server calls ImageMath. Same
+          # lapsing pattern as the orjson ignore above: after
+          # PILLOW_IGNORE_UNTIL the audit fails again unless pillow was fixed.
+          PILLOW_IGNORE_UNTIL=2027-01-31
+          ignores=()
+          if [[ "$(date -u +%F)" < "$PILLOW_IGNORE_UNTIL" || "$(date -u +%F)" == "$PILLOW_IGNORE_UNTIL" ]]; then
+            ignores=(--ignore-vuln GHSA-rr9w-vmjp-9cg9)
+            echo "::warning title=pillow advisory ignored until $PILLOW_IGNORE_UNTIL::GHSA-rr9w-vmjp-9cg9 has no fixed release. See docs/ISSUES.md I-211."
+          fi
+          uvx pip-audit -r /tmp/cube-requirements.txt --disable-pip "${ignores[@]}"
 
   misconfig:
     name: IaC misconfig (trivy config)
