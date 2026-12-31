@@ -35,6 +35,10 @@ export const groupingSchema = z
     rule: z.enum(["none", "shared_basename"]).default("none"),
     timeout_seconds: z.number().int().min(0).default(900),
     on_timeout: z.enum(["ingest_partial", "discard"]).default("ingest_partial"),
+    // Where the item id comes from: the primary's filename `stem` (default), or
+    // its `path` (directory + stem) when filenames repeat across dated
+    // directories (HRRR) and would otherwise overwrite each other. #323.
+    item_id: z.enum(["stem", "path"]).default("stem"),
   })
   .strict();
 
