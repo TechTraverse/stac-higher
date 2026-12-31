@@ -38,6 +38,7 @@ issue or epic that holds that status.
 | [`2026-09-13-container-images-scanning-design.md`](specs/2026-09-13-container-images-scanning-design.md) | Bring-your-own container images + image scanning | epic #56 |
 | [`2026-10-03-virtual-cube-sink-design.md`](specs/2026-10-03-virtual-cube-sink-design.md) | Virtual cube sink | epic #83 |
 | [`2026-11-02-deployment-artifacts-design.md`](specs/2026-11-02-deployment-artifacts-design.md) | Deployment artifacts (Phase 8, part 1) | epic #136 |
+| [`2026-12-18-run-inputs-design.md`](specs/2026-12-18-run-inputs-design.md) | Declared run inputs: history, reference layers, windows, joins (draft) | #347 |
 
 ## Plans (`plans/`)
 
