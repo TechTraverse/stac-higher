@@ -29,6 +29,7 @@ from pipeline.jobs.process import (
 from pipeline.jobs.process import JOB_FINALIZE as PROCESS_FINALIZE_JOB
 from pipeline.jobs.process_checks import JOB_CHECK_DRAIN
 from pipeline.jobs.staging_cleanup import JOB_NAME as CLEANUP_JOB
+from pipeline.jobs.stalled_jobs import JOB_NAME as STALLED_JOB
 from pipeline.main import build_queue
 from pipeline.notify.fanout import WEBHOOK_JOB_NAME
 
@@ -57,6 +58,8 @@ def test_build_queue_registers_all_periodic_jobs():
     # Z-3: the cube append job (a stub until Z-4) and its 5-minute backstop.
     assert {JOB_CUBE_APPEND, JOB_CUBE_KICK} <= registered
     assert queue.app.tasks[JOB_CUBE_APPEND].queue == "default"
+    # #227: crash recovery for every job type, not only the cube jobs.
+    assert STALLED_JOB in registered
 
 
 
