@@ -562,6 +562,28 @@ platform sees: the association's `source_path` plus the path below it, so a
 `source_path` of `hrrr.20261213/conus/` or of the bucket root both carry the
 date.
 
+**A standing association over a bucket whose dated directories sit at the
+root.** HRRR keeps `hrrr.YYYYMMDD/conus/` directly under the bucket, so write
+the root as `source_path: "/"` and put the directory in the template:
+
+```json
+{
+  "source_path": "/",
+  "path_template": "hrrr.{Y}{m}{d}/conus/",
+  "window": { "begin": "-1d" },
+  "include": ["**/hrrr.t*z.wrfsfcf00.grib2*"]
+}
+```
+
+On S3 the leading `/` is not part of the key, so the association lists
+`hrrr.20261214/conus/` and the manifest `source` still reads
+`/hrrr.20261214/conus/...`. With a `path_template`, `source_path` must be `/`
+or end with `/`; a partial name such as `hrrr.` is refused when the
+association is saved, because the template is appended to it as a directory.
+A tick whose template prefixes list nothing at all logs a warning naming the
+association and the first prefix, so a template that matches no directory is
+not mistaken for a quiet source.
+
 A minimal extractor:
 
 ```python

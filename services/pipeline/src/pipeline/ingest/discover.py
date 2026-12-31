@@ -23,6 +23,13 @@ with a ``path_template`` the stage lists only the prefixes the window touches
 (bounding the LISTING, not just its result); every entry's modified time is
 then gated by the window; and ``max_files_per_poll`` caps how many NEW files
 one tick admits, oldest first. All three are optional and absent by default.
+
+A templated tick whose prefixes list nothing at all logs one WARNING (#344),
+so a template that names no real directory is not mistaken for a quiet
+source. A ``path_template`` needs a ``source_path`` that is ``/`` or ends in
+``/`` (``parse_ingest_config``), so each prefix is a whole-directory join. On
+S3 the root ``/`` is dropped from the key by the adapter; SFTP/FTP keep it as
+the real root.
 """
 
 from __future__ import annotations
@@ -153,6 +160,17 @@ async def discover_stage(
     for prefix in prefixes:
         entries.extend(await adapter.list(prefix))
     result.prefixes_listed = len(prefixes)
+    if config.path_template and window is not None and prefixes and not entries:
+        # #344: a template that names no existing directory lists nothing and
+        # otherwise looks exactly like a quiet source.
+        logger.warning(
+            "ingest discover: the path template matched no entries on any prefix",
+            extra={
+                "association_id": association.id,
+                "prefixes_listed": len(prefixes),
+                "first_prefix": prefixes[0],
+            },
+        )
 
     # G-3: whether a first sighting is already settled, decided once per tick
     # from the config and the source protocol.

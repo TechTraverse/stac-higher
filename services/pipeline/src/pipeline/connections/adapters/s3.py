@@ -76,6 +76,15 @@ GET_TRANSFER = TransferConfig(
 )
 
 
+def _key(path: str) -> str:
+    """The object key for an adapter path.
+
+    A bucket-root ``source_path`` is written ``/`` (SFTP/FTP read it as the
+    real root), but no S3 key starts with a slash: drop it so ``/`` lists the
+    whole bucket and ``/dir/`` lists ``dir/`` (#344)."""
+    return path.lstrip("/")
+
+
 def _has_key(credentials: Mapping[str, Any], name: str) -> bool:
     value = credentials.get(name)
     return isinstance(value, str) and bool(value.strip())
@@ -166,7 +175,7 @@ class S3Adapter(StorageAdapter):
         """Construct a stable object URL from config (no credentials read).
         Path-style for a custom endpoint or force_path_style (MinIO); otherwise
         virtual-hosted against the AWS regional host."""
-        key = path.lstrip("/")
+        key = _key(path)
         if self._endpoint or self._force_path_style:
             base = (self._endpoint or f"https://s3.{self._region}.amazonaws.com").rstrip("/")
             return f"{base}/{self._bucket}/{key}"
@@ -254,7 +263,7 @@ class S3Adapter(StorageAdapter):
             client = self._make_client(endpoint_url)
             paginator = client.get_paginator("list_objects_v2")
             entries: list[FileEntry] = []
-            for page in paginator.paginate(Bucket=self._bucket, Prefix=prefix):
+            for page in paginator.paginate(Bucket=self._bucket, Prefix=_key(prefix)):
                 for obj in page.get("Contents", []):
                     key = obj["Key"]
                     last_modified = obj.get("LastModified")
@@ -282,7 +291,7 @@ class S3Adapter(StorageAdapter):
             client = self._make_client(endpoint_url)
             buffer = io.BytesIO()
             try:
-                client.download_fileobj(self._bucket, path, buffer, Config=GET_TRANSFER)
+                client.download_fileobj(self._bucket, _key(path), buffer, Config=GET_TRANSFER)
             except (TransferRetriesExceeded, Boto3RetriesExceeded) as err:
                 # download_fileobj raises s3transfer's error; boto3 wraps it
                 # in its own only for download_file. Both carry the cause.
@@ -299,7 +308,7 @@ class S3Adapter(StorageAdapter):
 
         def _put() -> None:
             client = self._make_client(endpoint_url)
-            client.put_object(Bucket=self._bucket, Key=path, Body=data)
+            client.put_object(Bucket=self._bucket, Key=_key(path), Body=data)
 
         await asyncio.to_thread(_put)
 
@@ -308,7 +317,7 @@ class S3Adapter(StorageAdapter):
 
         def _delete() -> None:
             client = self._make_client(endpoint_url)
-            client.delete_object(Bucket=self._bucket, Key=path)
+            client.delete_object(Bucket=self._bucket, Key=_key(path))
 
         await asyncio.to_thread(_delete)
 
@@ -319,10 +328,10 @@ class S3Adapter(StorageAdapter):
             client = self._make_client(endpoint_url)
             client.copy_object(
                 Bucket=self._bucket,
-                Key=dst,
-                CopySource={"Bucket": self._bucket, "Key": src},
+                Key=_key(dst),
+                CopySource={"Bucket": self._bucket, "Key": _key(src)},
             )
-            client.delete_object(Bucket=self._bucket, Key=src)
+            client.delete_object(Bucket=self._bucket, Key=_key(src))
 
         await asyncio.to_thread(_move)
 
@@ -338,7 +347,7 @@ class S3Adapter(StorageAdapter):
             client = self._make_client(endpoint_url)
             client.copy_object(
                 Bucket=self._bucket,
-                Key=dst_path,
+                Key=_key(dst_path),
                 CopySource={"Bucket": src_bucket, "Key": src_key},
             )
 
@@ -349,7 +358,7 @@ class S3Adapter(StorageAdapter):
         return self._endpoint
 
     def copy_source(self, path: str) -> tuple[str, str] | None:
-        return (self._bucket, path)
+        return (self._bucket, _key(path))
 
     def gdal_location(
         self, path: str, *, options: Mapping[str, str] | None = None
@@ -377,7 +386,9 @@ class S3Adapter(StorageAdapter):
             )
         merged = gdal_session_options(endpoint_url, self._force_path_style, None)
         merged.update(options or {})
-        return RasterLocation(uri=f"/vsis3/{self._bucket}/{path}", session=session, options=merged)
+        return RasterLocation(
+            uri=f"/vsis3/{self._bucket}/{_key(path)}", session=session, options=merged
+        )
 
     async def open(self, path: str) -> BinaryIO:
         """A streaming read of ``path`` (botocore `StreamingBody`): nothing is
@@ -387,7 +398,7 @@ class S3Adapter(StorageAdapter):
 
         def _open() -> BinaryIO:
             client = self._make_client(endpoint_url)
-            return client.get_object(Bucket=self._bucket, Key=path)["Body"]
+            return client.get_object(Bucket=self._bucket, Key=_key(path))["Body"]
 
         return await asyncio.to_thread(_open)
 

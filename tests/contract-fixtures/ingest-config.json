@@ -301,6 +301,30 @@
       "pipeline": "accept"
     },
     {
+      "name": "path_template at the bucket root",
+      "config": {
+        "source_path": "/",
+        "path_template": "hrrr.{Y}{m}{d}/conus/",
+        "window": {
+          "begin": "-1d"
+        }
+      },
+      "app": "accept",
+      "pipeline": "accept"
+    },
+    {
+      "name": "path_template after a partial-name source_path is refused (#344)",
+      "config": {
+        "source_path": "hrrr.",
+        "path_template": "{Y}{m}{d}/conus/",
+        "window": {
+          "begin": "-1d"
+        }
+      },
+      "app": "reject",
+      "pipeline": "reject"
+    },
+    {
       "name": "path_template without a window has nothing to expand",
       "config": {
         "source_path": "/out",

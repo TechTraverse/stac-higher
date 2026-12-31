@@ -77,9 +77,7 @@ def test_parse_rejects_bad_enum():
     ],
 )
 def test_path_matches_include_exclude(path, expected):
-    assert (
-        path_matches(path, ["**/*.tif", "**/*.xml"], ["**/*.tmp"]) is expected
-    )
+    assert path_matches(path, ["**/*.tif", "**/*.xml"], ["**/*.tmp"]) is expected
 
 
 def test_path_matches_empty_include_allows_all_but_excluded():
@@ -90,3 +88,22 @@ def test_path_matches_empty_include_allows_all_but_excluded():
 def test_single_star_stays_within_segment():
     assert path_matches("a.tif", ["*.tif"], []) is True
     assert path_matches("sub/a.tif", ["*.tif"], []) is False
+
+
+_TEMPLATED = {"path_template": "{Y}{m}{d}/conus/", "window": {"begin": "-1d"}}
+
+
+def test_a_partial_name_source_path_with_a_template_is_refused():
+    with pytest.raises(IngestConfigError, match=r"must be '/' or end with '/'.*'hrrr\./'"):
+        parse_ingest_config({"source_path": "hrrr.", **_TEMPLATED})
+
+
+@pytest.mark.parametrize("source_path", ["/", "hrrr.2026/", "/out/"])
+def test_a_root_or_directory_source_path_with_a_template_is_accepted(source_path):
+    assert (
+        parse_ingest_config({"source_path": source_path, **_TEMPLATED}).source_path == source_path
+    )
+
+
+def test_a_partial_name_source_path_without_a_template_is_still_accepted():
+    assert parse_ingest_config({"source_path": "hrrr."}).source_path == "hrrr."
